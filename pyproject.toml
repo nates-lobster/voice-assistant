@@ -1,0 +1,55 @@
+[project]
+name = "care-assistant"
+version = "0.1.0"
+description = "Modular, proactive real-time voice care assistant foundation (non-diagnostic, local-first)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "python-dotenv>=1.0.1",
+]
+
+[project.optional-dependencies]
+# Core live speech-to-speech voice loop (Pipecat + Gemini Live + local audio).
+# System prerequisite on Arch Linux: `sudo pacman -S portaudio`
+# System prerequisite on Raspberry Pi OS (aarch64): `sudo apt-get install -y portaudio19-dev python3-pyaudio alsa-utils`
+voice = [
+    "pipecat-ai[google,local]>=0.0.60",
+]
+
+# Future optional post-session async analyzer (strictly outside live loop).
+analysis = [
+    "anthropic>=0.40.0",
+]
+
+# Future optional Raspberry Pi hardware sensor trigger dependencies.
+rpi = [
+    "gpiozero>=2.0",
+]
+
+# Development & testing tools.
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+]
+
+[project.scripts]
+care-assistant = "care_assistant.core.entrypoint:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["care_assistant"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

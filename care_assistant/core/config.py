@@ -1,0 +1,236 @@
+"""Environment-driven settings loader and feature flag contracts."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+
+_PLACEHOLDER_KEYS = {"", "MY_GEMINI_API_KEY", "YOUR_API_KEY_HERE"}
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+_FALSE_VALUES = {"0", "false", "no", "off"}
+
+
+class ConfigError(ValueError):
+    """Raised when required environment settings are missing or invalid."""
+
+
+@dataclass(frozen=True)
+class FeatureFlags:
+    """Toggle optional subsystems without breaking the standalone core loop."""
+
+    enable_memory: bool = False
+    enable_triggers: bool = True
+    enable_checkins: bool = False
+    enable_web_search: bool = False
+    enable_post_session_analysis: bool = False
+    enable_display_adapter: bool = True
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Central runtime configuration loaded from `.env`."""
+
+    app_name: str = "care-assistant"
+    gemini_api_key: str = ""
+    gemini_live_model: str = ""
+    gemini_live_voice: str = ""
+    silence_timeout_ms: int = 1800
+    allow_barge_in: bool = True
+    audio_input_sample_rate: int = 16000
+    audio_output_sample_rate: int = 24000
+    input_device_index: int | None = None
+    output_device_index: int | None = None
+    prompts_dir: Path = Path("prompts")
+    sqlite_db_path: Path = Path("data/assistant.db")
+    features: FeatureFlags = field(default_factory=FeatureFlags)
+    post_session_provider: str = ""
+    post_session_model: str = ""
+    post_session_api_key: str = ""
+    log_level: str = "INFO"
+    environment: str = "dev"
+
+    def validate_for_live_voice(self) -> None:
+        """Raise ConfigError with actionable guidance before opening a live session."""
+        errors: list[str] = []
+        if self.gemini_api_key.strip() in _PLACEHOLDER_KEYS:
+            errors.append(
+                "Missing API key: set GOOGLE_API_KEY (or GEMINI_API_KEY) in your local .env file."
+            )
+        if self.silence_timeout_ms < 200:
+            errors.append("SILENCE_TIMEOUT_MS must be >= 200 ms.")
+        if self.audio_input_sample_rate <= 0 or self.audio_output_sample_rate <= 0:
+            errors.append("Audio sample rates must be positive integers.")
+        if not self.prompts_dir.exists():
+            errors.append(f"PROMPTS_DIR does not exist: {self.prompts_dir}")
+        if errors:
+            raise ConfigError(" ".join(errors))
+
+    def redacted_summary(self) -> dict[str, object]:
+        """Return safe diagnostics without exposing any API keys or secrets."""
+        return {
+            "app_name": self.app_name,
+            "environment": self.environment,
+            "log_level": self.log_level,
+            "api_key_configured": self.gemini_api_key.strip() not in _PLACEHOLDER_KEYS,
+            "gemini_live_model": self.gemini_live_model or "(pipecat default)",
+            "gemini_live_voice": self.gemini_live_voice or "(default)",
+            "silence_timeout_ms": self.silence_timeout_ms,
+            "allow_barge_in": self.allow_barge_in,
+            "audio_input_sample_rate": self.audio_input_sample_rate,
+            "audio_output_sample_rate": self.audio_output_sample_rate,
+            "input_device_index": self.input_device_index,
+            "output_device_index": self.output_device_index,
+            "prompts_dir": str(self.prompts_dir),
+            "sqlite_db_path": str(self.sqlite_db_path),
+            "features": {
+                "enable_memory": self.features.enable_memory,
+                "enable_triggers": self.features.enable_triggers,
+                "enable_checkins": self.features.enable_checkins,
+                "enable_web_search": self.features.enable_web_search,
+                "enable_post_session_analysis": self.features.enable_post_session_analysis,
+                "enable_display_adapter": self.features.enable_display_adapter,
+            },
+        }
+
+
+def _load_dotenv_file(env_path: Path) -> None:
+    """Load `.env` into `os.environ` without overriding already-set variables."""
+    if not env_path.is_file():
+        return
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        _fallback_parse_dotenv(env_path)
+        return
+    load_dotenv(dotenv_path=env_path, override=False)
+
+
+def _fallback_parse_dotenv(env_path: Path) -> None:
+    """Minimal stdlib `.env` parser so config works even before `uv sync`."""
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def _parse_bool(raw: str | None, *, default: bool, key: str) -> bool:
+    if raw is None or raw.strip() == "":
+        return default
+    normalized = raw.strip().lower()
+    if normalized in _TRUE_VALUES:
+        return True
+    if normalized in _FALSE_VALUES:
+        return False
+    raise ConfigError(f"Invalid boolean for {key}: {raw!r} (expected true/false).")
+
+
+def _parse_int(raw: str | None, *, default: int, key: str) -> int:
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError as exc:
+        raise ConfigError(f"Invalid integer for {key}: {raw!r}.") from exc
+
+
+def _parse_optional_int(raw: str | None, *, key: str) -> int | None:
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError as exc:
+        raise ConfigError(f"Invalid integer for {key}: {raw!r} (leave blank for OS default).") from exc
+
+
+def load_settings(
+    env_file: Path | str | None = Path(".env"),
+    environ: Mapping[str, str] | None = None,
+) -> Settings:
+    """Load and validate runtime settings from `.env` and process environment."""
+    if env_file is not None and environ is None:
+        _load_dotenv_file(Path(env_file))
+
+    source: Mapping[str, str] = os.environ if environ is None else environ
+
+    app_name = source.get("APP_NAME", "").strip() or "care-assistant"
+    google_key = source.get("GOOGLE_API_KEY", "").strip()
+    gemini_key = source.get("GEMINI_API_KEY", "").strip()
+    resolved_api_key = google_key if google_key not in _PLACEHOLDER_KEYS else gemini_key
+
+    silence_timeout_ms = _parse_int(
+        source.get("SILENCE_TIMEOUT_MS"),
+        default=1800,
+        key="SILENCE_TIMEOUT_MS",
+    )
+    if silence_timeout_ms < 200:
+        raise ConfigError("SILENCE_TIMEOUT_MS must be >= 200 ms.")
+
+    audio_in = _parse_int(
+        source.get("AUDIO_INPUT_SAMPLE_RATE"),
+        default=16000,
+        key="AUDIO_INPUT_SAMPLE_RATE",
+    )
+    audio_out = _parse_int(
+        source.get("AUDIO_OUTPUT_SAMPLE_RATE"),
+        default=24000,
+        key="AUDIO_OUTPUT_SAMPLE_RATE",
+    )
+    if audio_in <= 0 or audio_out <= 0:
+        raise ConfigError("AUDIO_INPUT_SAMPLE_RATE and AUDIO_OUTPUT_SAMPLE_RATE must be > 0.")
+
+    features = FeatureFlags(
+        enable_memory=_parse_bool(source.get("ENABLE_MEMORY"), default=False, key="ENABLE_MEMORY"),
+        enable_triggers=_parse_bool(
+            source.get("ENABLE_TRIGGERS"), default=True, key="ENABLE_TRIGGERS"
+        ),
+        enable_checkins=_parse_bool(
+            source.get("ENABLE_CHECKINS"), default=False, key="ENABLE_CHECKINS"
+        ),
+        enable_web_search=_parse_bool(
+            source.get("ENABLE_WEB_SEARCH"), default=False, key="ENABLE_WEB_SEARCH"
+        ),
+        enable_post_session_analysis=_parse_bool(
+            source.get("ENABLE_POST_SESSION_ANALYSIS"),
+            default=False,
+            key="ENABLE_POST_SESSION_ANALYSIS",
+        ),
+        enable_display_adapter=_parse_bool(
+            source.get("ENABLE_DISPLAY_ADAPTER"), default=True, key="ENABLE_DISPLAY_ADAPTER"
+        ),
+    )
+
+    return Settings(
+        app_name=app_name,
+        gemini_api_key=resolved_api_key,
+        gemini_live_model=source.get("GEMINI_LIVE_MODEL", "").strip(),
+        gemini_live_voice=source.get("GEMINI_LIVE_VOICE", "").strip(),
+        silence_timeout_ms=silence_timeout_ms,
+        allow_barge_in=_parse_bool(
+            source.get("ALLOW_BARGE_IN"), default=True, key="ALLOW_BARGE_IN"
+        ),
+        audio_input_sample_rate=audio_in,
+        audio_output_sample_rate=audio_out,
+        input_device_index=_parse_optional_int(
+            source.get("INPUT_DEVICE_INDEX"), key="INPUT_DEVICE_INDEX"
+        ),
+        output_device_index=_parse_optional_int(
+            source.get("OUTPUT_DEVICE_INDEX"), key="OUTPUT_DEVICE_INDEX"
+        ),
+        prompts_dir=Path(source.get("PROMPTS_DIR", "").strip() or "prompts"),
+        sqlite_db_path=Path(source.get("SQLITE_DB_PATH", "").strip() or "data/assistant.db"),
+        features=features,
+        post_session_provider=source.get("POST_SESSION_PROVIDER", "").strip(),
+        post_session_model=source.get("POST_SESSION_MODEL", "").strip(),
+        post_session_api_key=source.get("POST_SESSION_API_KEY", "").strip(),
+        log_level=(source.get("LOG_LEVEL", "").strip() or "INFO").upper(),
+        environment=source.get("ENVIRONMENT", "").strip() or "dev",
+    )

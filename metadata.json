@@ -1,0 +1,6 @@
+{
+  "name": "Care Assistant",
+  "description": "Modular, proactive voice-based care assistant foundation (Python, Pipecat, Gemini Live, SQLite) with multi-agent coordination docs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
