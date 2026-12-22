@@ -13,6 +13,7 @@ from typing import Any
 
 from care_assistant.core.config import Settings
 from care_assistant.core.events import TranscriptTurn
+from care_assistant.voice.observer import NoticeCallback, TranscriptAndAudioTracker
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +28,7 @@ class PipecatGeminiLiveAdapter:
     """Single-stream speech-to-speech pipeline using Pipecat and Gemini Live.
 
     Pipeline topology (strictly non-cascaded):
-        transport.input() -> pause_gate -> GeminiLiveLLMService -> transport.output()
+        transport.input() -> pause_gate -> GeminiLiveLLMService -> output_observer -> transport.output()
     """
 
     def __init__(
@@ -35,13 +36,16 @@ class PipecatGeminiLiveAdapter:
         settings: Settings,
         *,
         on_transcript: TranscriptCallback | None = None,
+        on_notice: NoticeCallback | None = None,
     ) -> None:
         self.settings = settings
         self.on_transcript = on_transcript
+        self.on_notice = on_notice
         self._paused = False
         self._session_id: str | None = None
         self._task: Any | None = None
         self._runner_task: asyncio.Task[None] | None = None
+        self._tracker: TranscriptAndAudioTracker | None = None
 
     async def start(
         self,
@@ -55,11 +59,23 @@ class PipecatGeminiLiveAdapter:
 
         self._session_id = session_id
         self._paused = False
+        self._tracker = TranscriptAndAudioTracker(
+            session_id,
+            on_transcript=self.on_transcript,
+            on_notice=self.on_notice,
+        )
 
         pause_gate = _build_pause_gate(
             pipecat_mods["FrameProcessor"],
             pipecat_mods["InputAudioRawFrame"],
             is_paused=lambda: self._paused,
+            tracker=self._tracker,
+            sample_rate=self.settings.audio_input_sample_rate,
+        )
+
+        output_observer = _build_output_observer(
+            pipecat_mods,
+            tracker=self._tracker,
         )
 
         transport = pipecat_mods["LocalAudioTransport"](
@@ -83,31 +99,38 @@ class PipecatGeminiLiveAdapter:
             tools=tools,
         )
 
-        self._register_transcript_handlers(llm, session_id)
+        _register_tool_handlers(llm, tools)
+        self._register_transcript_handlers(llm, self._tracker)
 
         pipeline = pipecat_mods["Pipeline"](
             [
                 transport.input(),
                 pause_gate,
                 llm,
+                output_observer,
                 transport.output(),
             ]
         )
 
-        task = pipecat_mods["PipelineTask"](
-            pipeline,
-            params=pipecat_mods["PipelineParams"](
-                allow_interruptions=self.settings.allow_barge_in,
-                enable_metrics=False,
-            ),
+        pipeline_params = _build_pipeline_params(
+            pipecat_mods["PipelineParams"],
+            allow_interruptions=self.settings.allow_barge_in,
+            audio_in_sample_rate=self.settings.audio_input_sample_rate,
+            audio_out_sample_rate=self.settings.audio_output_sample_rate,
         )
+
+        task = pipecat_mods["PipelineTask"](pipeline, params=pipeline_params)
         runner = pipecat_mods["PipelineRunner"]()
 
         self._task = task
         self._runner_task = asyncio.create_task(runner.run(task))
         logger.info(
-            "Started Gemini Live session %s (silence=%dms, barge_in=%s)",
+            "Started Gemini Live session %s (in=%dHz, out=%dHz, in_dev=%s, out_dev=%s, silence=%dms, barge_in=%s)",
             session_id,
+            self.settings.audio_input_sample_rate,
+            self.settings.audio_output_sample_rate,
+            self.settings.input_device_index,
+            self.settings.output_device_index,
             self.settings.silence_timeout_ms,
             self.settings.allow_barge_in,
         )
@@ -118,11 +141,13 @@ class PipecatGeminiLiveAdapter:
         logger.info("Voice session %s paused=%s", self._session_id, paused)
 
     async def stop(self) -> None:
-        """Cancel the Pipecat pipeline task and wait for clean teardown."""
+        """Cancel the Pipecat pipeline task, flush transcripts, and report audio stats."""
         task = self._task
         runner_task = self._runner_task
+        tracker = self._tracker
         self._task = None
         self._runner_task = None
+        self._tracker = None
         self._paused = False
 
         if task is not None and hasattr(task, "cancel"):
@@ -140,31 +165,38 @@ class PipecatGeminiLiveAdapter:
             except Exception:
                 logger.exception("Pipecat runner exited with error during stop")
 
+        if tracker is not None:
+            await tracker.flush_assistant_turn()
+            await tracker.report_summary()
+
         self._session_id = None
 
-    def _register_transcript_handlers(self, llm: Any, session_id: str) -> None:
-        if self.on_transcript is None or not hasattr(llm, "event_handler"):
+    def _register_transcript_handlers(
+        self,
+        llm: Any,
+        tracker: TranscriptAndAudioTracker,
+    ) -> None:
+        """Backup event hooks for Pipecat releases that emit service-level transcript events."""
+        if not hasattr(llm, "event_handler"):
             return
-
-        async def _emit_turn(role: str, payload: Any) -> None:
-            text = _extract_transcript_text(payload)
-            if not text or self.on_transcript is None:
-                return
-            await self.on_transcript(TranscriptTurn(session_id=session_id, role=role, text=text))
 
         try:
             @llm.event_handler("on_input_transcription")
             async def _on_input(_service: Any, transcription: Any) -> None:
-                await _emit_turn("user", transcription)
+                text = _extract_transcript_text(transcription)
+                if text:
+                    await tracker.record_user_transcript(text)
         except Exception:
-            logger.debug("GeminiLiveLLMService does not expose on_input_transcription")
+            logger.debug("on_input_transcription event not exposed; relying on frame observer")
 
         try:
             @llm.event_handler("on_output_transcription")
             async def _on_output(_service: Any, transcription: Any) -> None:
-                await _emit_turn("assistant", transcription)
+                text = _extract_transcript_text(transcription)
+                if text:
+                    await tracker.record_assistant_text(text)
         except Exception:
-            logger.debug("GeminiLiveLLMService does not expose on_output_transcription")
+            logger.debug("on_output_transcription event not exposed; relying on frame observer")
 
 
 def _extract_transcript_text(payload: Any) -> str:
@@ -177,9 +209,18 @@ def _extract_transcript_text(payload: Any) -> str:
     return ""
 
 
+def _optional_frame_types(mod: Any, names: tuple[str, ...]) -> tuple[type[Any], ...]:
+    found: list[type[Any]] = []
+    for name in names:
+        cls = getattr(mod, name, None)
+        if isinstance(cls, type):
+            found.append(cls)
+    return tuple(found)
+
+
 def _import_pipecat() -> dict[str, Any]:
     try:
-        from pipecat.frames.frames import InputAudioRawFrame
+        from pipecat.frames import frames as frames_mod
         from pipecat.pipeline.pipeline import Pipeline
         from pipecat.pipeline.runner import PipelineRunner
         from pipecat.pipeline.task import PipelineParams, PipelineTask
@@ -222,7 +263,20 @@ def _import_pipecat() -> dict[str, Any]:
 
     return {
         "FrameProcessor": FrameProcessor,
-        "InputAudioRawFrame": InputAudioRawFrame,
+        "InputAudioRawFrame": frames_mod.InputAudioRawFrame,
+        "OutputAudioFrameTypes": _optional_frame_types(
+            frames_mod, ("OutputAudioRawFrame", "TTSAudioRawFrame")
+        ),
+        "TranscriptionFrameTypes": _optional_frame_types(
+            frames_mod, ("TranscriptionFrame",)
+        ),
+        "AssistantTextFrameTypes": _optional_frame_types(
+            frames_mod, ("TTSTextFrame", "LLMTextFrame", "TextFrame")
+        ),
+        "TurnEndFrameTypes": _optional_frame_types(
+            frames_mod, ("LLMFullResponseEndFrame", "BotStoppedSpeakingFrame")
+        ),
+        "ErrorFrameTypes": _optional_frame_types(frames_mod, ("ErrorFrame",)),
         "Pipeline": Pipeline,
         "PipelineParams": PipelineParams,
         "PipelineRunner": PipelineRunner,
@@ -233,6 +287,27 @@ def _import_pipecat() -> dict[str, Any]:
         "GeminiModalities": gemini_modalities,
         "GeminiVADParams": gemini_vad_params,
     }
+
+
+def _build_pipeline_params(
+    params_cls: type[Any],
+    *,
+    allow_interruptions: bool,
+    audio_in_sample_rate: int,
+    audio_out_sample_rate: int,
+) -> Any:
+    kwargs: dict[str, Any] = {
+        "allow_interruptions": allow_interruptions,
+        "enable_metrics": False,
+        "audio_in_sample_rate": audio_in_sample_rate,
+        "audio_out_sample_rate": audio_out_sample_rate,
+    }
+    try:
+        return params_cls(**kwargs)
+    except TypeError:
+        kwargs.pop("audio_in_sample_rate", None)
+        kwargs.pop("audio_out_sample_rate", None)
+        return params_cls(**kwargs)
 
 
 def _build_gemini_live_service(
@@ -249,6 +324,21 @@ def _build_gemini_live_service(
     modalities_cls = mods["GeminiModalities"]
     vad_params_cls = mods["GeminiVADParams"]
 
+    formatted_tools = _format_tools_for_pipecat(tools) if tools else None
+    input_params_cls = getattr(service_cls, "InputParams", None)
+    params_obj: Any | None = None
+    if input_params_cls is not None:
+        params_kwargs: dict[str, Any] = {}
+        if modalities_cls is not None and hasattr(modalities_cls, "AUDIO"):
+            params_kwargs["modalities"] = modalities_cls.AUDIO
+        if vad_params_cls is not None:
+            params_kwargs["vad"] = vad_params_cls(silence_duration_ms=silence_timeout_ms)
+        if params_kwargs:
+            try:
+                params_obj = input_params_cls(**params_kwargs)
+            except TypeError:
+                params_obj = None
+
     kwargs: dict[str, Any] = {
         "api_key": api_key,
         "system_instruction": system_prompt,
@@ -257,36 +347,121 @@ def _build_gemini_live_service(
         kwargs["model"] = model
     if voice:
         kwargs["voice_id"] = voice
-    if tools:
-        kwargs["tools"] = list(tools)
-
-    input_params_cls = getattr(service_cls, "InputParams", None)
-    if input_params_cls is not None:
-        params_kwargs: dict[str, Any] = {}
-        if modalities_cls is not None and hasattr(modalities_cls, "AUDIO"):
-            params_kwargs["modalities"] = modalities_cls.AUDIO
-        if vad_params_cls is not None:
-            params_kwargs["vad"] = vad_params_cls(silence_duration_ms=silence_timeout_ms)
-        if params_kwargs:
-            kwargs["params"] = input_params_cls(**params_kwargs)
+    if formatted_tools is not None:
+        kwargs["tools"] = formatted_tools
+    if params_obj is not None:
+        kwargs["params"] = params_obj
 
     try:
-        return service_cls(**kwargs)
+        service = service_cls(**kwargs)
+        logger.info("Initialized %s using standard kwargs", service_cls.__name__)
+        return service
     except TypeError:
-        # Handle slight constructor variations across Pipecat releases (e.g. `voice` vs `voice_id`).
-        if "voice_id" in kwargs:
-            kwargs["voice"] = kwargs.pop("voice_id")
+        # Handle slight constructor variations across Pipecat releases (e.g. `Settings` API).
         settings_cls = getattr(service_cls, "Settings", None)
         if settings_cls is not None:
-            fallback_kwargs: dict[str, Any] = {"api_key": api_key}
-            if model:
-                fallback_kwargs["model"] = model
             settings_kwargs: dict[str, Any] = {"system_instruction": system_prompt}
+            if model:
+                settings_kwargs["model"] = model
             if voice:
                 settings_kwargs["voice"] = voice
-            fallback_kwargs["settings"] = settings_cls(**settings_kwargs)
-            return service_cls(**fallback_kwargs)
+            if modalities_cls is not None and hasattr(modalities_cls, "AUDIO"):
+                settings_kwargs["modalities"] = modalities_cls.AUDIO
+            if vad_params_cls is not None:
+                settings_kwargs["vad"] = vad_params_cls(silence_duration_ms=silence_timeout_ms)
+
+            # Drop unsupported optional keys cleanly if Settings schema differs.
+            for attempt in range(3):
+                try:
+                    settings_obj = settings_cls(**settings_kwargs)
+                    fallback_kwargs: dict[str, Any] = {
+                        "api_key": api_key,
+                        "settings": settings_obj,
+                    }
+                    if formatted_tools is not None:
+                        fallback_kwargs["tools"] = formatted_tools
+                    if model and "model" not in settings_kwargs:
+                        fallback_kwargs["model"] = model
+                    service = service_cls(**fallback_kwargs)
+                    logger.info(
+                        "Initialized %s using Settings API (keys=%s)",
+                        service_cls.__name__,
+                        sorted(settings_kwargs.keys()),
+                    )
+                    return service
+                except TypeError:
+                    if attempt == 0 and "vad" in settings_kwargs:
+                        settings_kwargs.pop("vad")
+                    elif attempt == 1 and "modalities" in settings_kwargs:
+                        settings_kwargs.pop("modalities")
+                    else:
+                        raise
+
+        if "voice_id" in kwargs:
+            kwargs["voice"] = kwargs.pop("voice_id")
         return service_cls(**kwargs)
+
+
+def _is_tool_spec(item: Any) -> bool:
+    return (
+        hasattr(item, "name")
+        and hasattr(item, "handler")
+        and hasattr(item, "to_function_declaration")
+    )
+
+
+def _format_tools_for_pipecat(tools: Sequence[Any]) -> Any:
+    """Convert LiveToolSpec items into Pipecat ToolsSchema or dict declarations."""
+    specs = [item for item in tools if _is_tool_spec(item)]
+    if not specs:
+        return list(tools)
+
+    try:
+        from pipecat.adapters.schemas.function_schema import FunctionSchema
+        from pipecat.adapters.schemas.tools_schema import ToolsSchema
+
+        standard_tools = [
+            FunctionSchema(
+                name=spec.name,
+                description=spec.description,
+                properties=spec.properties,
+                required=list(spec.required),
+            )
+            for spec in specs
+        ]
+        return ToolsSchema(standard_tools=standard_tools)
+    except ImportError:
+        return [
+            {
+                "function_declarations": [spec.to_function_declaration() for spec in specs],
+            }
+        ]
+
+
+def _register_tool_handlers(llm: Any, tools: Sequence[Any]) -> None:
+    """Register async Python callbacks for every LiveToolSpec on the Pipecat LLM service."""
+    if not hasattr(llm, "register_function"):
+        return
+
+    for item in tools:
+        if not _is_tool_spec(item):
+            continue
+
+        def _make_callback(spec: Any) -> Callable[[Any], Awaitable[None]]:
+            async def _callback(params: Any) -> None:
+                args = getattr(params, "arguments", None) or {}
+                result_callback = getattr(params, "result_callback", None)
+                try:
+                    result = await spec.handler(dict(args))
+                except Exception as exc:
+                    logger.exception("Live tool %s failed", spec.name)
+                    result = {"error": str(exc)}
+                if result_callback is not None:
+                    await result_callback(result)
+
+            return _callback
+
+        llm.register_function(item.name, _make_callback(item))
 
 
 def _build_pause_gate(
@@ -294,14 +469,63 @@ def _build_pause_gate(
     input_audio_frame_cls: type[Any],
     *,
     is_paused: Callable[[], bool],
+    tracker: TranscriptAndAudioTracker,
+    sample_rate: int,
 ) -> Any:
-    """Create a tiny Pipecat FrameProcessor that drops mic frames while paused."""
+    """Drop mic frames while paused and track one-time mic signal diagnostics."""
 
     class _AudioPauseGate(frame_processor_cls):  # type: ignore[misc,valid-type]
         async def process_frame(self, frame: Any, direction: Any) -> None:
             await super().process_frame(frame, direction)
-            if isinstance(frame, input_audio_frame_cls) and is_paused():
-                return
+            if isinstance(frame, input_audio_frame_cls):
+                if is_paused():
+                    return
+                audio_bytes = getattr(frame, "audio", b"") or b""
+                frame_rate = int(getattr(frame, "sample_rate", sample_rate) or sample_rate)
+                await tracker.record_input_audio(audio_bytes, sample_rate=frame_rate, paused=False)
             await self.push_frame(frame, direction)
 
     return _AudioPauseGate()
+
+
+def _build_output_observer(
+    mods: dict[str, Any],
+    *,
+    tracker: TranscriptAndAudioTracker,
+) -> Any:
+    """Observe transcripts, output audio chunks, turn boundaries, and error frames."""
+    frame_processor_cls = mods["FrameProcessor"]
+    audio_types = mods["OutputAudioFrameTypes"]
+    transcript_types = mods["TranscriptionFrameTypes"]
+    text_types = mods["AssistantTextFrameTypes"]
+    turn_end_types = mods["TurnEndFrameTypes"]
+    error_types = mods["ErrorFrameTypes"]
+
+    class _TranscriptAndAudioObserver(frame_processor_cls):  # type: ignore[misc,valid-type]
+        async def process_frame(self, frame: Any, direction: Any) -> None:
+            await super().process_frame(frame, direction)
+
+            if audio_types and isinstance(frame, audio_types):
+                audio_bytes = getattr(frame, "audio", b"") or b""
+                sample_rate = int(getattr(frame, "sample_rate", 24000) or 24000)
+                num_channels = int(getattr(frame, "num_channels", 1) or 1)
+                await tracker.record_output_audio(
+                    audio_bytes,
+                    sample_rate=sample_rate,
+                    num_channels=num_channels,
+                )
+            elif transcript_types and isinstance(frame, transcript_types):
+                text = getattr(frame, "text", "") or ""
+                await tracker.record_user_transcript(str(text))
+            elif text_types and isinstance(frame, text_types):
+                text = getattr(frame, "text", "") or ""
+                await tracker.record_assistant_text(str(text))
+            elif turn_end_types and isinstance(frame, turn_end_types):
+                await tracker.flush_assistant_turn()
+            elif error_types and isinstance(frame, error_types):
+                err = getattr(frame, "error", None) or getattr(frame, "message", None) or str(frame)
+                await tracker.report_error(str(err))
+
+            await self.push_frame(frame, direction)
+
+    return _TranscriptAndAudioObserver()

@@ -61,6 +61,10 @@ class SessionOrchestrator:
     def active_session_id(self) -> str | None:
         return self._active_session_id
 
+    def set_tools(self, tools: Sequence[Any]) -> None:
+        """Register live tool specifications prior to starting a session."""
+        self.tools = tuple(tools)
+
     async def handle_transcript(self, turn: TranscriptTurn) -> None:
         """Receive a side-channel transcript turn from the voice adapter."""
         self._turns.append(turn)
@@ -180,7 +184,10 @@ class SessionOrchestrator:
         # Post-session analysis runs strictly AFTER the live voice loop has stopped.
         if self.settings.features.enable_post_session_analysis:
             try:
-                summary = await self.analyzer.analyze(session_id, list(self._turns), [])
+                checkins: list[dict[str, Any]] = []
+                if self.memory is not None and self.settings.features.enable_memory:
+                    checkins = self.memory.list_cognitive_checkins(session_id)
+                summary = await self.analyzer.analyze(session_id, list(self._turns), checkins)
                 if self.memory is not None and self.settings.features.enable_memory:
                     self.memory.save_session_summary(summary)
                 await self.display.show_notice(

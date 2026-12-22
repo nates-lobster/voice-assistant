@@ -60,6 +60,10 @@ Before ending your session or opening a PR:
 - `care_assistant/core/orchestrator.py` — Session lifecycle controller tying trigger, display, voice, optional memory, and optional post-session analyzer together
 - `care_assistant/core/entrypoint.py` — CLI entrypoint (`--dry-run`, `--check`)
 - `care_assistant/voice/pipecat_gemini.py` — Pipecat `LocalAudioTransport` + `GeminiLiveLLMService` wrapper
+- `care_assistant/voice/observer.py` — Frame-agnostic live transcript buffering & audio diagnostics
 - `care_assistant/triggers/terminal.py` — Keyboard/stdin fallback trigger (`start`, `pause`, `resume`, `end`, `quit`)
 - `care_assistant/display/terminal.py` — Terminal status and speaker-labeled transcript display
+- `care_assistant/memory/sqlite_store.py` — Single-file WAL SQLite repository (`MemoryStore`)
+- `care_assistant/memory/tools.py` — Read-only `patient_facts` tools + optional `log_cognitive_checkin`
 - `scripts/list_audio_devices.py` — PyAudio/PortAudio device index inspector for Arch Linux & Raspberry Pi 4B
+- `scripts/seed_synthetic_data.py` — Idempotent synthetic-only SQLite seed script

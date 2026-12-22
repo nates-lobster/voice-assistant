@@ -11,9 +11,10 @@
 | --- | --- | --- | --- |
 | **Phase 0** | Foundation, coordination docs, config, Markdown prompts, minimal interface stubs | Complete | Agent B (Architect) |
 | **Phase 1** | Standalone core voice loop (Pipecat + Gemini Live + terminal trigger/display) | Code Complete (live mic/API test pending) | Agent B (built here) |
-| **Phase 2** | Local SQLite memory, synthetic seed data, async live tool calls | Next Up | Agent A / Agent B |
-| **Phase 3** | Optional post-session async reasoning hook (e.g., Claude Haiku 5.5) | Pending | Agent A / Agent B |
+| **Phase 2** | Local SQLite memory, synthetic seed data, async live tool calls | Code Complete (live tool test pending) | Agent B (built here) |
+| **Phase 3** | Optional post-session async reasoning hook (e.g., Claude Haiku 5.5) | Next Up | Agent A / Agent B |
 | **Phase 4** | Raspberry Pi 4B (`aarch64`) portability + real sensor trigger adapter | Pending | Agent B + Agent A |
+| **Phase 4A** | Optional offline wakeword trigger (`WakeWordTriggerAdapter`) | Planned | Agent A / Agent B |
 | **Phase 5** | Decoupled read-only caregiver dashboard | Pending | Agent B (UI/Design) |
 
 ---
@@ -181,14 +182,16 @@ Single local file at `SQLITE_DB_PATH` (default: `data/assistant.db`). Enable `PR
 - [x] Implement Pipecat `LocalAudioTransport` + `GeminiLiveLLMService` wrapper with tunable `SILENCE_TIMEOUT_MS` and `ALLOW_BARGE_IN`
 - [x] Wire `care_assistant.core.entrypoint` so core voice loop runs standalone with `ENABLE_MEMORY=false` (plus `--check` and `--dry-run`)
 - [x] Add unit tests for config loading, prompt assembly, and event lifecycle (`tests/test_phase1.py`)
+- [x] Add live frame observer (`care_assistant/voice/observer.py`) for terminal transcriptions, mic RMS check, output audio chunk diagnostics, and `scripts/list_audio_devices.py --play-test`
 - [ ] Manual smoke test with real microphone/speaker and `.env` API key on Arch Linux (`uv sync --extra voice`)
 
-### Phase 2 — Local SQLite Memory & Async Live Tools
-- [ ] Implement `SQLiteMemoryStore` (WAL mode, schema init, idempotent migrations)
-- [ ] Add `scripts/seed_synthetic_data.py` with clearly marked synthetic patient facts only
-- [ ] Register async Gemini Live tool calls: `get_patient_fact` (read-only), `list_patient_facts` (read-only), and (when `ENABLE_CHECKINS=true`) `log_cognitive_checkin`
-- [ ] Log side-channel user/assistant transcripts from Gemini Live into `transcript_turns`
-- [ ] Add tests confirming `patient_facts` cannot be mutated via live tools
+### Phase 2 — Local SQLite Memory & Async Live Tools (Code Complete — Live Tool Test Pending)
+- [x] Implement `SQLiteMemoryStore` (WAL mode, schema init, idempotent `schema_meta` versioning)
+- [x] Add `scripts/seed_synthetic_data.py` with clearly marked synthetic patient facts only
+- [x] Register async Gemini Live tool calls: `get_patient_fact` (read-only), `list_patient_facts` (read-only), and (when `ENABLE_CHECKINS=true`) `log_cognitive_checkin`
+- [x] Log side-channel user/assistant transcripts from Gemini Live into `transcript_turns`
+- [x] Add tests confirming `patient_facts` cannot be mutated via live tools (`tests/test_phase2.py`)
+- [ ] Manual smoke test of live Gemini Live tool calls with `ENABLE_MEMORY=true` on Arch Linux
 
 ### Phase 3 — Optional Post-Session Reasoning Hook
 - [ ] Implement post-session analyzer adapter (e.g., Claude Haiku 5.5 via `POST_SESSION_*` env vars)
@@ -201,6 +204,21 @@ Single local file at `SQLITE_DB_PATH` (default: `data/assistant.db`). Enable `PR
 - [ ] Document tested ALSA/PortAudio config and sample device indices (without secrets)
 - [ ] Implement `SensorTriggerAdapter` (GPIO / PIR / ultrasound) behind `TriggerAdapter`
 - [ ] Verify Arch Linux dev fallback still works cleanly with zero GPIO packages installed
+
+### Phase 4A — Optional Offline Wakeword Mechanism (Planned)
+Design goal: hands-free `START_SESSION` without streaming idle room audio to the cloud and without breaking Arch Linux -> Raspberry Pi 4B portability.
+
+- **Architecture:** Implement `WakeWordTriggerAdapter` (`care_assistant/triggers/wakeword.py`) conforming to the existing `TriggerAdapter` Protocol and gated behind optional `.env` flags (`ENABLE_WAKEWORD=false`, `WAKEWORD_PROVIDER`, `WAKEWORD_MODEL`, `WAKEWORD_THRESHOLD`, `WAKEWORD_COOLDOWN_S`) plus optional `pyproject.toml` extra (`wakeword`).
+- **Mic Ownership Rule (Critical for Pi 4B / ALSA):** Pause and close the wakeword audio stream *before* `PipecatGeminiLiveAdapter.start()` opens `LocalAudioTransport`, and resume listening *after* `PipecatGeminiLiveAdapter.stop()` releases the device.
+- **Recommended Engine:** Start with an offline local engine (e.g., `openWakeWord` running via ONNX/TFLite on Pi 4B CPU — zero cloud traffic while idle, custom phrase trainable once product name is chosen). Keep the adapter provider-agnostic so alternatives can be swapped in via `.env`.
+- **Fallback Coexistence:** Always retain `TerminalTriggerAdapter` (and future PIR/ultrasound sensor triggers) so wakeword can be toggled off cleanly during dev/testing.
+
+Task checklist:
+- [ ] Add optional `wakeword` dependency extra to `pyproject.toml` and placeholder `ENABLE_WAKEWORD` / `WAKEWORD_*` keys to `.env.example`
+- [ ] Define `WakeWordEngine` Protocol and `WakeWordTriggerAdapter` with explicit `pause()` / `resume()` mic-release hooks
+- [ ] Update `SessionOrchestrator` to pause trigger mic capture during active live voice sessions and resume after `END_SESSION`
+- [ ] Benchmark CPU usage & false-trigger rate on Arch Linux and Raspberry Pi 4B (`aarch64`) using synthetic room noise
+- [ ] Add unit tests verifying mic release order (`pause` before voice `start`, `resume` after voice `stop`) and cooldown debouncing
 
 ### Phase 5 — Decoupled Caregiver Dashboard
 - [ ] Design read-only caregiver view reading directly from `SQLITE_DB_PATH`

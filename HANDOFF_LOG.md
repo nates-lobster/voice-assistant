@@ -75,3 +75,55 @@
   - Repo has not yet been pushed to GitHub or shared with Agent A.
 - **Recommended next step:**
   - Push current changes to GitHub so the repo is synced. On Arch Linux, run `uv sync --extra voice --extra dev`, `uv run python scripts/list_audio_devices.py`, and smoke-test `uv run care-assistant --check`, `--dry-run`, and live mode. Next build milestone is **Phase 2** (SQLite memory store, synthetic seed script, read-only live fact tools, and `log_cognitive_checkin`).
+
+---
+
+### 2026-12-21T16:23-08:00 — Agent B (Architect) — Phase 2 SQLite memory, read-only live tools & synthetic seed
+- **Branch:** `main` (ready to push to GitHub)
+- **Files touched:**
+  - `care_assistant/memory/base.py` (added `list_transcript_turns`, `list_cognitive_checkins` read helpers)
+  - `care_assistant/memory/sqlite_store.py` (new single-file WAL SQLite repository with `schema_meta`)
+  - `care_assistant/memory/tools.py` (new provider-agnostic `LiveToolSpec` & `build_memory_tools`)
+  - `care_assistant/core/orchestrator.py` (added `set_tools()`, forwarded stored check-ins to post-session analyzer)
+  - `care_assistant/core/entrypoint.py` (auto-wires `SQLiteMemoryStore` + live tools when `ENABLE_MEMORY=true`; `--check` reports DB status)
+  - `care_assistant/voice/pipecat_gemini.py` (adapts `LiveToolSpec` to Pipecat `ToolsSchema`/`FunctionSchema` and registers async callbacks)
+  - `scripts/seed_synthetic_data.py` (idempotent synthetic-only seed script)
+  - `tests/test_phase2.py`
+  - `PLAN.md`, `README.md`, `AGENTS.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Implemented built-in `sqlite3` persistence with WAL mode, foreign keys, parameterized queries, and idempotent schema initialization (`schema_version=1`).
+  - Exposed strictly read-only `get_patient_fact` and `list_patient_facts` tools (zero mutation tools) plus optional append-only `log_cognitive_checkin` when `ENABLE_CHECKINS=true`.
+  - Wired side-channel transcript persistence and post-session check-in forwarding in `SessionOrchestrator`.
+  - Kept standalone voice loop completely untouched when `ENABLE_MEMORY=false`.
+- **Interface / `.env` / SQLite schema changes:**
+  - Added `schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)` table alongside the 5 planned tables from `PLAN.md`.
+  - Added `list_transcript_turns(session_id)` and `list_cognitive_checkins(session_id)` to `MemoryStore`.
+  - No `.env` key changes.
+- **Errors / blockers / open questions:**
+  - Live end-to-end voice + tool call execution still needs verification on Arch Linux with PortAudio, `pipecat-ai[google,local]`, and a real API key in `.env`.
+- **Recommended next step:**
+  - Push to GitHub to sync, run live audio + tool call smoke test on Arch Linux (`seed_synthetic_data.py` + `ENABLE_MEMORY=true`), then proceed to **Phase 3** (optional post-session async reasoning hook, e.g., Claude Haiku 5.5) or **Phase 4** (Raspberry Pi 4B + sensor trigger adapter).
+
+---
+
+### 2026-12-21T16:35-08:00 — Agent B (Architect) — Live terminal transcription observer, audio diagnostics & wakeword plan
+- **Branch:** `main` (ready to push/pull on Arch Linux for live retest)
+- **Files touched:**
+  - `care_assistant/voice/observer.py` (new stdlib-only `TranscriptAndAudioTracker` + `compute_pcm16_rms`)
+  - `care_assistant/voice/pipecat_gemini.py` (added output frame observer for transcriptions/audio/errors, mic RMS tap in pause gate, explicit `PipelineParams` sample rates, preserved `modalities`/`vad` on Settings fallback, teardown audio summary)
+  - `care_assistant/core/entrypoint.py` (wired `on_notice=display.show_notice` into `PipecatGeminiLiveAdapter`)
+  - `scripts/list_audio_devices.py` (added default device markers, 16kHz/24kHz format support probes, and `--play-test` 0.5s 440 Hz tone)
+  - `tests/test_voice_observer.py`
+  - `PLAN.md` (added Phase 4A offline wakeword architecture plan & checklist)
+  - `AGENTS.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Live transcriptions now capture Pipecat pipeline frames (`TranscriptionFrame`, `TTSTextFrame`/`LLMTextFrame`/`TextFrame`, `LLMFullResponseEndFrame`/`BotStoppedSpeakingFrame`) directly rather than relying solely on optional `on_input_transcription` / `on_output_transcription` service events.
+  - Added low-noise, one-time `[NOTICE]` diagnostics showing: mic active + RMS speech detection, model audio chunk arrival (`sample_rate`, `channels`, bytes/chunk), text-only zero-audio warnings, `ErrorFrame` forwarding, and end-of-session audio summary.
+  - Added `Phase 4A — Optional Offline Wakeword Mechanism` to `PLAN.md` with mic ownership handoff rules (`pause` before live session, `resume` after teardown).
+- **Interface / `.env` / SQLite schema changes:**
+  - Added optional `on_notice` callback parameter to `PipecatGeminiLiveAdapter.__init__`.
+  - No `.env` or SQLite schema changes yet (wakeword env flags are planned only in `PLAN.md`).
+- **Errors / blockers / open questions:**
+  - Root cause of silent audio output on Arch Linux is not yet confirmed from device logs; run `list_audio_devices.py --play-test` and a live session with the new diagnostics to distinguish speaker/PipeWire routing vs. model returning 0 audio chunks.
+- **Recommended next step:**
+  - Pull these updates onto Arch Linux, run `uv run python scripts/list_audio_devices.py --play-test`, then test `uv run care-assistant` and share the `[NOTICE]` / transcript lines if audio is still silent.

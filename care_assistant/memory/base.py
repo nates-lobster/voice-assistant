@@ -44,6 +44,10 @@ class MemoryStore(Protocol):
         """Append a side-channel transcript utterance."""
         ...
 
+    def list_transcript_turns(self, session_id: str) -> list[TranscriptTurn]:
+        """Return ordered transcript turns recorded for a session."""
+        ...
+
     def log_cognitive_checkin(
         self,
         session_id: str,
@@ -53,6 +57,10 @@ class MemoryStore(Protocol):
         notes: str = "",
     ) -> None:
         """Record a non-diagnostic cognitive check-in observation."""
+        ...
+
+    def list_cognitive_checkins(self, session_id: str) -> list[dict[str, Any]]:
+        """Return cognitive check-in entries recorded for a session."""
         ...
 
     def save_session_summary(self, summary: dict[str, Any]) -> None:

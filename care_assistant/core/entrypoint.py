@@ -1,4 +1,4 @@
-"""CLI entrypoint for the standalone Phase 1 voice assistant engine."""
+"""CLI entrypoint for the standalone voice assistant engine."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ from care_assistant.core.orchestrator import SessionOrchestrator
 from care_assistant.core.prompts import PromptLoadError, load_system_prompt
 from care_assistant.display.base import DisplayAdapter
 from care_assistant.display.terminal import NoOpDisplayAdapter, TerminalDisplayAdapter
+from care_assistant.memory.sqlite_store import SQLiteMemoryStore
+from care_assistant.memory.tools import build_memory_tools
 from care_assistant.triggers.terminal import TerminalTriggerAdapter
 from care_assistant.voice.base import VoiceSessionAdapter
 from care_assistant.voice.mock import MockVoiceSessionAdapter
@@ -66,6 +68,11 @@ def _create_orchestrator(settings: Settings, *, dry_run: bool) -> SessionOrchest
     display = _create_display(settings)
     trigger = TerminalTriggerAdapter()
 
+    memory: SQLiteMemoryStore | None = None
+    if settings.features.enable_memory:
+        memory = SQLiteMemoryStore(settings.sqlite_db_path)
+        memory.initialize()
+
     orchestrator_ref: list[SessionOrchestrator] = []
 
     async def _on_transcript(turn):  # type: ignore[no-untyped-def]
@@ -76,15 +83,29 @@ def _create_orchestrator(settings: Settings, *, dry_run: bool) -> SessionOrchest
     if dry_run:
         voice = MockVoiceSessionAdapter(on_transcript=_on_transcript)
     else:
-        voice = PipecatGeminiLiveAdapter(settings, on_transcript=_on_transcript)
+        voice = PipecatGeminiLiveAdapter(
+            settings,
+            on_transcript=_on_transcript,
+            on_notice=display.show_notice,
+        )
 
     orchestrator = SessionOrchestrator(
         settings,
         trigger=trigger,
         display=display,
         voice=voice,
+        memory=memory,
     )
     orchestrator_ref.append(orchestrator)
+
+    if memory is not None:
+        tools = build_memory_tools(
+            memory,
+            get_active_session_id=lambda: orchestrator.active_session_id,
+            include_checkins=settings.features.enable_checkins,
+        )
+        orchestrator.set_tools(tools)
+
     return orchestrator
 
 
@@ -101,6 +122,21 @@ def run_check(settings: Settings) -> int:
         return 1
 
     print(f"Prompt check OK ({len(prompt)} characters loaded from {settings.prompts_dir}).")
+
+    if settings.features.enable_memory:
+        if settings.sqlite_db_path.is_file():
+            store = SQLiteMemoryStore(settings.sqlite_db_path)
+            fact_count = len(store.list_patient_facts())
+            print(
+                f"Memory check OK ({settings.sqlite_db_path}, {fact_count} verified patient fact(s))."
+            )
+        else:
+            print(
+                f"Memory enabled (DB will be initialized at {settings.sqlite_db_path} on start)."
+            )
+    else:
+        print("Memory disabled (standalone voice loop mode).")
+
     return 0
 
 
