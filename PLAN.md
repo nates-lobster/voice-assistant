@@ -13,8 +13,8 @@
 | **Phase 1** | Standalone core voice loop (Pipecat + Gemini Live + terminal trigger/display) | Working on Arch Linux (anti-noise tuning added) | Agent B (built here) |
 | **Phase 2** | Local SQLite memory, synthetic seed data, async live tool calls | Code Complete (live tool test pending) | Agent B (built here) |
 | **Phase 3** | Optional post-session async reasoning hook (e.g., Claude Haiku 5.5) | Code Complete (live check pending) | Agent B (built here) |
-| **Phase 4** | Raspberry Pi 4B (`aarch64`) portability + real sensor trigger adapter | Next Up | Agent B + Agent A |
-| **Phase 4A** | Optional offline wakeword trigger (`WakeWordTriggerAdapter`) | Planned | Agent A / Agent B |
+| **Phase 4** | Raspberry Pi 4B (`aarch64`) portability + real sensor trigger adapter | Code Complete (Pi hardware validation pending) | Agent B + Agent A |
+| **Phase 4A** | Optional offline wakeword trigger (`WakeWordTriggerAdapter`) | Code Complete (live wakeword test pending) | Agent A / Agent B |
 | **Phase 5** | Decoupled read-only caregiver dashboard | Pending | Agent B (UI/Design) |
 
 ---
@@ -74,8 +74,8 @@ Any change to these signatures, event names, `.env` keys, or SQLite tables **mus
 - `TranscriptTurn` (dataclass): `session_id`, `role` (`"user" | "assistant" | "system"`), `text`, `timestamp`, `metadata`
 
 ### `care_assistant.core.config`
-- `Settings` (dataclass): loaded from `.env` via `load_settings()` — exposes `app_name`, `gemini_api_key`, `gemini_live_model`, `gemini_live_voice`, `silence_timeout_ms`, `allow_barge_in`, `audio_input_sample_rate`, `audio_output_sample_rate`, `input_device_index`, `output_device_index`, `prompts_dir`, `sqlite_db_path`, feature flags, post-session hook config, `log_level`, `environment`.
-- `FeatureFlags` (dataclass): `enable_memory`, `enable_triggers`, `enable_checkins`, `enable_web_search`, `enable_post_session_analysis`, `enable_display_adapter`.
+- `Settings` (dataclass): loaded from `.env` via `load_settings()` — exposes `app_name`, `gemini_api_key`, `gemini_live_model`, `gemini_live_voice`, `silence_timeout_ms`, `allow_barge_in`, `vad_start_sensitivity`, `vad_end_sensitivity`, `noise_gate_rms`, `echo_tail_ms`, `audio_input_sample_rate`, `audio_output_sample_rate`, `input_device_index`, `output_device_index`, `prompts_dir`, `sqlite_db_path`, feature flags, sensor trigger config (`sensor_*`), wakeword config (`wakeword_*`), post-session hook config, `log_level`, `environment`.
+- `FeatureFlags` (dataclass): `enable_memory`, `enable_triggers`, `enable_checkins`, `enable_web_search`, `enable_post_session_analysis`, `enable_display_adapter`, `enable_sensor_trigger`, `enable_wakeword`.
 
 ### `care_assistant.triggers.base`
 - `TriggerAdapter` (`Protocol`):
@@ -201,26 +201,26 @@ Single local file at `SQLITE_DB_PATH` (default: `data/assistant.db`). Enable `PR
 - [x] Add unit tests verifying non-diagnostic redactions, factory selection, and live-loop isolation (`tests/test_phase3.py`)
 - [ ] Optional future enhancement (with Phase 5): add a separate append-only `memory_candidates` table so live chat can propose new facts/preferences for caregiver approval without overwriting verified `patient_facts`
 
-### Phase 4 — Raspberry Pi 4B Portability & Hardware Triggers
+### Phase 4 — Raspberry Pi 4B Portability & Hardware Triggers (Code Complete — Pi Hardware Pending)
 - [ ] Validate `uv sync --extra voice --extra rpi` on Raspberry Pi OS (`aarch64`)
-- [ ] Document tested ALSA/PortAudio config and sample device indices (without secrets)
-- [ ] Implement `SensorTriggerAdapter` (GPIO / PIR / ultrasound) behind `TriggerAdapter`
-- [ ] Verify Arch Linux dev fallback still works cleanly with zero GPIO packages installed
+- [x] Document ALSA/PortAudio setup and GPIO wiring notes in `README.md` (no secrets)
+- [x] Implement `SensorTriggerAdapter` (PIR / ultrasonic via lazy `gpiozero` + injectable `SensorBackend`) and `CompositeTriggerAdapter` behind `TriggerAdapter`
+- [x] Verify Arch Linux dev fallback works cleanly with zero GPIO packages installed (`tests/test_phase4.py`)
 
-### Phase 4A — Optional Offline Wakeword Mechanism (Planned)
+### Phase 4A — Optional Offline Wakeword Mechanism (Code Complete — Live Test Pending)
 Design goal: hands-free `START_SESSION` without streaming idle room audio to the cloud and without breaking Arch Linux -> Raspberry Pi 4B portability.
 
-- **Architecture:** Implement `WakeWordTriggerAdapter` (`care_assistant/triggers/wakeword.py`) conforming to the existing `TriggerAdapter` Protocol and gated behind optional `.env` flags (`ENABLE_WAKEWORD=false`, `WAKEWORD_PROVIDER`, `WAKEWORD_MODEL`, `WAKEWORD_THRESHOLD`, `WAKEWORD_COOLDOWN_S`) plus optional `pyproject.toml` extra (`wakeword`).
+- **Architecture:** `WakeWordTriggerAdapter` (`care_assistant/triggers/wakeword.py`) conforms to `TriggerAdapter` and is gated behind optional `.env` flags (`ENABLE_WAKEWORD=false`, `WAKEWORD_PROVIDER`, `WAKEWORD_MODEL`, `WAKEWORD_THRESHOLD`, `WAKEWORD_COOLDOWN_S`) plus optional `pyproject.toml` extra (`wakeword`).
 - **Mic Ownership Rule (Critical for Pi 4B / ALSA):** Pause and close the wakeword audio stream *before* `PipecatGeminiLiveAdapter.start()` opens `LocalAudioTransport`, and resume listening *after* `PipecatGeminiLiveAdapter.stop()` releases the device.
-- **Recommended Engine:** Start with an offline local engine (e.g., `openWakeWord` running via ONNX/TFLite on Pi 4B CPU — zero cloud traffic while idle, custom phrase trainable once product name is chosen). Keep the adapter provider-agnostic so alternatives can be swapped in via `.env`.
-- **Fallback Coexistence:** Always retain `TerminalTriggerAdapter` (and future PIR/ultrasound sensor triggers) so wakeword can be toggled off cleanly during dev/testing.
+- **Recommended Engine:** Offline local `openWakeWord` (zero cloud traffic while idle, custom phrase trainable once product name is chosen). Provider-agnostic `WakeWordEngine` Protocol allows swapping engines cleanly.
+- **Fallback Coexistence:** Always runs alongside `TerminalTriggerAdapter` (and optional sensor triggers) via `CompositeTriggerAdapter`.
 
 Task checklist:
-- [ ] Add optional `wakeword` dependency extra to `pyproject.toml` and placeholder `ENABLE_WAKEWORD` / `WAKEWORD_*` keys to `.env.example`
-- [ ] Define `WakeWordEngine` Protocol and `WakeWordTriggerAdapter` with explicit `pause()` / `resume()` mic-release hooks
-- [ ] Update `SessionOrchestrator` to pause trigger mic capture during active live voice sessions and resume after `END_SESSION`
+- [x] Add optional `wakeword` dependency extra to `pyproject.toml` and `ENABLE_WAKEWORD` / `WAKEWORD_*` keys to `.env.example`
+- [x] Define `WakeWordEngine` / `AudioFrameSource` Protocols and `WakeWordTriggerAdapter` with explicit `pause()` / `resume()` mic-release hooks
+- [x] Update `SessionOrchestrator` to pause trigger mic capture before voice `start()` and resume after `stop()` (plus resume if `start()` fails)
 - [ ] Benchmark CPU usage & false-trigger rate on Arch Linux and Raspberry Pi 4B (`aarch64`) using synthetic room noise
-- [ ] Add unit tests verifying mic release order (`pause` before voice `start`, `resume` after voice `stop`) and cooldown debouncing
+- [x] Add unit tests verifying mic release order (`pause` before voice `start`, `resume` after voice `stop`) and cooldown debouncing (`tests/test_phase4.py`)
 
 ### Phase 5 — Decoupled Caregiver Dashboard
 - [ ] Design read-only caregiver view reading directly from `SQLITE_DB_PATH`

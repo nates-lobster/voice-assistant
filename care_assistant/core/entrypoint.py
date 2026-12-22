@@ -17,7 +17,11 @@ from care_assistant.display.base import DisplayAdapter
 from care_assistant.display.terminal import NoOpDisplayAdapter, TerminalDisplayAdapter
 from care_assistant.memory.sqlite_store import SQLiteMemoryStore
 from care_assistant.memory.tools import build_memory_tools
+from care_assistant.triggers.base import TriggerAdapter
+from care_assistant.triggers.composite import CompositeTriggerAdapter
+from care_assistant.triggers.sensor import SensorTriggerAdapter
 from care_assistant.triggers.terminal import TerminalTriggerAdapter
+from care_assistant.triggers.wakeword import WakeWordTriggerAdapter
 from care_assistant.voice.base import VoiceSessionAdapter
 from care_assistant.voice.mock import MockVoiceSessionAdapter
 from care_assistant.voice.pipecat_gemini import PipecatGeminiLiveAdapter
@@ -75,6 +79,39 @@ def _create_display(settings: Settings) -> DisplayAdapter:
     return NoOpDisplayAdapter()
 
 
+def _create_trigger(settings: Settings, *, dry_run: bool) -> TriggerAdapter:
+    triggers: list[TriggerAdapter] = [TerminalTriggerAdapter()]
+    if dry_run or not settings.features.enable_triggers:
+        return triggers[0]
+
+    if settings.features.enable_sensor_trigger:
+        triggers.append(
+            SensorTriggerAdapter(
+                sensor_type=settings.sensor_type or "pir",
+                gpio_pin=settings.sensor_gpio_pin,
+                echo_pin=settings.sensor_echo_pin,
+                distance_threshold_m=settings.sensor_distance_threshold_m,
+                cooldown_s=settings.sensor_cooldown_s,
+                end_after_absence_s=settings.sensor_end_after_absence_s,
+            )
+        )
+    if settings.features.enable_wakeword:
+        triggers.append(
+            WakeWordTriggerAdapter(
+                provider=settings.wakeword_provider,
+                model_name=settings.wakeword_model,
+                threshold=settings.wakeword_threshold,
+                cooldown_s=settings.wakeword_cooldown_s,
+                sample_rate=settings.audio_input_sample_rate,
+                input_device_index=settings.input_device_index,
+            )
+        )
+
+    if len(triggers) == 1:
+        return triggers[0]
+    return CompositeTriggerAdapter(triggers)
+
+
 def _create_orchestrator(
     settings: Settings,
     *,
@@ -83,7 +120,7 @@ def _create_orchestrator(
     debug_frames: bool = False,
 ) -> SessionOrchestrator:
     display = _create_display(settings)
-    trigger = TerminalTriggerAdapter()
+    trigger = _create_trigger(settings, dry_run=dry_run)
 
     memory: SQLiteMemoryStore | None = None
     if settings.features.enable_memory:
@@ -164,6 +201,22 @@ def run_check(settings: Settings) -> int:
         print(f"Post-session analysis enabled (provider={provider}).")
     else:
         print("Post-session analysis disabled.")
+
+    if settings.features.enable_sensor_trigger:
+        print(
+            f"Sensor trigger enabled (type={settings.sensor_type}, gpio={settings.sensor_gpio_pin}, "
+            f"cooldown={settings.sensor_cooldown_s:.1f}s)."
+        )
+    else:
+        print("Sensor trigger disabled (terminal fallback active).")
+
+    if settings.features.enable_wakeword:
+        print(
+            f"Wakeword trigger enabled (provider={settings.wakeword_provider}, "
+            f"model={settings.wakeword_model}, threshold={settings.wakeword_threshold:.2f})."
+        )
+    else:
+        print("Wakeword trigger disabled.")
 
     return 0
 

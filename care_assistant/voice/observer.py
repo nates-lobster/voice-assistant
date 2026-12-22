@@ -183,6 +183,8 @@ class TranscriptAndAudioTracker:
         self._reported_output_active = False
         self._reported_no_response = False
         self._assistant_buffer = ""
+        self._last_assistant_chunk = ""
+        self._last_emitted_assistant_key = ""
         self._last_user_text = ""
         self._last_speech_at: float | None = None
         self._processing_started_at: float | None = None
@@ -289,11 +291,13 @@ class TranscriptAndAudioTracker:
             )
 
     async def record_response_started(self) -> None:
+        self._last_emitted_assistant_key = ""
+        self._last_assistant_chunk = ""
         if self.current_state not in {SessionState.RESPONDING, SessionState.PAUSED}:
             await self.set_state(SessionState.PROCESSING, "Model preparing response...")
 
     async def record_user_transcript(self, text: str) -> None:
-        cleaned = text.strip()
+        cleaned = " ".join(text.split())
         if not cleaned or cleaned == self._last_user_text:
             return
         self._last_user_text = cleaned
@@ -307,21 +311,50 @@ class TranscriptAndAudioTracker:
     async def record_assistant_text(self, text: str) -> None:
         if not text:
             return
+        # Guard against duplicate consecutive chunks emitted by parallel hooks/frame types.
+        if text.strip() and text == self._last_assistant_chunk:
+            return
+        self._last_assistant_chunk = text
         self._assistant_buffer = _join_text_delta(self._assistant_buffer, text)
         await self.set_state(SessionState.RESPONDING, "Model responding...")
+
+    async def record_assistant_turn_final(self, text: str) -> None:
+        """Accept a finalized assistant message (e.g. aggregator hook) without duplicating."""
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        norm = " ".join(cleaned.lower().split())
+        if self._assistant_buffer.strip():
+            # Streaming buffer is already populated for this turn; flush that instead.
+            await self.flush_assistant_turn()
+            return
+        if norm and norm == self._last_emitted_assistant_key:
+            return
+        self._last_emitted_assistant_key = norm
+        self._last_user_text = ""
+        if self.on_transcript is not None:
+            await self.on_transcript(
+                TranscriptTurn(session_id=self.session_id, role="assistant", text=cleaned)
+            )
 
     async def flush_assistant_turn(self, *, return_to_listening: bool = True) -> None:
         """Emit any buffered assistant text and warn if a turn produced zero audio."""
         text = self._assistant_buffer.strip()
         audio_in_turn = self.output_audio_chunks_in_turn
         self._assistant_buffer = ""
+        self._last_assistant_chunk = ""
         self.output_audio_chunks_in_turn = 0
         self._last_speech_at = None
 
-        if text and self.on_transcript is not None:
-            await self.on_transcript(
-                TranscriptTurn(session_id=self.session_id, role="assistant", text=text)
-            )
+        if text:
+            norm = " ".join(text.lower().split())
+            if norm != self._last_emitted_assistant_key:
+                self._last_emitted_assistant_key = norm
+                self._last_user_text = ""
+                if self.on_transcript is not None:
+                    await self.on_transcript(
+                        TranscriptTurn(session_id=self.session_id, role="assistant", text=text)
+                    )
         if text and audio_in_turn == 0:
             await self._emit_notice(
                 "Model sent text with 0 audio chunks in this turn — check Gemini Live audio modality/model config."

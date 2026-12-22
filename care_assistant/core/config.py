@@ -26,6 +26,8 @@ class FeatureFlags:
     enable_web_search: bool = False
     enable_post_session_analysis: bool = False
     enable_display_adapter: bool = True
+    enable_sensor_trigger: bool = False
+    enable_wakeword: bool = False
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,16 @@ class Settings:
     prompts_dir: Path = Path("prompts")
     sqlite_db_path: Path = Path("data/assistant.db")
     features: FeatureFlags = field(default_factory=FeatureFlags)
+    sensor_type: str = ""
+    sensor_gpio_pin: int = 17
+    sensor_echo_pin: int | None = 24
+    sensor_distance_threshold_m: float = 1.2
+    sensor_cooldown_s: float = 15.0
+    sensor_end_after_absence_s: float = 0.0
+    wakeword_provider: str = "openwakeword"
+    wakeword_model: str = "hey_jarvis"
+    wakeword_threshold: float = 0.5
+    wakeword_cooldown_s: float = 4.0
     post_session_provider: str = ""
     post_session_model: str = ""
     post_session_api_key: str = ""
@@ -92,6 +104,8 @@ class Settings:
             "output_device_index": self.output_device_index,
             "prompts_dir": str(self.prompts_dir),
             "sqlite_db_path": str(self.sqlite_db_path),
+            "sensor_type": self.sensor_type or "(disabled)",
+            "wakeword_model": self.wakeword_model if self.features.enable_wakeword else "(disabled)",
             "features": {
                 "enable_memory": self.features.enable_memory,
                 "enable_triggers": self.features.enable_triggers,
@@ -99,6 +113,8 @@ class Settings:
                 "enable_web_search": self.features.enable_web_search,
                 "enable_post_session_analysis": self.features.enable_post_session_analysis,
                 "enable_display_adapter": self.features.enable_display_adapter,
+                "enable_sensor_trigger": self.features.enable_sensor_trigger,
+                "enable_wakeword": self.features.enable_wakeword,
             },
         }
 
@@ -159,6 +175,15 @@ def _parse_optional_int(raw: str | None, *, key: str) -> int | None:
         raise ConfigError(f"Invalid integer for {key}: {raw!r} (leave blank for OS default).") from exc
 
 
+def _parse_float(raw: str | None, *, default: float, key: str) -> float:
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError as exc:
+        raise ConfigError(f"Invalid float for {key}: {raw!r}.") from exc
+
+
 def load_settings(
     env_file: Path | str | None = Path(".env"),
     environ: Mapping[str, str] | None = None,
@@ -214,6 +239,12 @@ def load_settings(
         enable_display_adapter=_parse_bool(
             source.get("ENABLE_DISPLAY_ADAPTER"), default=True, key="ENABLE_DISPLAY_ADAPTER"
         ),
+        enable_sensor_trigger=_parse_bool(
+            source.get("ENABLE_SENSOR_TRIGGER"), default=False, key="ENABLE_SENSOR_TRIGGER"
+        ),
+        enable_wakeword=_parse_bool(
+            source.get("ENABLE_WAKEWORD"), default=False, key="ENABLE_WAKEWORD"
+        ),
     )
 
     vad_start = (source.get("VAD_START_SENSITIVITY", "").strip() or "LOW").upper()
@@ -239,6 +270,48 @@ def load_settings(
     if echo_tail_ms < 0:
         raise ConfigError("ECHO_TAIL_MS must be >= 0.")
 
+    sensor_type = source.get("SENSOR_TYPE", "").strip().lower()
+    if sensor_type and sensor_type not in {"pir", "ultrasonic"}:
+        raise ConfigError(
+            f"Invalid SENSOR_TYPE: {sensor_type!r} (expected 'pir', 'ultrasonic', or blank)."
+        )
+    if features.enable_sensor_trigger and not sensor_type:
+        raise ConfigError("ENABLE_SENSOR_TRIGGER=true requires SENSOR_TYPE=pir or ultrasonic.")
+
+    sensor_distance_threshold_m = _parse_float(
+        source.get("SENSOR_DISTANCE_THRESHOLD_M"),
+        default=1.2,
+        key="SENSOR_DISTANCE_THRESHOLD_M",
+    )
+    if sensor_distance_threshold_m <= 0:
+        raise ConfigError("SENSOR_DISTANCE_THRESHOLD_M must be > 0.")
+
+    sensor_cooldown_s = _parse_float(
+        source.get("SENSOR_COOLDOWN_S"), default=15.0, key="SENSOR_COOLDOWN_S"
+    )
+    if sensor_cooldown_s < 0:
+        raise ConfigError("SENSOR_COOLDOWN_S must be >= 0.")
+
+    sensor_end_after_absence_s = _parse_float(
+        source.get("SENSOR_END_AFTER_ABSENCE_S"),
+        default=0.0,
+        key="SENSOR_END_AFTER_ABSENCE_S",
+    )
+    if sensor_end_after_absence_s < 0:
+        raise ConfigError("SENSOR_END_AFTER_ABSENCE_S must be >= 0.")
+
+    wakeword_threshold = _parse_float(
+        source.get("WAKEWORD_THRESHOLD"), default=0.5, key="WAKEWORD_THRESHOLD"
+    )
+    if not (0.0 < wakeword_threshold <= 1.0):
+        raise ConfigError("WAKEWORD_THRESHOLD must be in (0.0, 1.0].")
+
+    wakeword_cooldown_s = _parse_float(
+        source.get("WAKEWORD_COOLDOWN_S"), default=4.0, key="WAKEWORD_COOLDOWN_S"
+    )
+    if wakeword_cooldown_s < 0:
+        raise ConfigError("WAKEWORD_COOLDOWN_S must be >= 0.")
+
     return Settings(
         app_name=app_name,
         gemini_api_key=resolved_api_key,
@@ -263,6 +336,22 @@ def load_settings(
         prompts_dir=Path(source.get("PROMPTS_DIR", "").strip() or "prompts"),
         sqlite_db_path=Path(source.get("SQLITE_DB_PATH", "").strip() or "data/assistant.db"),
         features=features,
+        sensor_type=sensor_type,
+        sensor_gpio_pin=_parse_int(
+            source.get("SENSOR_GPIO_PIN"), default=17, key="SENSOR_GPIO_PIN"
+        ),
+        sensor_echo_pin=_parse_optional_int(
+            source.get("SENSOR_ECHO_PIN"), key="SENSOR_ECHO_PIN"
+        )
+        if source.get("SENSOR_ECHO_PIN") not in {None, ""}
+        else 24,
+        sensor_distance_threshold_m=sensor_distance_threshold_m,
+        sensor_cooldown_s=sensor_cooldown_s,
+        sensor_end_after_absence_s=sensor_end_after_absence_s,
+        wakeword_provider=source.get("WAKEWORD_PROVIDER", "").strip().lower() or "openwakeword",
+        wakeword_model=source.get("WAKEWORD_MODEL", "").strip() or "hey_jarvis",
+        wakeword_threshold=wakeword_threshold,
+        wakeword_cooldown_s=wakeword_cooldown_s,
         post_session_provider=source.get("POST_SESSION_PROVIDER", "").strip(),
         post_session_model=source.get("POST_SESSION_MODEL", "").strip(),
         post_session_api_key=source.get("POST_SESSION_API_KEY", "").strip(),

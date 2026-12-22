@@ -27,6 +27,11 @@ rpi = [
     "gpiozero>=2.0",
 ]
 
+# Optional offline wakeword trigger (Phase 4A, local CPU inference).
+wakeword = [
+    "openwakeword>=0.6.0",
+]
+
 # Development & testing tools.
 dev = [
     "pytest>=8.0",

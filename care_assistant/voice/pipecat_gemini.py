@@ -106,6 +106,7 @@ class PipecatGeminiLiveAdapter:
         pause_gate = _build_pause_gate(
             pipecat_mods["FrameProcessor"],
             pipecat_mods["InputAudioRawFrame"],
+            pipecat_mods["TranscriptionFrameTypes"],
             is_paused=lambda: self._paused,
             tracker=self._tracker,
             audio_gate=half_duplex_gate,
@@ -144,7 +145,11 @@ class PipecatGeminiLiveAdapter:
         self._audio_gate = half_duplex_gate
 
         _register_tool_handlers(llm, tools)
-        self._register_transcript_handlers(llm, self._tracker)
+        self._register_transcript_handlers(
+            llm,
+            self._tracker,
+            has_output_text_frames=bool(pipecat_mods["AssistantTextFrameTypes"]),
+        )
 
         user_agg, assistant_agg, initial_context = _build_context_aggregators(
             pipecat_mods,
@@ -356,6 +361,8 @@ class PipecatGeminiLiveAdapter:
         self,
         llm: Any,
         tracker: TranscriptAndAudioTracker,
+        *,
+        has_output_text_frames: bool = True,
     ) -> None:
         """Backup event hooks for Pipecat releases that emit service-level transcript events."""
         if not hasattr(llm, "event_handler"):
@@ -370,14 +377,17 @@ class PipecatGeminiLiveAdapter:
         except Exception:
             logger.debug("on_input_transcription event not exposed")
 
-        try:
-            @llm.event_handler("on_output_transcription")
-            async def _on_output(_service: Any, transcription: Any) -> None:
-                text = _extract_transcript_text(transcription)
-                if text:
-                    await tracker.record_assistant_text(text)
-        except Exception:
-            logger.debug("on_output_transcription event not exposed")
+        # Only subscribe to on_output_transcription when downstream text frames are unavailable;
+        # subscribing to both doubles every chunk in GeminiLiveLLMService.
+        if not has_output_text_frames:
+            try:
+                @llm.event_handler("on_output_transcription")
+                async def _on_output(_service: Any, transcription: Any) -> None:
+                    text = _extract_transcript_text(transcription)
+                    if text:
+                        await tracker.record_assistant_text(text)
+            except Exception:
+                logger.debug("on_output_transcription event not exposed")
 
     def _register_aggregator_handlers(
         self,
@@ -402,8 +412,7 @@ class PipecatGeminiLiveAdapter:
                 async def _on_assistant_turn(_agg: Any, message: Any) -> None:
                     text = _extract_transcript_text(message)
                     if text:
-                        await tracker.record_assistant_text(text)
-                        await tracker.flush_assistant_turn()
+                        await tracker.record_assistant_turn_final(text)
             except Exception:
                 logger.debug("on_assistant_turn_stopped hook unavailable")
 
@@ -493,9 +502,11 @@ def _import_pipecat() -> dict[str, Any]:
         "TranscriptionFrameTypes": _optional_frame_types(
             frames_mod, ("TranscriptionFrame",)
         ),
+        # Pick ONE canonical text frame class because GeminiLiveLLMService pushes both
+        # LLMTextFrame and TTSTextFrame for each output transcription chunk.
         "AssistantTextFrameTypes": _optional_frame_types(
             frames_mod, ("TTSTextFrame", "LLMTextFrame", "TextFrame")
-        ),
+        )[:1],
         "ResponseStartFrameTypes": _optional_frame_types(
             frames_mod, ("LLMFullResponseStartFrame", "BotStartedSpeakingFrame")
         ),
@@ -773,17 +784,24 @@ def _register_tool_handlers(llm: Any, tools: Sequence[Any]) -> None:
 def _build_pause_gate(
     frame_processor_cls: type[Any],
     input_audio_frame_cls: type[Any],
+    transcript_frame_types: tuple[type[Any], ...],
     *,
     is_paused: Callable[[], bool],
     tracker: TranscriptAndAudioTracker,
     audio_gate: HalfDuplexAudioGate,
     sample_rate: int,
 ) -> Any:
-    """Drop mic frames while paused and apply half-duplex buffering / noise gating."""
+    """Drop mic frames while paused, apply half-duplex buffering, and capture upstream transcripts."""
 
     class _AudioPauseGate(frame_processor_cls):  # type: ignore[misc,valid-type]
         async def process_frame(self, frame: Any, direction: Any) -> None:
             await super().process_frame(frame, direction)
+            # GeminiLiveLLMService pushes user TranscriptionFrame UPSTREAM, so inspect here too.
+            if transcript_frame_types and isinstance(frame, transcript_frame_types):
+                text = getattr(frame, "text", "") or ""
+                await tracker.record_user_transcript(str(text))
+                await self.push_frame(frame, direction)
+                return
             if isinstance(frame, input_audio_frame_cls):
                 if is_paused():
                     audio_gate.clear()

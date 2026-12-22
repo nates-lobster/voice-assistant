@@ -132,6 +132,7 @@ class SessionOrchestrator:
                 prompt_version="markdown-v1",
             )
 
+        await self._pause_trigger()
         try:
             await self.voice.start(session_id=session_id, system_prompt=system_prompt, tools=self.tools)
         except Exception as exc:
@@ -139,6 +140,7 @@ class SessionOrchestrator:
             self._state = SessionState.IDLE
             if self.memory is not None and self.settings.features.enable_memory:
                 self.memory.end_session(session_id, status="error")
+            await self._resume_trigger()
             await self.display.show_notice(f"Could not start live voice session: {exc}")
             logger.exception("Failed to start voice session %s", session_id)
             return
@@ -202,7 +204,18 @@ class SessionOrchestrator:
         if event.metadata.get("exit_app"):
             self._stop_event.set()
         else:
+            await self._resume_trigger()
             self._state = SessionState.IDLE
+
+    async def _pause_trigger(self) -> None:
+        pause_fn = getattr(self.trigger, "pause", None)
+        if callable(pause_fn):
+            await pause_fn()
+
+    async def _resume_trigger(self) -> None:
+        resume_fn = getattr(self.trigger, "resume", None)
+        if callable(resume_fn):
+            await resume_fn()
 
     async def _shutdown(self) -> None:
         try:

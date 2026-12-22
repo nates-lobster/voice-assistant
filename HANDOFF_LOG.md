@@ -212,3 +212,30 @@
   - None.
 - **Recommended next step:**
   - Pull changes on Arch Linux and optionally set `ENABLE_POST_SESSION_ANALYSIS=true` and `POST_SESSION_PROVIDER=gemini` to test Gemini-generated summaries after `end`. Next major milestone is Phase 4 (Raspberry Pi 4B + sensors), Phase 4A (wakeword), or Phase 5 (caregiver dashboard).
+
+---
+
+### 2026-12-21T18:30-08:00 — Agent B (Architect) — Transcript capture/dedup fixes + Phase 4 & 4A triggers
+- **Branch:** `main`
+- **Files touched:**
+  - `care_assistant/voice/observer.py`, `care_assistant/voice/pipecat_gemini.py` (fixed missing upstream user `TranscriptionFrame` capture + eliminated doubled assistant chunks and duplicate assistant turn logging)
+  - `care_assistant/triggers/sensor.py` (new Phase 4 `SensorTriggerAdapter` + lazy `GpioZeroSensorBackend` + injectable `SensorBackend`)
+  - `care_assistant/triggers/composite.py` (new `CompositeTriggerAdapter` forwarding `pause()`/`resume()`)
+  - `care_assistant/triggers/wakeword.py` (new Phase 4A `WakeWordTriggerAdapter` + lazy `OpenWakeWordEngine`/`PyAudioFrameSource` with strict mic-release `pause()`/`resume()`)
+  - `care_assistant/core/config.py`, `care_assistant/core/orchestrator.py`, `care_assistant/core/entrypoint.py`
+  - `.env.example`, `pyproject.toml`, `PLAN.md`, `README.md`, `tests/test_phase4.py`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Diagnosed from Arch Linux logs:
+    1. **0 user utterances in summary:** Pipecat's `GeminiLiveLLMService._handle_msg_input_transcription` pushes `TranscriptionFrame` **upstream**, so our downstream `output_observer` never saw it. Fixed by inspecting `TranscriptionFrame` inside `_AudioPauseGate` (upstream of `llm`).
+    2. **Doubled assistant text & 12 rows for 6 messages:** `GeminiLiveLLMService` emits both `LLMTextFrame` and `TTSTextFrame` for each chunk, and we also subscribed to `on_output_transcription` and `on_assistant_turn_stopped`. Fixed by selecting one canonical downstream text frame class, disabling redundant `on_output_transcription` when text frames exist, suppressing duplicate consecutive chunks, and deduplicating `on_assistant_turn_stopped` via `record_assistant_turn_final()`.
+  - Implemented Phase 4 (`SensorTriggerAdapter` for PIR/ultrasonic with cooldown + optional absence auto-end) and Phase 4A (`WakeWordTriggerAdapter` with strict ALSA mic release before `voice.start()` and re-acquire after `voice.stop()`), wired via `CompositeTriggerAdapter` so terminal commands always stay available.
+- **Interface / `.env` / SQLite schema changes:**
+  - Added `.env` keys: `ENABLE_SENSOR_TRIGGER`, `SENSOR_TYPE`, `SENSOR_GPIO_PIN`, `SENSOR_ECHO_PIN`, `SENSOR_DISTANCE_THRESHOLD_M`, `SENSOR_COOLDOWN_S`, `SENSOR_END_AFTER_ABSENCE_S`, `ENABLE_WAKEWORD`, `WAKEWORD_PROVIDER`, `WAKEWORD_MODEL`, `WAKEWORD_THRESHOLD`, `WAKEWORD_COOLDOWN_S`.
+  - Added `wakeword` optional extra (`openwakeword>=0.6.0`) to `pyproject.toml`.
+  - Added `enable_sensor_trigger` and `enable_wakeword` to `FeatureFlags`.
+  - No SQLite schema changes.
+- **Errors / blockers / open questions:**
+  - Hardware PIR/ultrasonic sensor and live `openWakeWord` testing pending until connected on Arch Linux / Raspberry Pi 4B (`aarch64`).
+- **Recommended next step:**
+  - Pull changes on Arch Linux, run one short voice conversation with `ENABLE_POST_SESSION_ANALYSIS=true` and `POST_SESSION_PROVIDER=gemini` to confirm user transcripts now appear and assistant text is clean/single (no doubling). Optionally test `uv sync --extra voice --extra wakeword` with `ENABLE_WAKEWORD=true`. Next milestone is **Phase 5** (read-only caregiver dashboard) or optional `memory_candidates` caregiver-approval queue.
+

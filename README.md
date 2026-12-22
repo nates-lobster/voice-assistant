@@ -8,7 +8,7 @@ Modular, proactive, real-time voice assistant for Alzheimer's and dementia care 
 
 ## Status
 
-**Phase 3 code is complete** (live Pipecat + Gemini Live voice loop working on Arch Linux with calm half-duplex buffering, SQLite WAL memory, read-only live fact tools, synthetic seeding, and post-session non-diagnostic analysis). See [`AGENTS.md`](AGENTS.md) for agent onboarding, [`PLAN.md`](PLAN.md) for the full phased roadmap, and [`HANDOFF_LOG.md`](HANDOFF_LOG.md) for the latest handoffs.
+**Phase 4 & 4A code are complete** (live Pipecat + Gemini Live voice loop working on Arch Linux, SQLite WAL memory, Gemini/Anthropic/local post-session analysis, optional GPIO sensor trigger adapter, and optional offline wakeword trigger with strict ALSA mic handoff). See [`AGENTS.md`](AGENTS.md) for agent onboarding, [`PLAN.md`](PLAN.md) for the full phased roadmap, and [`HANDOFF_LOG.md`](HANDOFF_LOG.md) for the latest handoffs.
 
 ## Stack & Design Principles
 
@@ -16,8 +16,8 @@ Modular, proactive, real-time voice assistant for Alzheimer's and dementia care 
 - **Live voice pipeline:** Pipecat + Gemini Live (single-stream speech-to-speech; **no** cascaded VAD -> STT -> LLM -> TTS pipeline)
 - **Persistence:** Local single-file SQLite (`sqlite3`, stored under gitignored `data/`)
 - **Portability:** Developed on Arch Linux (`x86_64`), targeted at Raspberry Pi 4B (`aarch64`)
-- **Hardware abstraction:** Triggers (sensors) and displays sit behind abstract Protocols with local terminal/keyboard fallbacks
-- **Post-session reasoning:** Optional async hook (e.g., Claude Haiku 5.5) strictly outside the live voice loop
+- **Hardware abstraction:** Triggers (sensors & wakeword) and displays sit behind abstract Protocols with local terminal/keyboard fallbacks
+- **Post-session reasoning:** Optional async hook (Gemini, Claude Haiku 5.5, or offline local) strictly outside the live voice loop
 
 ## Quickstart (Local Check & Dry Run)
 
@@ -44,15 +44,25 @@ uv run ruff check .
 System audio prerequisite (`PortAudio`):
 
 - **Arch Linux:** `sudo pacman -S portaudio`
-- **Raspberry Pi OS (`aarch64`):** `sudo apt-get install -y portaudio19-dev python3-pyaudio alsa-utils`
+- **Raspberry Pi OS (`aarch64`):** `sudo apt-get install -y portaudio19-dev python3-pyaudio alsa-utils python3-gpiozero`
 
-Then install the voice extra:
+Then install the extras you need:
 
 ```bash
+# Voice loop only (Arch Linux / Pi 4B)
 uv sync --extra voice --extra dev
+
+# With optional Raspberry Pi GPIO sensors (Phase 4) and/or offline wakeword (Phase 4A)
+uv sync --extra voice --extra rpi --extra wakeword
 ```
 
-*(Optional extras reserved for later phases: `--extra analysis`, `--extra rpi`.)*
+### Raspberry Pi 4B & Sensor Trigger Notes (Phase 4)
+
+- Run `uv run python scripts/list_audio_devices.py` to inspect ALSA/PortAudio device indices, then set `INPUT_DEVICE_INDEX` / `OUTPUT_DEVICE_INDEX` in `.env` (leave blank for OS default).
+- Set `ENABLE_SENSOR_TRIGGER=true` and `SENSOR_TYPE=pir` (default BCM `SENSOR_GPIO_PIN=17`) or `SENSOR_TYPE=ultrasonic` (`SENSOR_GPIO_PIN=23`, `SENSOR_ECHO_PIN=24` — use a voltage divider on 5V HC-SR04 echo pins before connecting to a 3.3V Pi GPIO pin).
+- Set `ENABLE_WAKEWORD=true` to enable local offline `openWakeWord` detection (`WAKEWORD_MODEL="hey_jarvis"` default test phrase). The terminal keyboard trigger stays active alongside sensors and wakeword, and the wakeword mic stream closes cleanly before every live voice session.
+
+*(Optional extra for Anthropic/Gemini post-session analysis: `--extra analysis`.)*
 
 ## Multi-Agent Coordination
 
