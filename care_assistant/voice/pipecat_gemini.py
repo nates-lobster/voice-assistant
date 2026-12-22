@@ -31,8 +31,14 @@ class VoiceDependencyError(RuntimeError):
 class PipecatGeminiLiveAdapter:
     """Single-stream speech-to-speech pipeline using Pipecat and Gemini Live.
 
-    Pipeline topology (strictly non-cascaded):
-        transport.input() -> pause_gate -> GeminiLiveLLMService -> output_observer -> transport.output()
+    Pipeline topology (strictly non-cascaded — no separate STT or TTS stages):
+        transport.input()
+          -> pause_gate
+          -> [user_aggregator]   (LLMContextAggregatorPair, when available)
+          -> GeminiLiveLLMService
+          -> output_observer
+          -> transport.output()
+          -> [assistant_aggregator]
     """
 
     def __init__(
@@ -56,7 +62,9 @@ class PipecatGeminiLiveAdapter:
         self._task: Any | None = None
         self._runner_task: asyncio.Task[None] | None = None
         self._greet_task: asyncio.Task[None] | None = None
+        self._diag_task: asyncio.Task[None] | None = None
         self._tracker: TranscriptAndAudioTracker | None = None
+        self._llm: Any | None = None
 
     async def start(
         self,
@@ -121,19 +129,27 @@ class PipecatGeminiLiveAdapter:
             silence_timeout_ms=self.settings.silence_timeout_ms,
             tools=tools,
         )
+        self._llm = llm
 
         _register_tool_handlers(llm, tools)
         self._register_transcript_handlers(llm, self._tracker)
 
-        pipeline = pipecat_mods["Pipeline"](
-            [
-                transport.input(),
-                pause_gate,
-                llm,
-                output_observer,
-                transport.output(),
-            ]
+        user_agg, assistant_agg, initial_context = _build_context_aggregators(
+            pipecat_mods,
+            llm=llm,
+            system_prompt=system_prompt,
+            tools=tools,
         )
+        self._register_aggregator_handlers(user_agg, assistant_agg, self._tracker)
+
+        stages: list[Any] = [transport.input(), pause_gate]
+        if user_agg is not None:
+            stages.append(user_agg)
+        stages.extend([llm, output_observer, transport.output()])
+        if assistant_agg is not None:
+            stages.append(assistant_agg)
+
+        pipeline = pipecat_mods["Pipeline"](stages)
 
         pipeline_params = _build_pipeline_params(
             pipecat_mods["PipelineParams"],
@@ -148,18 +164,28 @@ class PipecatGeminiLiveAdapter:
         self._task = task
         self._runner_task = asyncio.create_task(runner.run(task))
 
-        if self.greet_on_start:
-            self._greet_task = asyncio.create_task(self._send_greeting_prompt(task, pipecat_mods))
+        # Kick off context initialization / optional greeting once WebSocket finishes connecting.
+        if initial_context is not None or self.greet_on_start:
+            self._greet_task = asyncio.create_task(
+                self._initialize_context_and_optional_greeting(
+                    task,
+                    pipecat_mods,
+                    has_context_aggregator=(user_agg is not None),
+                    initial_context=initial_context,
+                )
+            )
+
+        if self.debug_frames:
+            self._diag_task = asyncio.create_task(self._log_delayed_llm_state(llm))
 
         logger.info(
-            "Started Gemini Live session %s (model=%s, voice=%s, in=%dHz, out=%dHz, in_dev=%s, out_dev=%s, silence=%dms, barge_in=%s, greet=%s, debug_frames=%s)",
+            "Started Gemini Live session %s (model=%s, voice=%s, context_agg=%s, in=%dHz, out=%dHz, silence=%dms, barge_in=%s, greet=%s, debug_frames=%s)",
             session_id,
             self.settings.gemini_live_model or "default",
             self.settings.gemini_live_voice or "default",
+            user_agg is not None,
             self.settings.audio_input_sample_rate,
             self.settings.audio_output_sample_rate,
-            self.settings.input_device_index,
-            self.settings.output_device_index,
             self.settings.silence_timeout_ms,
             self.settings.allow_barge_in,
             self.greet_on_start,
@@ -174,23 +200,27 @@ class PipecatGeminiLiveAdapter:
         logger.info("Voice session %s paused=%s", self._session_id, paused)
 
     async def stop(self) -> None:
-        """Cancel the Pipecat pipeline task, flush transcripts, and report audio stats."""
+        """Cancel background tasks and Pipecat pipeline, flush transcripts, report audio stats."""
         task = self._task
         runner_task = self._runner_task
         greet_task = self._greet_task
+        diag_task = self._diag_task
         tracker = self._tracker
         self._task = None
         self._runner_task = None
         self._greet_task = None
+        self._diag_task = None
         self._tracker = None
+        self._llm = None
         self._paused = False
 
-        if greet_task is not None and not greet_task.done():
-            greet_task.cancel()
-            try:
-                await greet_task
-            except asyncio.CancelledError:
-                pass
+        for bg_task in (greet_task, diag_task):
+            if bg_task is not None and not bg_task.done():
+                bg_task.cancel()
+                try:
+                    await bg_task
+                except asyncio.CancelledError:
+                    pass
 
         if task is not None and hasattr(task, "cancel"):
             try:
@@ -213,44 +243,98 @@ class PipecatGeminiLiveAdapter:
 
         self._session_id = None
 
-    async def _send_greeting_prompt(self, task: Any, mods: dict[str, Any]) -> None:
-        """Queue a brief spoken greeting prompt to bisect output playback vs. mic VAD."""
+    async def _initialize_context_and_optional_greeting(
+        self,
+        task: Any,
+        mods: dict[str, Any],
+        *,
+        has_context_aggregator: bool,
+        initial_context: Any | None,
+    ) -> None:
+        """Initialize Gemini Live context frame and optionally ask for a brief spoken greeting."""
         try:
+            # Give the Gemini Live WebSocket a moment to finish setupComplete.
             await asyncio.sleep(1.5)
-            if self._tracker is not None:
-                await self._tracker.set_state(
-                    SessionState.PROCESSING,
-                    "Sending greeting test prompt to Gemini Live...",
-                )
-            greeting_messages = [
-                {
+
+            frames_to_queue: list[Any] = []
+            ctx_frame_cls = mods.get("LLMContextFrame")
+            append_cls = mods.get("LLMMessagesAppendFrame")
+            msg_frame_cls = mods.get("LLMMessagesFrame")
+            run_frame_cls = mods.get("LLMRunFrame")
+
+            if initial_context is not None and ctx_frame_cls is not None and not self.greet_on_start:
+                frames_to_queue.append(ctx_frame_cls(initial_context))
+
+            if self.greet_on_start:
+                if self._tracker is not None:
+                    await self._tracker.set_state(
+                        SessionState.PROCESSING,
+                        "Sending greeting test prompt to Gemini Live...",
+                    )
+                greeting_msg = {
                     "role": "user",
                     "content": "Please say a brief, warm one-sentence hello so I can confirm audio works.",
                 }
-            ]
-            append_cls = mods.get("LLMMessagesAppendFrame")
-            msg_frame_cls = mods.get("LLMMessagesFrame")
-            text_frame_cls = mods.get("InputTextRawFrame")
-            if append_cls is not None:
-                frame = append_cls(greeting_messages, run_llm=True)
-            elif msg_frame_cls is not None:
-                frame = msg_frame_cls(greeting_messages)
-            elif text_frame_cls is not None:
-                frame = text_frame_cls(greeting_messages[0]["content"])
-            else:
-                if self.on_notice is not None:
-                    await self.on_notice("Could not send --greet: no compatible message frame found.")
+                if has_context_aggregator and append_cls is not None:
+                    frames_to_queue.append(append_cls([greeting_msg], run_llm=True))
+                elif initial_context is not None and ctx_frame_cls is not None:
+                    if hasattr(initial_context, "add_message"):
+                        initial_context.add_message(greeting_msg)
+                    elif hasattr(initial_context, "messages"):
+                        initial_context.messages.append(greeting_msg)
+                    frames_to_queue.append(ctx_frame_cls(initial_context))
+                    if run_frame_cls is not None:
+                        frames_to_queue.append(run_frame_cls())
+                elif msg_frame_cls is not None:
+                    frames_to_queue.append(msg_frame_cls([greeting_msg]))
+
+            if not frames_to_queue:
                 return
 
-            await task.queue_frames([frame])
+            await task.queue_frames(frames_to_queue)
             if self.on_notice is not None:
-                await self.on_notice(f"Queued greeting test ({type(frame).__name__}).")
+                names = ", ".join(type(f).__name__ for f in frames_to_queue)
+                await self.on_notice(
+                    f"Queued session init ({names}, context_agg={has_context_aggregator})."
+                )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.exception("Greeting test prompt failed")
+            logger.exception("Context/greeting initialization failed")
             if self.on_notice is not None:
-                await self.on_notice(f"Greeting test failed: {exc}")
+                await self.on_notice(f"Greeting/context init failed: {exc}")
+
+    async def _log_delayed_llm_state(self, llm: Any) -> None:
+        """One-time diagnostic dump of GeminiLiveLLMService internal readiness flags."""
+        try:
+            await asyncio.sleep(5.0)
+            if self._tracker is None or self._tracker.output_audio_chunks > 0:
+                return
+            state_parts: list[str] = []
+            for attr in (
+                "_session",
+                "_websocket",
+                "_connection",
+                "_ready",
+                "_ready_for_realtime_input",
+                "_context_set",
+                "_run_llm_when_session_ready",
+                "_model_name",
+                "_voice_id",
+                "_settings",
+            ):
+                if hasattr(llm, attr):
+                    val = getattr(llm, attr)
+                    if attr in {"_session", "_websocket", "_connection"}:
+                        state_parts.append(f"{attr}={'set' if val is not None else 'None'}")
+                    elif attr == "_settings":
+                        state_parts.append(f"_settings={type(val).__name__}")
+                    else:
+                        state_parts.append(f"{attr}={val!r}")
+            if self.on_notice is not None and state_parts:
+                await self.on_notice(f"[llm-state] {', '.join(state_parts)}")
+        except asyncio.CancelledError:
+            raise
 
     def _register_transcript_handlers(
         self,
@@ -268,7 +352,7 @@ class PipecatGeminiLiveAdapter:
                 if text:
                     await tracker.record_user_transcript(text)
         except Exception:
-            logger.debug("on_input_transcription event not exposed; relying on frame observer")
+            logger.debug("on_input_transcription event not exposed")
 
         try:
             @llm.event_handler("on_output_transcription")
@@ -277,7 +361,35 @@ class PipecatGeminiLiveAdapter:
                 if text:
                     await tracker.record_assistant_text(text)
         except Exception:
-            logger.debug("on_output_transcription event not exposed; relying on frame observer")
+            logger.debug("on_output_transcription event not exposed")
+
+    def _register_aggregator_handlers(
+        self,
+        user_agg: Any | None,
+        assistant_agg: Any | None,
+        tracker: TranscriptAndAudioTracker,
+    ) -> None:
+        """Hook universal LLMContextAggregatorPair turn events for reliable transcripts."""
+        if user_agg is not None and hasattr(user_agg, "event_handler"):
+            try:
+                @user_agg.event_handler("on_user_turn_stopped")
+                async def _on_user_turn(_agg: Any, _strategy: Any, message: Any) -> None:
+                    text = _extract_transcript_text(message)
+                    if text:
+                        await tracker.record_user_transcript(text)
+            except Exception:
+                logger.debug("on_user_turn_stopped hook unavailable")
+
+        if assistant_agg is not None and hasattr(assistant_agg, "event_handler"):
+            try:
+                @assistant_agg.event_handler("on_assistant_turn_stopped")
+                async def _on_assistant_turn(_agg: Any, message: Any) -> None:
+                    text = _extract_transcript_text(message)
+                    if text:
+                        await tracker.record_assistant_text(text)
+                        await tracker.flush_assistant_turn()
+            except Exception:
+                logger.debug("on_assistant_turn_stopped hook unavailable")
 
 
 def _extract_transcript_text(payload: Any) -> str:
@@ -342,6 +454,20 @@ def _import_pipecat() -> dict[str, Any]:
             "Run `uv sync --extra voice` with a Gemini Live-compatible version."
         )
 
+    # Optional universal context aggregator (needed for Gemini Live LLMMessagesAppendFrame / context init).
+    llm_context_cls: Any | None = None
+    aggregator_pair_cls: Any | None = None
+    try:
+        from pipecat.processors.aggregators.llm_context import LLMContext
+        from pipecat.processors.aggregators.llm_response_universal import (
+            LLMContextAggregatorPair,
+        )
+
+        llm_context_cls = LLMContext
+        aggregator_pair_cls = LLMContextAggregatorPair
+    except ImportError:
+        logger.debug("Universal LLMContextAggregatorPair not available in this Pipecat version")
+
     return {
         "FrameProcessor": FrameProcessor,
         "InputAudioRawFrame": frames_mod.InputAudioRawFrame,
@@ -361,9 +487,12 @@ def _import_pipecat() -> dict[str, Any]:
             frames_mod, ("LLMFullResponseEndFrame", "BotStoppedSpeakingFrame")
         ),
         "ErrorFrameTypes": _optional_frame_types(frames_mod, ("ErrorFrame",)),
+        "LLMContextFrame": getattr(frames_mod, "LLMContextFrame", None),
         "LLMMessagesAppendFrame": getattr(frames_mod, "LLMMessagesAppendFrame", None),
         "LLMMessagesFrame": getattr(frames_mod, "LLMMessagesFrame", None),
-        "InputTextRawFrame": getattr(frames_mod, "InputTextRawFrame", None),
+        "LLMRunFrame": getattr(frames_mod, "LLMRunFrame", None),
+        "LLMContext": llm_context_cls,
+        "LLMContextAggregatorPair": aggregator_pair_cls,
         "Pipeline": Pipeline,
         "PipelineParams": PipelineParams,
         "PipelineRunner": PipelineRunner,
@@ -374,6 +503,44 @@ def _import_pipecat() -> dict[str, Any]:
         "GeminiModalities": gemini_modalities,
         "GeminiVADParams": gemini_vad_params,
     }
+
+
+def _build_context_aggregators(
+    mods: dict[str, Any],
+    *,
+    llm: Any,
+    system_prompt: str,
+    tools: Sequence[Any],
+) -> tuple[Any | None, Any | None, Any | None]:
+    """Create universal LLMContext + user/assistant aggregators for Gemini Live."""
+    context_cls = mods.get("LLMContext")
+    pair_cls = mods.get("LLMContextAggregatorPair")
+    if context_cls is None or pair_cls is None:
+        return None, None, None
+
+    messages = [{"role": "system", "content": system_prompt}]
+    formatted_tools = _format_tools_for_pipecat(tools) if tools else None
+    try:
+        if formatted_tools is not None:
+            context = context_cls(messages=messages, tools=formatted_tools)
+        else:
+            context = context_cls(messages=messages)
+    except TypeError:
+        try:
+            context = context_cls(messages)
+        except Exception as exc:
+            logger.warning("Could not create LLMContext: %s", exc)
+            return None, None, None
+
+    try:
+        pair = pair_cls(context)
+        if hasattr(pair, "user") and hasattr(pair, "assistant"):
+            return pair.user(), pair.assistant(), context
+        if isinstance(pair, tuple) and len(pair) == 2:
+            return pair[0], pair[1], context
+    except Exception as exc:
+        logger.warning("Could not create LLMContextAggregatorPair: %s", exc)
+    return None, None, context
 
 
 def _build_pipeline_params(

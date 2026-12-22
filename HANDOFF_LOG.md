@@ -151,3 +151,21 @@
   - User's Arch Linux log showed `mic_chunks=904 (peak_rms=1876)` and `Connected to Gemini service`, but `out_chunks=0 (0 B)` and no transcripts. The Pipecat warning (`_warn_if_realtime_service_emits_no_turn_frames`) is normal for server-side VAD, **but** `out_chunks=0` indicates Gemini Live is either ignoring the audio turn or not returning audio frames.
 - **Recommended next step:**
   - Pull changes on Arch Linux and run `uv run care-assistant --greet --debug-frames` (plus `uv run python scripts/list_audio_devices.py --play-test` if not run yet), then paste the output lines from `[CONNECTING]` through `[ENDED]`.
+
+---
+
+### 2026-12-21T16:55-08:00 — Agent B (Architect) — Add LLMContextAggregatorPair & LLM state diagnostics
+- **Branch:** `main` (ready to pull onto Arch Linux for retest)
+- **Files touched:**
+  - `care_assistant/voice/pipecat_gemini.py`
+  - `HANDOFF_LOG.md`
+- **What changed:**
+  - Diagnosed from `--debug-frames` log that `LLMMessagesAppendFrame` passed straight through `GeminiLiveLLMService` untouched because `LLMContext` + `LLMContextAggregatorPair` (`user_aggregator` / `assistant_aggregator`) were missing from the pipeline.
+  - Wired universal `LLMContext` + `LLMContextAggregatorPair` into the pipeline (keeping strictly single-stream speech-to-speech, no separate STT/TTS) along with `on_user_turn_stopped` / `on_assistant_turn_stopped` transcript hooks.
+  - Added delayed `[llm-state]` diagnostic dump under `--debug-frames` to expose internal readiness flags if `out_chunks` stays 0.
+- **Interface / `.env` / SQLite schema changes:**
+  - None.
+- **Errors / blockers / open questions:**
+  - Confirm on Arch Linux whether adding `LLMContextAggregatorPair` unblocks both `--greet` audio output and normal mic-to-voice replies. If `out_chunks` is still 0, share the `[llm-state]` line from `--debug-frames`.
+- **Recommended next step:**
+  - Pull onto Arch Linux and run `uv run care-assistant --greet --debug-frames`, type `start`, wait ~6–8 seconds without speaking first so `--greet` runs cleanly, then speak once.
