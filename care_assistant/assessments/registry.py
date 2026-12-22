@@ -1,0 +1,213 @@
+"""Data-driven assessment protocol registry (loads generic JSON protocols from `assessments/`).
+
+Protocols are NOT hardcoded to any specific test (e.g. word-list free/cued recall,
+delayed recall, story retell, fluency). Add new `.json` files under `ASSESSMENTS_DIR`
+to support additional structured verbal activities without changing Python code.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+class AssessmentLoadError(ValueError):
+    """Raised when an assessment protocol file is malformed."""
+
+
+@dataclass(frozen=True)
+class AssessmentPhase:
+    """Single ordered administration phase within a protocol."""
+
+    phase_id: str
+    label: str
+    instruction_to_speaker: str
+    stimuli: tuple[str, ...] = ()
+    cues: dict[str, str] = field(default_factory=dict)
+    delay_seconds: int = 0
+    allow_hints: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "phase_id": self.phase_id,
+            "label": self.label,
+            "instruction_to_speaker": self.instruction_to_speaker,
+            "stimuli": list(self.stimuli),
+            "cues": dict(self.cues),
+            "delay_seconds": self.delay_seconds,
+            "allow_hints": self.allow_hints,
+        }
+
+
+@dataclass(frozen=True)
+class RubricMetric:
+    """Single post-session rubric scoring dimension."""
+
+    metric_id: str
+    label: str
+    metric_type: str  # count | percentage | ratio | boolean | enum | note
+    description: str
+    guidelines: str
+    scale: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "metric_id": self.metric_id,
+            "label": self.label,
+            "type": self.metric_type,
+            "description": self.description,
+            "guidelines": self.guidelines,
+            "scale": dict(self.scale),
+        }
+
+
+@dataclass(frozen=True)
+class AssessmentProtocol:
+    """Generic, non-diagnostic structured verbal/cognitive activity protocol."""
+
+    protocol_id: str
+    version: str
+    title: str
+    description: str
+    non_diagnostic_disclaimer: str
+    administration_guidelines: tuple[str, ...]
+    phases: tuple[AssessmentPhase, ...]
+    rubric: tuple[RubricMetric, ...]
+
+    def to_live_payload(self) -> dict[str, Any]:
+        """Return ONLY delivery instructions and stimuli (intentionally omits scoring rubric!)."""
+        return {
+            "protocol_id": self.protocol_id,
+            "version": self.version,
+            "title": self.title,
+            "description": self.description,
+            "non_diagnostic_disclaimer": self.non_diagnostic_disclaimer,
+            "administration_guidelines": list(self.administration_guidelines),
+            "phases": [phase.to_dict() for phase in self.phases],
+        }
+
+    def to_scoring_payload(self) -> dict[str, Any]:
+        """Return full protocol reference including rubric for post-session analysis only."""
+        payload = self.to_live_payload()
+        payload["rubric"] = [metric.to_dict() for metric in self.rubric]
+        return payload
+
+
+def load_assessment_protocol(path: Path) -> AssessmentProtocol:
+    """Parse and validate a single JSON protocol file."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise AssessmentLoadError(f"Failed to read protocol file {path}: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise AssessmentLoadError(f"Protocol file {path} must contain a JSON object.")
+
+    protocol_id = str(raw.get("protocol_id", "")).strip()
+    title = str(raw.get("title", "")).strip()
+    if not protocol_id or not title:
+        raise AssessmentLoadError(
+            f"Protocol file {path} requires non-empty 'protocol_id' and 'title'."
+        )
+
+    raw_phases = raw.get("phases")
+    if not isinstance(raw_phases, list) or not raw_phases:
+        raise AssessmentLoadError(f"Protocol '{protocol_id}' must define a non-empty 'phases' list.")
+
+    phases: list[AssessmentPhase] = []
+    for idx, item in enumerate(raw_phases):
+        if not isinstance(item, dict):
+            raise AssessmentLoadError(f"Protocol '{protocol_id}' phase[{idx}] must be an object.")
+        phase_id = str(item.get("phase_id", "")).strip()
+        label = str(item.get("label", "")).strip()
+        instruction = str(item.get("instruction_to_speaker", "")).strip()
+        if not phase_id or not instruction:
+            raise AssessmentLoadError(
+                f"Protocol '{protocol_id}' phase[{idx}] requires 'phase_id' and 'instruction_to_speaker'."
+            )
+        stimuli_raw = item.get("stimuli") or []
+        cues_raw = item.get("cues") or {}
+        phases.append(
+            AssessmentPhase(
+                phase_id=phase_id,
+                label=label or phase_id,
+                instruction_to_speaker=instruction,
+                stimuli=tuple(str(s) for s in stimuli_raw if str(s).strip()),
+                cues={str(k): str(v) for k, v in cues_raw.items()} if isinstance(cues_raw, dict) else {},
+                delay_seconds=max(0, int(item.get("delay_seconds", 0) or 0)),
+                allow_hints=bool(item.get("allow_hints", False)),
+            )
+        )
+
+    raw_rubric = raw.get("rubric") or []
+    if not isinstance(raw_rubric, list):
+        raise AssessmentLoadError(f"Protocol '{protocol_id}' field 'rubric' must be a list.")
+
+    rubric: list[RubricMetric] = []
+    for idx, item in enumerate(raw_rubric):
+        if not isinstance(item, dict):
+            raise AssessmentLoadError(f"Protocol '{protocol_id}' rubric[{idx}] must be an object.")
+        metric_id = str(item.get("metric_id", "")).strip()
+        if not metric_id:
+            raise AssessmentLoadError(f"Protocol '{protocol_id}' rubric[{idx}] requires 'metric_id'.")
+        metric_type = str(item.get("type", "note")).strip().lower()
+        if metric_type not in {"count", "percentage", "ratio", "boolean", "enum", "note"}:
+            metric_type = "note"
+        rubric.append(
+            RubricMetric(
+                metric_id=metric_id,
+                label=str(item.get("label", metric_id)).strip(),
+                metric_type=metric_type,
+                description=str(item.get("description", "")).strip(),
+                guidelines=str(item.get("guidelines", "")).strip(),
+                scale=dict(item["scale"]) if isinstance(item.get("scale"), dict) else {},
+            )
+        )
+
+    guidelines_raw = raw.get("administration_guidelines") or []
+    guidelines = tuple(str(g).strip() for g in guidelines_raw if str(g).strip())
+
+    return AssessmentProtocol(
+        protocol_id=protocol_id,
+        version=str(raw.get("version", "1.0")).strip() or "1.0",
+        title=title,
+        description=str(raw.get("description", "")).strip(),
+        non_diagnostic_disclaimer=str(
+            raw.get(
+                "non_diagnostic_disclaimer",
+                "Structured observational activity only; not a medical or clinical diagnosis.",
+            )
+        ).strip(),
+        administration_guidelines=guidelines,
+        phases=tuple(phases),
+        rubric=tuple(rubric),
+    )
+
+
+def load_assessment_protocols(directory: Path | str) -> dict[str, AssessmentProtocol]:
+    """Load all `*.json` protocol definitions from `directory` keyed by `protocol_id`."""
+    dir_path = Path(directory)
+    if not dir_path.is_dir():
+        return {}
+
+    protocols: dict[str, AssessmentProtocol] = {}
+    for file_path in sorted(dir_path.glob("*.json")):
+        try:
+            protocol = load_assessment_protocol(file_path)
+        except AssessmentLoadError as exc:
+            logger.warning("Skipping invalid assessment protocol %s: %s", file_path, exc)
+            continue
+        if protocol.protocol_id in protocols:
+            logger.warning(
+                "Duplicate protocol_id '%s' in %s; keeping earlier definition.",
+                protocol.protocol_id,
+                file_path,
+            )
+            continue
+        protocols[protocol.protocol_id] = protocol
+    return protocols

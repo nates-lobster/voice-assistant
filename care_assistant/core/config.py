@@ -28,6 +28,7 @@ class FeatureFlags:
     enable_display_adapter: bool = True
     enable_sensor_trigger: bool = False
     enable_wakeword: bool = False
+    enable_assessments: bool = False
 
 
 @dataclass(frozen=True)
@@ -49,8 +50,11 @@ class Settings:
     input_device_index: int | None = None
     output_device_index: int | None = None
     prompts_dir: Path = Path("prompts")
+    assessments_dir: Path = Path("assessments")
     sqlite_db_path: Path = Path("data/assistant.db")
     features: FeatureFlags = field(default_factory=FeatureFlags)
+    demo_mode: bool = False
+    demo_idle_timeout_s: float = 45.0
     sensor_type: str = ""
     sensor_gpio_pin: int = 17
     sensor_echo_pin: int | None = 24
@@ -61,6 +65,7 @@ class Settings:
     wakeword_model: str = "hey_jarvis"
     wakeword_threshold: float = 0.5
     wakeword_cooldown_s: float = 4.0
+    wakeword_release_delay_ms: int = 200
     post_session_provider: str = ""
     post_session_model: str = ""
     post_session_api_key: str = ""
@@ -103,7 +108,10 @@ class Settings:
             "input_device_index": self.input_device_index,
             "output_device_index": self.output_device_index,
             "prompts_dir": str(self.prompts_dir),
+            "assessments_dir": str(self.assessments_dir),
             "sqlite_db_path": str(self.sqlite_db_path),
+            "demo_mode": self.demo_mode,
+            "demo_idle_timeout_s": self.demo_idle_timeout_s,
             "sensor_type": self.sensor_type or "(disabled)",
             "wakeword_model": self.wakeword_model if self.features.enable_wakeword else "(disabled)",
             "features": {
@@ -115,6 +123,7 @@ class Settings:
                 "enable_display_adapter": self.features.enable_display_adapter,
                 "enable_sensor_trigger": self.features.enable_sensor_trigger,
                 "enable_wakeword": self.features.enable_wakeword,
+                "enable_assessments": self.features.enable_assessments,
             },
         }
 
@@ -245,6 +254,9 @@ def load_settings(
         enable_wakeword=_parse_bool(
             source.get("ENABLE_WAKEWORD"), default=False, key="ENABLE_WAKEWORD"
         ),
+        enable_assessments=_parse_bool(
+            source.get("ENABLE_ASSESSMENTS"), default=False, key="ENABLE_ASSESSMENTS"
+        ),
     )
 
     vad_start = (source.get("VAD_START_SENSITIVITY", "").strip() or "LOW").upper()
@@ -312,6 +324,20 @@ def load_settings(
     if wakeword_cooldown_s < 0:
         raise ConfigError("WAKEWORD_COOLDOWN_S must be >= 0.")
 
+    wakeword_release_delay_ms = _parse_int(
+        source.get("WAKEWORD_RELEASE_DELAY_MS"),
+        default=200,
+        key="WAKEWORD_RELEASE_DELAY_MS",
+    )
+    if wakeword_release_delay_ms < 0:
+        raise ConfigError("WAKEWORD_RELEASE_DELAY_MS must be >= 0.")
+
+    demo_idle_timeout_s = _parse_float(
+        source.get("DEMO_IDLE_TIMEOUT_S"), default=45.0, key="DEMO_IDLE_TIMEOUT_S"
+    )
+    if demo_idle_timeout_s < 0:
+        raise ConfigError("DEMO_IDLE_TIMEOUT_S must be >= 0.")
+
     return Settings(
         app_name=app_name,
         gemini_api_key=resolved_api_key,
@@ -334,8 +360,11 @@ def load_settings(
             source.get("OUTPUT_DEVICE_INDEX"), key="OUTPUT_DEVICE_INDEX"
         ),
         prompts_dir=Path(source.get("PROMPTS_DIR", "").strip() or "prompts"),
+        assessments_dir=Path(source.get("ASSESSMENTS_DIR", "").strip() or "assessments"),
         sqlite_db_path=Path(source.get("SQLITE_DB_PATH", "").strip() or "data/assistant.db"),
         features=features,
+        demo_mode=_parse_bool(source.get("DEMO_MODE"), default=False, key="DEMO_MODE"),
+        demo_idle_timeout_s=demo_idle_timeout_s,
         sensor_type=sensor_type,
         sensor_gpio_pin=_parse_int(
             source.get("SENSOR_GPIO_PIN"), default=17, key="SENSOR_GPIO_PIN"
@@ -352,6 +381,7 @@ def load_settings(
         wakeword_model=source.get("WAKEWORD_MODEL", "").strip() or "hey_jarvis",
         wakeword_threshold=wakeword_threshold,
         wakeword_cooldown_s=wakeword_cooldown_s,
+        wakeword_release_delay_ms=wakeword_release_delay_ms,
         post_session_provider=source.get("POST_SESSION_PROVIDER", "").strip(),
         post_session_model=source.get("POST_SESSION_MODEL", "").strip(),
         post_session_api_key=source.get("POST_SESSION_API_KEY", "").strip(),

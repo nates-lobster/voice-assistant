@@ -37,6 +37,9 @@ class SessionOrchestrator:
         memory: MemoryStore | None = None,
         analyzer: PostSessionAnalyzer | None = None,
         tools: Sequence[Any] = (),
+        assessment_protocols: dict[str, Any] | None = None,
+        assessment_analyzer: Any | None = None,
+        idle_timeout_s: float = 0.0,
     ) -> None:
         self.settings = settings
         self.trigger = trigger
@@ -45,6 +48,9 @@ class SessionOrchestrator:
         self.memory = memory
         self.analyzer: PostSessionAnalyzer = analyzer or NoOpPostSessionAnalyzer()
         self.tools = tuple(tools)
+        self.assessment_protocols: dict[str, Any] = dict(assessment_protocols or {})
+        self.assessment_analyzer = assessment_analyzer
+        self.idle_timeout_s = max(0.0, float(idle_timeout_s))
 
         self._state: SessionState = SessionState.IDLE
         self._active_session_id: str | None = None
@@ -52,6 +58,7 @@ class SessionOrchestrator:
         self._turns: list[TranscriptTurn] = []
         self._stop_event = asyncio.Event()
         self._lock = asyncio.Lock()
+        self._idle_task: asyncio.Task[None] | None = None
 
     @property
     def state(self) -> SessionState:
@@ -61,16 +68,45 @@ class SessionOrchestrator:
     def active_session_id(self) -> str | None:
         return self._active_session_id
 
+    def get_session_turns(self) -> list[TranscriptTurn]:
+        """Return a snapshot of transcript turns recorded in the active session."""
+        return list(self._turns)
+
     def set_tools(self, tools: Sequence[Any]) -> None:
         """Register live tool specifications prior to starting a session."""
         self.tools = tuple(tools)
 
+    def set_assessment_scoring(
+        self,
+        protocols: dict[str, Any],
+        analyzer: Any | None,
+    ) -> None:
+        """Attach loaded assessment protocols and optional post-session rubric scorer."""
+        self.assessment_protocols = dict(protocols)
+        self.assessment_analyzer = analyzer
+
     async def handle_transcript(self, turn: TranscriptTurn) -> None:
         """Receive a side-channel transcript turn from the voice adapter."""
         self._turns.append(turn)
+        self._reset_idle_timer()
         if self.memory is not None and self.settings.features.enable_memory:
             self.memory.append_transcript(turn)
         await self.display.show_transcript(turn)
+
+    def schedule_end_session(self, source: str = "voice_goodbye") -> None:
+        """Schedule graceful session teardown (safe to invoke from inside live tool callbacks)."""
+        session_id = self._active_session_id
+        if not session_id:
+            return
+        asyncio.create_task(self._delayed_end_session(session_id, source))
+
+    async def _delayed_end_session(self, session_id: str, source: str) -> None:
+        # Brief grace window so the assistant's closing goodbye audio finishes playing.
+        await asyncio.sleep(1.5)
+        if self._active_session_id == session_id:
+            await self.handle_event(
+                SessionEvent(event_type=SessionEventType.END_SESSION, source=source)
+            )
 
     async def handle_event(self, event: SessionEvent) -> None:
         """Process a trigger event (`start_session`, `pause_audio`, `end_session`)."""
@@ -146,6 +182,7 @@ class SessionOrchestrator:
             return
 
         self._state = SessionState.LISTENING
+        self._reset_idle_timer()
         await self.display.show_status(self._state, f"Session {session_id} started ({event.source}).")
 
     async def _toggle_pause(self, event: SessionEvent) -> None:
@@ -173,6 +210,7 @@ class SessionOrchestrator:
         session_id = self._active_session_id
         self._active_session_id = None
         self._paused = False
+        self._cancel_idle_timer()
 
         try:
             await self.voice.stop()
@@ -201,11 +239,66 @@ class SessionOrchestrator:
                 logger.exception("Post-session analysis failed for %s", session_id)
                 await self.display.show_notice(f"Post-session analysis skipped: {exc}")
 
+        # Score any structured assessment runs captured during this session (post-session only).
+        if (
+            self.memory is not None
+            and self.settings.features.enable_memory
+            and self.assessment_analyzer is not None
+            and self.assessment_protocols
+        ):
+            try:
+                runs = self.memory.list_assessment_runs(session_id=session_id)
+                for run in runs:
+                    if run.get("status") not in {"completed", "aborted"}:
+                        continue
+                    protocol = self.assessment_protocols.get(run["protocol_id"])
+                    if protocol is None:
+                        continue
+                    score = await self.assessment_analyzer.score(run, protocol)
+                    self.memory.save_assessment_score(score)
+                    await self.display.show_notice(
+                        f"Scored assessment {run['protocol_id']} ({run['run_id']}): {score['summary_text']}"
+                    )
+            except Exception as exc:
+                logger.exception("Post-session assessment scoring failed for %s", session_id)
+                await self.display.show_notice(f"Assessment scoring skipped: {exc}")
+
         if event.metadata.get("exit_app"):
             self._stop_event.set()
         else:
             await self._resume_trigger()
             self._state = SessionState.IDLE
+            if self.settings.demo_mode and self.settings.features.enable_wakeword:
+                await self.display.show_status(
+                    self._state,
+                    f"Waiting for wakeword '{self.settings.wakeword_model}'...",
+                )
+
+    def _reset_idle_timer(self) -> None:
+        self._cancel_idle_timer()
+        if self.idle_timeout_s <= 0 or not self._active_session_id:
+            return
+        expected_session_id = self._active_session_id
+        self._idle_task = asyncio.create_task(self._watch_idle(expected_session_id))
+
+    def _cancel_idle_timer(self) -> None:
+        task = self._idle_task
+        self._idle_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _watch_idle(self, expected_session_id: str) -> None:
+        try:
+            await asyncio.sleep(self.idle_timeout_s)
+            if self._active_session_id == expected_session_id and not self._paused:
+                await self.handle_event(
+                    SessionEvent(
+                        event_type=SessionEventType.END_SESSION,
+                        source="idle_timeout",
+                    )
+                )
+        except asyncio.CancelledError:
+            raise
 
     async def _pause_trigger(self) -> None:
         pause_fn = getattr(self.trigger, "pause", None)
@@ -218,6 +311,7 @@ class SessionOrchestrator:
             await resume_fn()
 
     async def _shutdown(self) -> None:
+        self._cancel_idle_timer()
         try:
             if self._active_session_id is not None:
                 await self._end_session(

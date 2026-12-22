@@ -94,7 +94,15 @@ class Phase2Tests(unittest.TestCase):
                     include_checkins=False,
                 )
                 base_names = {t.name for t in base_tools}
-                self.assertEqual(base_names, {"get_patient_fact", "list_patient_facts"})
+                self.assertEqual(
+                    base_names,
+                    {
+                        "get_patient_fact",
+                        "list_patient_facts",
+                        "propose_memory_candidate",
+                        "list_unverified_notes",
+                    },
+                )
 
                 # Confirm zero mutating fact tool names exist even when check-ins are enabled.
                 checkin_tools = build_memory_tools(
@@ -105,7 +113,13 @@ class Phase2Tests(unittest.TestCase):
                 all_names = {t.name for t in checkin_tools}
                 self.assertEqual(
                     all_names,
-                    {"get_patient_fact", "list_patient_facts", "log_cognitive_checkin"},
+                    {
+                        "get_patient_fact",
+                        "list_patient_facts",
+                        "log_cognitive_checkin",
+                        "propose_memory_candidate",
+                        "list_unverified_notes",
+                    },
                 )
                 for forbidden in ("set", "update", "delete", "write", "upsert", "create"):
                     self.assertFalse(

@@ -7,16 +7,20 @@ import asyncio
 import json
 import logging
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from care_assistant.analysis.post_session import build_post_session_analyzer
+from care_assistant.assessments.analyzer import build_assessment_analyzer
+from care_assistant.assessments.registry import load_assessment_protocols
+from care_assistant.assessments.tools import build_assessment_tools
 from care_assistant.core.config import ConfigError, Settings, load_settings
 from care_assistant.core.orchestrator import SessionOrchestrator
 from care_assistant.core.prompts import PromptLoadError, load_system_prompt
 from care_assistant.display.base import DisplayAdapter
 from care_assistant.display.terminal import NoOpDisplayAdapter, TerminalDisplayAdapter
 from care_assistant.memory.sqlite_store import SQLiteMemoryStore
-from care_assistant.memory.tools import build_memory_tools
+from care_assistant.memory.tools import LiveToolSpec, build_memory_tools
 from care_assistant.triggers.base import TriggerAdapter
 from care_assistant.triggers.composite import CompositeTriggerAdapter
 from care_assistant.triggers.sensor import SensorTriggerAdapter
@@ -62,6 +66,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print each unique frame class name emitted after Gemini Live once.",
     )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Hands-free live demo mode: start only on wakeword/trigger, auto-return after conversation ends.",
+    )
     return parser
 
 
@@ -104,6 +113,7 @@ def _create_trigger(settings: Settings, *, dry_run: bool) -> TriggerAdapter:
                 cooldown_s=settings.wakeword_cooldown_s,
                 sample_rate=settings.audio_input_sample_rate,
                 input_device_index=settings.input_device_index,
+                release_delay_ms=settings.wakeword_release_delay_ms,
             )
         )
 
@@ -147,6 +157,7 @@ def _create_orchestrator(
         )
 
     analyzer = build_post_session_analyzer(settings)
+    idle_timeout_s = settings.demo_idle_timeout_s if settings.demo_mode else 0.0
     orchestrator = SessionOrchestrator(
         settings,
         trigger=trigger,
@@ -154,15 +165,66 @@ def _create_orchestrator(
         voice=voice,
         memory=memory,
         analyzer=analyzer,
+        idle_timeout_s=idle_timeout_s,
     )
     orchestrator_ref.append(orchestrator)
 
+    tools: list[LiveToolSpec] = []
     if memory is not None:
-        tools = build_memory_tools(
-            memory,
-            get_active_session_id=lambda: orchestrator.active_session_id,
-            include_checkins=settings.features.enable_checkins,
+        tools.extend(
+            build_memory_tools(
+                memory,
+                get_active_session_id=lambda: orchestrator.active_session_id,
+                include_checkins=settings.features.enable_checkins,
+            )
         )
+
+    if settings.features.enable_assessments and memory is not None:
+        protocols = load_assessment_protocols(settings.assessments_dir)
+        if protocols:
+            tools.extend(
+                build_assessment_tools(
+                    protocols,
+                    memory,
+                    get_active_session_id=lambda: orchestrator.active_session_id,
+                    get_session_turns=orchestrator.get_session_turns,
+                )
+            )
+            rubric_analyzer = (
+                build_assessment_analyzer(settings)
+                if settings.features.enable_post_session_analysis
+                else None
+            )
+            orchestrator.set_assessment_scoring(protocols, rubric_analyzer)
+
+    if settings.demo_mode or settings.features.enable_wakeword:
+        async def _end_conversation(args: dict) -> dict:  # type: ignore[type-arg]
+            reason = str(args.get("reason", "speaker_goodbye")).strip() or "speaker_goodbye"
+            orchestrator.schedule_end_session(source=f"voice:{reason}")
+            return {
+                "ending": True,
+                "note": "Conversation will close shortly after your brief warm goodbye.",
+            }
+
+        tools.append(
+            LiveToolSpec(
+                name="end_conversation",
+                description=(
+                    "Gracefully end the current conversation and return to wakeword standby "
+                    "ONLY after the speaker says goodbye or asks to stop chatting."
+                ),
+                properties={
+                    "reason": {
+                        "type": "string",
+                        "description": "Short label, e.g. 'speaker_goodbye'.",
+                    }
+                },
+                required=(),
+                handler=_end_conversation,
+            )
+        )
+
+    if tools:
         orchestrator.set_tools(tools)
 
     return orchestrator
@@ -213,10 +275,23 @@ def run_check(settings: Settings) -> int:
     if settings.features.enable_wakeword:
         print(
             f"Wakeword trigger enabled (provider={settings.wakeword_provider}, "
-            f"model={settings.wakeword_model}, threshold={settings.wakeword_threshold:.2f})."
+            f"model={settings.wakeword_model}, threshold={settings.wakeword_threshold:.2f}, "
+            f"release_delay={settings.wakeword_release_delay_ms}ms)."
         )
     else:
         print("Wakeword trigger disabled.")
+
+    if settings.features.enable_assessments:
+        protocols = load_assessment_protocols(settings.assessments_dir)
+        print(
+            f"Assessments enabled ({len(protocols)} protocol(s) loaded from {settings.assessments_dir}: "
+            f"{', '.join(sorted(protocols.keys())) or 'none'})."
+        )
+    else:
+        print("Assessments disabled.")
+
+    if settings.demo_mode:
+        print(f"Demo mode enabled (idle_timeout={settings.demo_idle_timeout_s:.0f}s).")
 
     return 0
 
@@ -228,6 +303,13 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 1
+
+    if args.demo:
+        settings = replace(
+            settings,
+            demo_mode=True,
+            features=replace(settings.features, enable_wakeword=True),
+        )
 
     _configure_logging(settings.log_level)
 
@@ -242,6 +324,12 @@ def main(argv: list[str] | None = None) -> int:
             print("Tip: run with --dry-run to test the terminal lifecycle locally.", file=sys.stderr)
             return 1
 
+    if settings.demo_mode:
+        print(
+            f"Demo mode ready — waiting for wakeword '{settings.wakeword_model}' "
+            "(type 'quit' to exit)."
+        )
+
     orchestrator = _create_orchestrator(
         settings,
         dry_run=args.dry_run,
@@ -249,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
         debug_frames=args.debug_frames,
     )
     try:
-        asyncio.run(orchestrator.run(auto_start=args.auto_start))
+        asyncio.run(orchestrator.run(auto_start=(args.auto_start and not args.demo)))
     except KeyboardInterrupt:
         print("\nInterrupted; exiting cleanly.")
     return 0

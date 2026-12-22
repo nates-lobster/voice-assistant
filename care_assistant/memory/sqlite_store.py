@@ -17,7 +17,7 @@ from typing import Any
 
 from care_assistant.core.events import TranscriptTurn, utc_now_iso
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -76,6 +76,56 @@ CREATE TABLE IF NOT EXISTS session_summaries (
     analyzer_model TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS memory_candidates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT REFERENCES sessions(session_id) ON DELETE SET NULL,
+    proposed_key TEXT NOT NULL,
+    category TEXT NOT NULL,
+    proposed_value TEXT NOT NULL,
+    confidence TEXT NOT NULL DEFAULT 'unverified',
+    speaker_context TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    caregiver_note TEXT,
+    created_at TEXT NOT NULL,
+    reviewed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_candidates_status
+    ON memory_candidates(status, id);
+
+CREATE TABLE IF NOT EXISTS assessment_runs (
+    run_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    protocol_id TEXT NOT NULL,
+    protocol_version TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    exchange_transcript_json TEXT,
+    adherence_notes TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_assessment_runs_session
+    ON assessment_runs(session_id, started_at);
+
+CREATE INDEX IF NOT EXISTS idx_assessment_runs_protocol
+    ON assessment_runs(protocol_id, started_at);
+
+CREATE TABLE IF NOT EXISTS assessment_scores (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES assessment_runs(run_id) ON DELETE CASCADE,
+    protocol_id TEXT NOT NULL,
+    protocol_version TEXT NOT NULL,
+    scored_at TEXT NOT NULL,
+    analyzer_model TEXT,
+    metrics_json TEXT NOT NULL,
+    rationale_json TEXT,
+    summary_text TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_assessment_scores_protocol
+    ON assessment_scores(protocol_id, scored_at);
 """
 
 
@@ -344,3 +394,322 @@ class SQLiteMemoryStore:
             "analyzer_model": str(row["analyzer_model"]),
             "created_at": str(row["created_at"]),
         }
+
+    def list_session_summaries(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT session_id, summary_text, highlights_json,
+                       indicators_json, analyzer_model, created_at
+                FROM session_summaries
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [
+            {
+                "session_id": str(row["session_id"]),
+                "summary_text": str(row["summary_text"]),
+                "highlights": json.loads(row["highlights_json"]) if row["highlights_json"] else [],
+                "indicators": json.loads(row["indicators_json"]) if row["indicators_json"] else {},
+                "analyzer_model": str(row["analyzer_model"]),
+                "created_at": str(row["created_at"]),
+            }
+            for row in rows
+        ]
+
+    # --- Caregiver-reviewed memory candidates (supports unverified claims & delusions safely) ---
+
+    def add_memory_candidate(
+        self,
+        *,
+        session_id: str | None,
+        proposed_key: str,
+        category: str,
+        proposed_value: str,
+        confidence: str = "unverified",
+        speaker_context: str = "",
+    ) -> int:
+        """Append an unverified memory candidate. Never modifies `patient_facts`."""
+        clean_key = proposed_key.strip()
+        clean_cat = category.strip() or "other"
+        clean_val = proposed_value.strip()
+        clean_conf = confidence.strip().lower() or "unverified"
+        if clean_conf not in {"unverified", "low", "needs_context"}:
+            clean_conf = "unverified"
+        if not clean_key or not clean_val:
+            raise ValueError("proposed_key and proposed_value must be non-empty.")
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO memory_candidates (
+                    session_id, proposed_key, category, proposed_value,
+                    confidence, speaker_context, status, caregiver_note,
+                    created_at, reviewed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', '', ?, NULL)
+                """,
+                (
+                    session_id,
+                    clean_key,
+                    clean_cat,
+                    clean_val,
+                    clean_conf,
+                    speaker_context.strip(),
+                    utc_now_iso(),
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_memory_candidates(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if status is not None and status.strip():
+                rows = conn.execute(
+                    """
+                    SELECT id, session_id, proposed_key, category, proposed_value,
+                           confidence, speaker_context, status, caregiver_note,
+                           created_at, reviewed_at
+                    FROM memory_candidates
+                    WHERE status = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (status.strip().lower(), max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, session_id, proposed_key, category, proposed_value,
+                           confidence, speaker_context, status, caregiver_note,
+                           created_at, reviewed_at
+                    FROM memory_candidates
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (max(1, int(limit)),),
+                ).fetchall()
+        return [dict(row) for row in rows]
+
+    def review_memory_candidate(
+        self,
+        candidate_id: int,
+        decision: str,
+        *,
+        caregiver_note: str = "",
+        promote_to_fact: bool = False,
+    ) -> None:
+        """Caregiver-only review method. NOT exposed as a live Gemini tool."""
+        clean_decision = decision.strip().lower()
+        if clean_decision not in {"approved", "rejected", "contextualized"}:
+            raise ValueError(
+                f"Invalid review decision: {decision!r} (expected 'approved', 'rejected', or 'contextualized')."
+            )
+        now = utc_now_iso()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT proposed_key, category, proposed_value FROM memory_candidates WHERE id = ?",
+                (int(candidate_id),),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Memory candidate {candidate_id} not found.")
+            conn.execute(
+                """
+                UPDATE memory_candidates
+                SET status = ?, caregiver_note = ?, reviewed_at = ?
+                WHERE id = ?
+                """,
+                (clean_decision, caregiver_note.strip(), now, int(candidate_id)),
+            )
+            if clean_decision == "approved" and promote_to_fact:
+                conn.execute(
+                    """
+                    INSERT INTO patient_facts (fact_key, category, fact_value, source, updated_at)
+                    VALUES (?, ?, ?, 'caregiver_approved', ?)
+                    ON CONFLICT(fact_key) DO UPDATE SET
+                        category = excluded.category,
+                        fact_value = excluded.fact_value,
+                        source = excluded.source,
+                        updated_at = excluded.updated_at
+                    """,
+                    (str(row["proposed_key"]), str(row["category"]), str(row["proposed_value"]), now),
+                )
+
+    # --- Protocol-agnostic cognitive/verbal assessment runs & longitudinal scores ---
+
+    def start_assessment_run(
+        self,
+        *,
+        run_id: str,
+        session_id: str,
+        protocol_id: str,
+        protocol_version: str,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO assessment_runs (
+                    run_id, session_id, protocol_id, protocol_version,
+                    status, started_at, ended_at, exchange_transcript_json, adherence_notes
+                )
+                VALUES (?, ?, ?, ?, 'in_progress', ?, NULL, '[]', '')
+                """,
+                (run_id, session_id, protocol_id.strip(), protocol_version.strip(), utc_now_iso()),
+            )
+
+    def finish_assessment_run(
+        self,
+        *,
+        run_id: str,
+        status: str,
+        exchange_transcript: list[dict[str, Any]],
+        adherence_notes: str = "",
+    ) -> None:
+        clean_status = status.strip().lower()
+        if clean_status not in {"completed", "aborted", "scored"}:
+            clean_status = "completed"
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE assessment_runs
+                SET status = ?, ended_at = ?, exchange_transcript_json = ?, adherence_notes = ?
+                WHERE run_id = ?
+                """,
+                (
+                    clean_status,
+                    utc_now_iso(),
+                    json.dumps(exchange_transcript),
+                    adherence_notes.strip(),
+                    run_id,
+                ),
+            )
+
+    def list_assessment_runs(
+        self,
+        *,
+        session_id: str | None = None,
+        protocol_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if session_id is not None and session_id.strip():
+            clauses.append("session_id = ?")
+            params.append(session_id.strip())
+        if protocol_id is not None and protocol_id.strip():
+            clauses.append("protocol_id = ?")
+            params.append(protocol_id.strip())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT run_id, session_id, protocol_id, protocol_version,
+                       status, started_at, ended_at, exchange_transcript_json, adherence_notes
+                FROM assessment_runs
+                {where_sql}
+                ORDER BY started_at DESC
+                """,
+                params,
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            results.append(
+                {
+                    "run_id": str(row["run_id"]),
+                    "session_id": str(row["session_id"]),
+                    "protocol_id": str(row["protocol_id"]),
+                    "protocol_version": str(row["protocol_version"]),
+                    "status": str(row["status"]),
+                    "started_at": str(row["started_at"]),
+                    "ended_at": row["ended_at"],
+                    "exchange_transcript": json.loads(row["exchange_transcript_json"])
+                    if row["exchange_transcript_json"]
+                    else [],
+                    "adherence_notes": str(row["adherence_notes"] or ""),
+                }
+            )
+        return results
+
+    def save_assessment_score(self, score: dict[str, Any]) -> int:
+        run_id = str(score["run_id"])
+        protocol_id = str(score["protocol_id"])
+        protocol_version = str(score.get("protocol_version", "1"))
+        analyzer_model = str(score.get("analyzer_model", ""))
+        metrics_json = json.dumps(score.get("metrics", {}))
+        rationale_json = json.dumps(score.get("rationale", {}))
+        summary_text = str(score.get("summary_text", ""))
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO assessment_scores (
+                    run_id, protocol_id, protocol_version, scored_at,
+                    analyzer_model, metrics_json, rationale_json, summary_text
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    protocol_id,
+                    protocol_version,
+                    utc_now_iso(),
+                    analyzer_model,
+                    metrics_json,
+                    rationale_json,
+                    summary_text,
+                ),
+            )
+            conn.execute(
+                "UPDATE assessment_runs SET status = 'scored' WHERE run_id = ?",
+                (run_id,),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_assessment_scores(
+        self,
+        *,
+        protocol_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if protocol_id is not None and protocol_id.strip():
+                rows = conn.execute(
+                    """
+                    SELECT id, run_id, protocol_id, protocol_version, scored_at,
+                           analyzer_model, metrics_json, rationale_json, summary_text
+                    FROM assessment_scores
+                    WHERE protocol_id = ?
+                    ORDER BY scored_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (protocol_id.strip(), max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, run_id, protocol_id, protocol_version, scored_at,
+                           analyzer_model, metrics_json, rationale_json, summary_text
+                    FROM assessment_scores
+                    ORDER BY scored_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (max(1, int(limit)),),
+                ).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "run_id": str(row["run_id"]),
+                "protocol_id": str(row["protocol_id"]),
+                "protocol_version": str(row["protocol_version"]),
+                "scored_at": str(row["scored_at"]),
+                "analyzer_model": str(row["analyzer_model"] or ""),
+                "metrics": json.loads(row["metrics_json"]) if row["metrics_json"] else {},
+                "rationale": json.loads(row["rationale_json"]) if row["rationale_json"] else {},
+                "summary_text": str(row["summary_text"] or ""),
+            }
+            for row in rows
+        ]
+

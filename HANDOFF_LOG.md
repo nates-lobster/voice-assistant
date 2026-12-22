@@ -255,3 +255,29 @@
 - **Recommended next step:**
   - Recreate `.venv` cleanly on Python 3.11 and run `uv run care-assistant --check` and a short wakeword test.
 
+---
+
+### 2026-12-21T19:44-08:00 — Agent B (Architect) — Live demo mode, memory candidates & generic rubric assessments
+- **Branch:** `main`
+- **Files touched:**
+  - `care_assistant/memory/base.py`, `care_assistant/memory/sqlite_store.py` (schema v2: `memory_candidates`, `assessment_runs`, `assessment_scores`, `list_session_summaries`, caregiver review helpers)
+  - `care_assistant/memory/tools.py` (added `propose_memory_candidate` & `list_unverified_notes`; `patient_facts` stays strictly read-only)
+  - `care_assistant/assessments/` (`registry.py`, `tools.py`, `analyzer.py`), `assessments/README.md`, `assessments/word_recall_example.json`
+  - `care_assistant/triggers/wakeword.py` (added `release_delay_ms=200` settle delay after closing wakeword mic stream)
+  - `care_assistant/core/config.py`, `care_assistant/core/orchestrator.py`, `care_assistant/core/entrypoint.py`, `.env.example`
+  - `prompts/safety_rules.md`, `scripts/review_data.py`, `PLAN.md`, `tests/test_phase2.py`, `tests/test_assessments_and_demo.py`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Added hands-free `--demo` mode (`DEMO_MODE`, `DEMO_IDLE_TIMEOUT_S=45`): starts only on wakeword/trigger, gives the live model an `end_conversation` goodbye tool + idle timeout, runs post-session summary & assessment scoring, and automatically returns to wakeword listening.
+  - Added `memory_candidates` review queue so the assistant remembers new preferences and unverified beliefs/delusions cautiously (`list_unverified_notes` + `caregiver_note`) without overwriting verified `patient_facts`.
+  - Added fully data-driven, protocol-agnostic assessment framework (`assessments/*.json`): live model gets delivery rules + stimuli *only* (no rubric, never scores live) and saves the sliced exchange transcript; post-session analyzer scores strictly against the protocol rubric into `assessment_scores` for longitudinal comparison.
+  - Added `scripts/review_data.py` CLI helper and updated `PLAN.md` Phase 5 architecture for future localhost Android tablet screen (`WebDisplayAdapter`), caregiver dashboard, and optional web capabilities.
+- **Interface / `.env` / SQLite schema changes:**
+  - SQLite `SCHEMA_VERSION = 2` (adds `memory_candidates`, `assessment_runs`, `assessment_scores`).
+  - Added `.env` keys: `ENABLE_ASSESSMENTS`, `ASSESSMENTS_DIR`, `DEMO_MODE`, `DEMO_IDLE_TIMEOUT_S`, `WAKEWORD_RELEASE_DELAY_MS`.
+  - Added CLI flag `--demo`.
+- **Errors / blockers / open questions:**
+  - Wakeword + voice loop confirmed working on Arch Linux; ALSA `pa_linux_alsa.c` lines are PortAudio probe/handoff noise (added 200ms `WAKEWORD_RELEASE_DELAY_MS` to minimize race conditions).
+- **Recommended next step:**
+  - Pull changes on Arch Linux, test `uv run care-assistant --demo` with `ENABLE_MEMORY=true ENABLE_ASSESSMENTS=true ENABLE_POST_SESSION_ANALYSIS=true POST_SESSION_PROVIDER=gemini`, and inspect saved records with `uv run python scripts/review_data.py`. Next major milestone is **Phase 5** (localhost web bridge serving the caregiver dashboard + old Android tablet screen).
+
+

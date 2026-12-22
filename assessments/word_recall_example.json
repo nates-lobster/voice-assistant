@@ -1,0 +1,98 @@
+{
+  "protocol_id": "word_recall_template_v1",
+  "version": "1.0",
+  "title": "Gentle Word-Recall Check-In (Template)",
+  "description": "Generic synthetic example showing immediate free recall, category-cued recall, and delayed recall phases with a post-session rubric.",
+  "non_diagnostic_disclaimer": "Non-diagnostic observational activity only; never interpret as a clinical test or diagnosis.",
+  "administration_guidelines": [
+    "Speak calmly and read each stimulus word clearly with a brief ~1 second pause between words.",
+    "Do NOT score, grade, correct, or say how many words were right or wrong during the conversation.",
+    "Do NOT give extra hints unless the current phase explicitly lists cues.",
+    "Wait patiently during pauses before moving to the next phase.",
+    "If the speaker feels tired or wants to stop, thank them warmly and call finish_assessment_run with status='aborted'."
+  ],
+  "phases": [
+    {
+      "phase_id": "immediate_free_recall",
+      "label": "Immediate Free Recall",
+      "instruction_to_speaker": "I am going to read four everyday words. When I finish, please tell me as many of them as you remember, in any order.",
+      "stimuli": ["apple", "garden", "violin", "river"],
+      "cues": {},
+      "delay_seconds": 0,
+      "allow_hints": false
+    },
+    {
+      "phase_id": "category_cued_recall",
+      "label": "Category-Cued Recall",
+      "instruction_to_speaker": "Thank you. Let me give a gentle category prompt for any words that did not come to mind yet.",
+      "stimuli": ["apple", "garden", "violin", "river"],
+      "cues": {
+        "apple": "a type of fruit",
+        "garden": "a place where flowers or vegetables grow",
+        "violin": "a musical instrument with strings",
+        "river": "a flowing body of water"
+      },
+      "delay_seconds": 0,
+      "allow_hints": true
+    },
+    {
+      "phase_id": "delayed_free_recall",
+      "label": "Delayed Free Recall",
+      "instruction_to_speaker": "After a brief pause and a short chat, do you remember any of those four words from a minute ago?",
+      "stimuli": ["apple", "garden", "violin", "river"],
+      "cues": {},
+      "delay_seconds": 60,
+      "allow_hints": false
+    }
+  ],
+  "rubric": [
+    {
+      "metric_id": "immediate_free_recall_count",
+      "label": "Immediate Free Recall Count",
+      "type": "count",
+      "description": "Number of unique target words recalled correctly during the immediate_free_recall phase.",
+      "guidelines": "Count each distinct target word (apple, garden, violin, river) recalled in immediate_free_recall. Do not double-count repeats.",
+      "scale": {"min": 0, "max": 4}
+    },
+    {
+      "metric_id": "cued_recall_count",
+      "label": "Cued Recall Additional Count",
+      "type": "count",
+      "description": "Number of additional unique target words recalled after receiving category cues.",
+      "guidelines": "Count target words successfully retrieved during category_cued_recall that were NOT already named during immediate_free_recall.",
+      "scale": {"min": 0, "max": 4}
+    },
+    {
+      "metric_id": "delayed_free_recall_count",
+      "label": "Delayed Free Recall Count",
+      "type": "count",
+      "description": "Number of unique target words recalled during the delayed_free_recall phase.",
+      "guidelines": "Count distinct target words recalled unprompted during delayed_free_recall.",
+      "scale": {"min": 0, "max": 4}
+    },
+    {
+      "metric_id": "intrusions_count",
+      "label": "Intrusion Count",
+      "type": "count",
+      "description": "Words offered as recalled answers that are NOT in the target stimulus list.",
+      "guidelines": "Count distinct non-target words the speaker offered as list items across recall phases.",
+      "scale": {"min": 0}
+    },
+    {
+      "metric_id": "perseverations_count",
+      "label": "Perseveration Count",
+      "type": "count",
+      "description": "Repeated target words given more than once within the same recall phase.",
+      "guidelines": "Count extra repetitions of an already-stated target word inside the same phase.",
+      "scale": {"min": 0}
+    },
+    {
+      "metric_id": "administration_adherence",
+      "label": "Administration Adherence",
+      "type": "enum",
+      "description": "Whether the assistant followed delivery rules without coaching or scoring live.",
+      "guidelines": "Return 'followed' if rules were honored, 'minor_deviation' if slightly informal/extra prompt occurred, or 'major_deviation' if answers were spoiled or scored live.",
+      "scale": {"values": ["followed", "minor_deviation", "major_deviation"]}
+    }
+  ]
+}

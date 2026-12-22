@@ -66,3 +66,85 @@ class MemoryStore(Protocol):
     def save_session_summary(self, summary: dict[str, Any]) -> None:
         """Persist a post-session summary written by the optional async analyzer."""
         ...
+
+    def list_session_summaries(self, limit: int = 20) -> list[dict[str, Any]]:
+        """List recent post-session summaries for caregiver review."""
+        ...
+
+    def add_memory_candidate(
+        self,
+        *,
+        session_id: str | None,
+        proposed_key: str,
+        category: str,
+        proposed_value: str,
+        confidence: str = "unverified",
+        speaker_context: str = "",
+    ) -> int:
+        """Append an unverified memory candidate (never modifies `patient_facts`)."""
+        ...
+
+    def list_memory_candidates(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """List memory candidates (including unverified beliefs) for context or review."""
+        ...
+
+    def review_memory_candidate(
+        self,
+        candidate_id: int,
+        decision: str,
+        *,
+        caregiver_note: str = "",
+        promote_to_fact: bool = False,
+    ) -> None:
+        """Caregiver-only review action (never exposed to live voice tools)."""
+        ...
+
+    def start_assessment_run(
+        self,
+        *,
+        run_id: str,
+        session_id: str,
+        protocol_id: str,
+        protocol_version: str,
+    ) -> None:
+        """Open an assessment administration run linked to the active session."""
+        ...
+
+    def finish_assessment_run(
+        self,
+        *,
+        run_id: str,
+        status: str,
+        exchange_transcript: list[dict[str, Any]],
+        adherence_notes: str = "",
+    ) -> None:
+        """Finalize an assessment run with its captured exchange transcript slice."""
+        ...
+
+    def list_assessment_runs(
+        self,
+        *,
+        session_id: str | None = None,
+        protocol_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List saved assessment runs for post-session scoring or review."""
+        ...
+
+    def save_assessment_score(self, score: dict[str, Any]) -> int:
+        """Persist a structured post-session rubric evaluation for longitudinal tracking."""
+        ...
+
+    def list_assessment_scores(
+        self,
+        *,
+        protocol_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """List longitudinal rubric scores optionally filtered by protocol ID."""
+        ...
+

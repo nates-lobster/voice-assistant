@@ -242,6 +242,7 @@ class WakeWordTriggerAdapter:
         sample_rate: int = 16000,
         chunk_samples: int = 1280,
         input_device_index: int | None = None,
+        release_delay_ms: int = 200,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         normalized_provider = provider.strip().lower() or "openwakeword"
@@ -265,6 +266,7 @@ class WakeWordTriggerAdapter:
         self.threshold = threshold
         self.cooldown_s = max(0.0, cooldown_s)
         self.chunk_samples = max(160, chunk_samples)
+        self.release_delay_s = max(0.0, release_delay_ms / 1000.0)
         self._clock = clock
 
         self._emit: EventEmitter | None = None
@@ -296,6 +298,8 @@ class WakeWordTriggerAdapter:
             return
         self._paused = True
         await self._stop_loop_and_close_mic()
+        if self.release_delay_s > 0:
+            await asyncio.sleep(self.release_delay_s)
 
     async def resume(self) -> None:
         """Re-open the microphone and resume wakeword detection after live voice stops."""

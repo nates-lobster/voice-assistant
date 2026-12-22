@@ -160,6 +160,12 @@ Single local file at `SQLITE_DB_PATH` (default: `data/assistant.db`). Enable `PR
    - `indicators_json TEXT`
    - `analyzer_model TEXT`
    - `created_at TEXT NOT NULL`
+6. **`memory_candidates`** *(schema v2 — append-only live queue for caregiver review; protects `patient_facts` and supports delusions/unverified beliefs safely)*
+   - `id`, `session_id`, `proposed_key`, `category`, `proposed_value`, `confidence` (`unverified | low | needs_context`), `speaker_context`, `status` (`pending | approved | rejected | contextualized`), `caregiver_note`, `created_at`, `reviewed_at`
+7. **`assessment_runs`** *(schema v2 — generic protocol-driven delivery log; rubric held back from live model)*
+   - `run_id`, `session_id`, `protocol_id`, `protocol_version`, `status`, `started_at`, `ended_at`, `exchange_transcript_json`, `adherence_notes`
+8. **`assessment_scores`** *(schema v2 — longitudinal rubric scores written strictly post-session)*
+   - `id`, `run_id`, `protocol_id`, `protocol_version`, `scored_at`, `analyzer_model`, `metrics_json`, `rationale_json`, `summary_text`
 
 ---
 
@@ -222,10 +228,13 @@ Task checklist:
 - [ ] Benchmark CPU usage & false-trigger rate on Arch Linux and Raspberry Pi 4B (`aarch64`) using synthetic room noise
 - [x] Add unit tests verifying mic release order (`pause` before voice `start`, `resume` after voice `stop`) and cooldown debouncing (`tests/test_phase4.py`)
 
-### Phase 5 — Decoupled Caregiver Dashboard
-- [ ] Design read-only caregiver view reading directly from `SQLITE_DB_PATH`
-- [ ] Display session list, transcripts, cognitive check-in entries, and post-session summaries
-- [ ] Confirm voice engine runs normally whether dashboard is running or offline
+### Phase 5 — Decoupled Caregiver Dashboard, Localhost Patient Screen & Web Hook
+- [ ] Lightweight localhost HTTP/WebSocket bridge serving:
+  - **Patient Client Screen** (e.g., old Android tablet browser over LAN `http://<lan-ip>:<port>`) implemented as a `WebDisplayAdapter` behind `DisplayAdapter` showing large calm status cues, live captions, and optional visual prompts during structured activities.
+  - **Caregiver Dashboard** reading directly from `SQLITE_DB_PATH` (WAL mode): session summaries, transcript viewer, `memory_candidates` review queue (Approve & Promote / Add Empathetic Context / Reject), and longitudinal `assessment_scores` trend charts.
+- [ ] Optional web search / weather / news lookup tool behind `ENABLE_WEB_SEARCH` (`care_assistant/tools/base.py`)
+- [ ] Confirm voice engine runs normally whether dashboard/tablet browser is connected or offline
+- [x] CLI interim review tool (`scripts/review_data.py`) to inspect summaries, review/promote/contextualize candidates, and view longitudinal assessment scores before the web UI is built
 
 ---
 

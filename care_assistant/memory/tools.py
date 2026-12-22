@@ -167,4 +167,111 @@ def build_memory_tools(
             )
         )
 
+    async def _propose_memory_candidate(args: dict[str, Any]) -> dict[str, Any]:
+        proposed_key = str(args.get("proposed_key", "")).strip()
+        category = str(args.get("category", "other")).strip() or "other"
+        proposed_value = str(args.get("proposed_value", "")).strip()
+        confidence = str(args.get("confidence", "unverified")).strip().lower() or "unverified"
+        speaker_context = str(args.get("speaker_context", "")).strip()
+        if not proposed_key or not proposed_value:
+            return {
+                "queued": False,
+                "error": "Arguments 'proposed_key' and 'proposed_value' are required.",
+            }
+        candidate_id = memory.add_memory_candidate(
+            session_id=get_active_session_id(),
+            proposed_key=proposed_key,
+            category=category,
+            proposed_value=proposed_value,
+            confidence=confidence,
+            speaker_context=speaker_context,
+        )
+        return {
+            "queued": True,
+            "candidate_id": candidate_id,
+            "status": "pending",
+            "note": (
+                "Saved as unverified candidate for caregiver review. Verified patient_facts "
+                "were NOT modified."
+            ),
+        }
+
+    async def _list_unverified_notes(args: dict[str, Any]) -> dict[str, Any]:
+        raw_status = args.get("status")
+        status_filter = str(raw_status).strip().lower() if raw_status else None
+        candidates = memory.list_memory_candidates(status=status_filter, limit=25)
+        return {
+            "count": len(candidates),
+            "guidance": (
+                "Treat 'pending' or 'needs_context' entries as UNVERIFIED — never state them "
+                "as confirmed fact, and follow any caregiver_note empathetically."
+            ),
+            "notes": [
+                {
+                    "id": item["id"],
+                    "key": item["proposed_key"],
+                    "category": item["category"],
+                    "value": item["proposed_value"],
+                    "confidence": item["confidence"],
+                    "status": item["status"],
+                    "caregiver_note": item["caregiver_note"],
+                }
+                for item in candidates
+            ],
+        }
+
+    tools.extend(
+        (
+            LiveToolSpec(
+                name="propose_memory_candidate",
+                description=(
+                    "Save a new personal detail, preference, event, or unverified belief "
+                    "mentioned by the speaker into the caregiver review queue WITHOUT modifying "
+                    "verified patient_facts. Use category='unverified_belief' and "
+                    "confidence='needs_context' when something may be a memory mix-up or delusion."
+                ),
+                properties={
+                    "proposed_key": {
+                        "type": "string",
+                        "description": "Short key, e.g. 'favorite_food' or 'belief_visiting_brother'.",
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": "'preference', 'personal', 'event', 'unverified_belief', or 'other'.",
+                    },
+                    "proposed_value": {
+                        "type": "string",
+                        "description": "Concise neutral summary of what the speaker shared.",
+                    },
+                    "confidence": {
+                        "type": "string",
+                        "description": "'unverified', 'low', or 'needs_context'.",
+                    },
+                    "speaker_context": {
+                        "type": "string",
+                        "description": "Optional brief context or quote from the conversation.",
+                    },
+                },
+                required=("proposed_key", "proposed_value"),
+                handler=_propose_memory_candidate,
+            ),
+            LiveToolSpec(
+                name="list_unverified_notes",
+                description=(
+                    "Read-only lookup of unverified memory candidates and caregiver context notes "
+                    "so you can empathetically remember past mentions or beliefs without treating "
+                    "them as verified facts."
+                ),
+                properties={
+                    "status": {
+                        "type": "string",
+                        "description": "Optional filter: 'pending', 'contextualized', or 'approved'.",
+                    }
+                },
+                required=(),
+                handler=_list_unverified_notes,
+            ),
+        )
+    )
+
     return tuple(tools)
