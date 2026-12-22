@@ -1,4 +1,4 @@
-"""Unit tests for transcript buffering and audio diagnostics (stdlib only)."""
+"""Unit tests for transcript buffering, status transitions, and audio diagnostics."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import asyncio
 import struct
 import unittest
 
-from care_assistant.core.events import TranscriptTurn
+from care_assistant.core.events import SessionState, TranscriptTurn
 from care_assistant.voice.observer import TranscriptAndAudioTracker, compute_pcm16_rms
 
 
@@ -53,6 +53,75 @@ class VoiceObserverTests(unittest.TestCase):
             await tracker.report_summary()
             self.assertIn("mic_chunks=3", notices[-1])
             self.assertIn("out_chunks=2", notices[-1])
+
+        asyncio.run(_scenario())
+
+    def test_status_transitions_and_no_response_warning(self) -> None:
+        async def _scenario() -> None:
+            now = 0.0
+            states: list[SessionState] = []
+            notices: list[str] = []
+
+            async def _on_status(state: SessionState, message: str) -> None:
+                states.append(state)
+
+            async def _on_notice(msg: str) -> None:
+                notices.append(msg)
+
+            tracker = TranscriptAndAudioTracker(
+                "s-status",
+                on_status=_on_status,
+                on_notice=_on_notice,
+                silence_timeout_ms=1000,
+                speech_rms_threshold=300.0,
+                response_warn_s=5.0,
+                clock=lambda: now,
+            )
+
+            # Mic active -> LISTENING
+            await tracker.record_input_audio(_make_pcm16(0))
+            # Speech -> HEARING
+            now = 0.5
+            await tracker.record_input_audio(_make_pcm16(600))
+            await tracker.record_input_audio(_make_pcm16(650))  # debounced; no duplicate HEARING
+            # Silence >= 1s -> PROCESSING
+            now = 1.6
+            await tracker.record_input_audio(_make_pcm16(10))
+            # Still no response after >5s -> diagnostic notice once
+            now = 7.0
+            await tracker.record_input_audio(_make_pcm16(10))
+            await tracker.record_input_audio(_make_pcm16(10))
+            # Model audio arrives -> RESPONDING -> flush returns to LISTENING
+            await tracker.record_output_audio(_make_pcm16(400))
+            await tracker.flush_assistant_turn()
+
+            self.assertEqual(
+                states,
+                [
+                    SessionState.LISTENING,
+                    SessionState.HEARING,
+                    SessionState.PROCESSING,
+                    SessionState.RESPONDING,
+                    SessionState.LISTENING,
+                ],
+            )
+            warn_notices = [n for n in notices if "0 output chunks" in n]
+            self.assertEqual(len(warn_notices), 1)
+
+        asyncio.run(_scenario())
+
+    def test_debug_frames_logs_unique_names_once(self) -> None:
+        async def _scenario() -> None:
+            notices: list[str] = []
+
+            async def _on_notice(msg: str) -> None:
+                notices.append(msg)
+
+            tracker = TranscriptAndAudioTracker("s-dbg", on_notice=_on_notice, debug_frames=True)
+            await tracker.record_observed_frame("StartFrame")
+            await tracker.record_observed_frame("StartFrame")
+            await tracker.record_observed_frame("TranscriptionFrame")
+            self.assertEqual(notices, ["[frame] StartFrame", "[frame] TranscriptionFrame"])
 
         asyncio.run(_scenario())
 

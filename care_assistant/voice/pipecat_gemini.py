@@ -12,8 +12,12 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from care_assistant.core.config import Settings
-from care_assistant.core.events import TranscriptTurn
-from care_assistant.voice.observer import NoticeCallback, TranscriptAndAudioTracker
+from care_assistant.core.events import SessionState, TranscriptTurn
+from care_assistant.voice.observer import (
+    NoticeCallback,
+    StatusCallback,
+    TranscriptAndAudioTracker,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,14 +41,21 @@ class PipecatGeminiLiveAdapter:
         *,
         on_transcript: TranscriptCallback | None = None,
         on_notice: NoticeCallback | None = None,
+        on_status: StatusCallback | None = None,
+        greet_on_start: bool = False,
+        debug_frames: bool = False,
     ) -> None:
         self.settings = settings
         self.on_transcript = on_transcript
         self.on_notice = on_notice
+        self.on_status = on_status
+        self.greet_on_start = greet_on_start
+        self.debug_frames = debug_frames
         self._paused = False
         self._session_id: str | None = None
         self._task: Any | None = None
         self._runner_task: asyncio.Task[None] | None = None
+        self._greet_task: asyncio.Task[None] | None = None
         self._tracker: TranscriptAndAudioTracker | None = None
 
     async def start(
@@ -59,11 +70,23 @@ class PipecatGeminiLiveAdapter:
 
         self._session_id = session_id
         self._paused = False
+
+        async def _guarded_status(state: SessionState, message: str) -> None:
+            if self._paused or self.on_status is None:
+                return
+            await self.on_status(state, message)
+
         self._tracker = TranscriptAndAudioTracker(
             session_id,
             on_transcript=self.on_transcript,
             on_notice=self.on_notice,
+            on_status=_guarded_status if self.on_status is not None else None,
+            silence_timeout_ms=self.settings.silence_timeout_ms,
+            debug_frames=self.debug_frames,
         )
+
+        if self.on_status is not None:
+            await self.on_status(SessionState.CONNECTING, "Connecting to Gemini Live...")
 
         pause_gate = _build_pause_gate(
             pipecat_mods["FrameProcessor"],
@@ -124,31 +147,50 @@ class PipecatGeminiLiveAdapter:
 
         self._task = task
         self._runner_task = asyncio.create_task(runner.run(task))
+
+        if self.greet_on_start:
+            self._greet_task = asyncio.create_task(self._send_greeting_prompt(task, pipecat_mods))
+
         logger.info(
-            "Started Gemini Live session %s (in=%dHz, out=%dHz, in_dev=%s, out_dev=%s, silence=%dms, barge_in=%s)",
+            "Started Gemini Live session %s (model=%s, voice=%s, in=%dHz, out=%dHz, in_dev=%s, out_dev=%s, silence=%dms, barge_in=%s, greet=%s, debug_frames=%s)",
             session_id,
+            self.settings.gemini_live_model or "default",
+            self.settings.gemini_live_voice or "default",
             self.settings.audio_input_sample_rate,
             self.settings.audio_output_sample_rate,
             self.settings.input_device_index,
             self.settings.output_device_index,
             self.settings.silence_timeout_ms,
             self.settings.allow_barge_in,
+            self.greet_on_start,
+            self.debug_frames,
         )
 
     async def set_paused(self, paused: bool) -> None:
         """Gate incoming microphone audio frames without tearing down the session."""
         self._paused = paused
+        if self._tracker is not None and not paused:
+            await self._tracker.set_state(SessionState.LISTENING, "Audio resumed — listening.")
         logger.info("Voice session %s paused=%s", self._session_id, paused)
 
     async def stop(self) -> None:
         """Cancel the Pipecat pipeline task, flush transcripts, and report audio stats."""
         task = self._task
         runner_task = self._runner_task
+        greet_task = self._greet_task
         tracker = self._tracker
         self._task = None
         self._runner_task = None
+        self._greet_task = None
         self._tracker = None
         self._paused = False
+
+        if greet_task is not None and not greet_task.done():
+            greet_task.cancel()
+            try:
+                await greet_task
+            except asyncio.CancelledError:
+                pass
 
         if task is not None and hasattr(task, "cancel"):
             try:
@@ -166,10 +208,49 @@ class PipecatGeminiLiveAdapter:
                 logger.exception("Pipecat runner exited with error during stop")
 
         if tracker is not None:
-            await tracker.flush_assistant_turn()
+            await tracker.flush_assistant_turn(return_to_listening=False)
             await tracker.report_summary()
 
         self._session_id = None
+
+    async def _send_greeting_prompt(self, task: Any, mods: dict[str, Any]) -> None:
+        """Queue a brief spoken greeting prompt to bisect output playback vs. mic VAD."""
+        try:
+            await asyncio.sleep(1.5)
+            if self._tracker is not None:
+                await self._tracker.set_state(
+                    SessionState.PROCESSING,
+                    "Sending greeting test prompt to Gemini Live...",
+                )
+            greeting_messages = [
+                {
+                    "role": "user",
+                    "content": "Please say a brief, warm one-sentence hello so I can confirm audio works.",
+                }
+            ]
+            append_cls = mods.get("LLMMessagesAppendFrame")
+            msg_frame_cls = mods.get("LLMMessagesFrame")
+            text_frame_cls = mods.get("InputTextRawFrame")
+            if append_cls is not None:
+                frame = append_cls(greeting_messages, run_llm=True)
+            elif msg_frame_cls is not None:
+                frame = msg_frame_cls(greeting_messages)
+            elif text_frame_cls is not None:
+                frame = text_frame_cls(greeting_messages[0]["content"])
+            else:
+                if self.on_notice is not None:
+                    await self.on_notice("Could not send --greet: no compatible message frame found.")
+                return
+
+            await task.queue_frames([frame])
+            if self.on_notice is not None:
+                await self.on_notice(f"Queued greeting test ({type(frame).__name__}).")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Greeting test prompt failed")
+            if self.on_notice is not None:
+                await self.on_notice(f"Greeting test failed: {exc}")
 
     def _register_transcript_handlers(
         self,
@@ -273,10 +354,16 @@ def _import_pipecat() -> dict[str, Any]:
         "AssistantTextFrameTypes": _optional_frame_types(
             frames_mod, ("TTSTextFrame", "LLMTextFrame", "TextFrame")
         ),
+        "ResponseStartFrameTypes": _optional_frame_types(
+            frames_mod, ("LLMFullResponseStartFrame", "BotStartedSpeakingFrame")
+        ),
         "TurnEndFrameTypes": _optional_frame_types(
             frames_mod, ("LLMFullResponseEndFrame", "BotStoppedSpeakingFrame")
         ),
         "ErrorFrameTypes": _optional_frame_types(frames_mod, ("ErrorFrame",)),
+        "LLMMessagesAppendFrame": getattr(frames_mod, "LLMMessagesAppendFrame", None),
+        "LLMMessagesFrame": getattr(frames_mod, "LLMMessagesFrame", None),
+        "InputTextRawFrame": getattr(frames_mod, "InputTextRawFrame", None),
         "Pipeline": Pipeline,
         "PipelineParams": PipelineParams,
         "PipelineRunner": PipelineRunner,
@@ -370,7 +457,6 @@ def _build_gemini_live_service(
             if vad_params_cls is not None:
                 settings_kwargs["vad"] = vad_params_cls(silence_duration_ms=silence_timeout_ms)
 
-            # Drop unsupported optional keys cleanly if Settings schema differs.
             for attempt in range(3):
                 try:
                     settings_obj = settings_cls(**settings_kwargs)
@@ -493,17 +579,19 @@ def _build_output_observer(
     *,
     tracker: TranscriptAndAudioTracker,
 ) -> Any:
-    """Observe transcripts, output audio chunks, turn boundaries, and error frames."""
+    """Observe transcripts, status boundaries, output audio chunks, and error frames."""
     frame_processor_cls = mods["FrameProcessor"]
     audio_types = mods["OutputAudioFrameTypes"]
     transcript_types = mods["TranscriptionFrameTypes"]
     text_types = mods["AssistantTextFrameTypes"]
+    response_start_types = mods["ResponseStartFrameTypes"]
     turn_end_types = mods["TurnEndFrameTypes"]
     error_types = mods["ErrorFrameTypes"]
 
     class _TranscriptAndAudioObserver(frame_processor_cls):  # type: ignore[misc,valid-type]
         async def process_frame(self, frame: Any, direction: Any) -> None:
             await super().process_frame(frame, direction)
+            await tracker.record_observed_frame(type(frame).__name__)
 
             if audio_types and isinstance(frame, audio_types):
                 audio_bytes = getattr(frame, "audio", b"") or b""
@@ -520,6 +608,8 @@ def _build_output_observer(
             elif text_types and isinstance(frame, text_types):
                 text = getattr(frame, "text", "") or ""
                 await tracker.record_assistant_text(str(text))
+            elif response_start_types and isinstance(frame, response_start_types):
+                await tracker.record_response_started()
             elif turn_end_types and isinstance(frame, turn_end_types):
                 await tracker.flush_assistant_turn()
             elif error_types and isinstance(frame, error_types):

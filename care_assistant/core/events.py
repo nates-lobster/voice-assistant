@@ -20,7 +20,10 @@ class SessionState(str, Enum):
     """High-level runtime states reported to any DisplayAdapter."""
 
     IDLE = "idle"
+    CONNECTING = "connecting"
     LISTENING = "listening"
+    HEARING = "hearing"
+    PROCESSING = "processing"
     RESPONDING = "responding"
     PAUSED = "paused"
     ENDED = "ended"

@@ -127,3 +127,27 @@
   - Root cause of silent audio output on Arch Linux is not yet confirmed from device logs; run `list_audio_devices.py --play-test` and a live session with the new diagnostics to distinguish speaker/PipeWire routing vs. model returning 0 audio chunks.
 - **Recommended next step:**
   - Pull these updates onto Arch Linux, run `uv run python scripts/list_audio_devices.py --play-test`, then test `uv run care-assistant` and share the `[NOTICE]` / transcript lines if audio is still silent.
+
+---
+
+### 2026-12-21T16:42-08:00 — Agent B (Architect) — Live model status states + `--greet` & `--debug-frames` diagnostics
+- **Branch:** `main` (ready to pull onto Arch Linux to diagnose `out_chunks=0`)
+- **Files touched:**
+  - `care_assistant/core/events.py` (added `CONNECTING`, `HEARING`, `PROCESSING` to `SessionState`)
+  - `care_assistant/voice/observer.py` (debounced live state transitions, 8s no-response notice, unique `--debug-frames` tracking)
+  - `care_assistant/voice/pipecat_gemini.py` (wired `on_status`, `greet_on_start`, `debug_frames`, response start/end frame detection, richer startup INFO log)
+  - `care_assistant/core/entrypoint.py` (added `--greet` and `--debug-frames` CLI flags)
+  - `tests/test_voice_observer.py`
+  - `HANDOFF_LOG.md`
+- **What changed:**
+  - Added clear, debounced terminal state transitions (`CONNECTING` -> `LISTENING` -> `HEARING` -> `PROCESSING` -> `RESPONDING` -> `LISTENING`) that work even when Gemini Live uses server-side VAD and emits no `UserStartedSpeakingFrame`/`UserStoppedSpeakingFrame`.
+  - Added `--greet` to queue a spoken test prompt 1.5s after connection so Arch Linux debugging can immediately bisect output playback vs. mic-to-VAD turn detection.
+  - Added `--debug-frames` to print each unique frame class name emitted after `GeminiLiveLLMService` once.
+- **Interface / `.env` / SQLite schema changes:**
+  - Expanded `SessionState` enum with `CONNECTING`, `HEARING`, `PROCESSING`.
+  - Added optional `on_status`, `greet_on_start`, `debug_frames` kwargs to `PipecatGeminiLiveAdapter.__init__`.
+  - No `.env` or SQLite schema changes.
+- **Errors / blockers / open questions:**
+  - User's Arch Linux log showed `mic_chunks=904 (peak_rms=1876)` and `Connected to Gemini service`, but `out_chunks=0 (0 B)` and no transcripts. The Pipecat warning (`_warn_if_realtime_service_emits_no_turn_frames`) is normal for server-side VAD, **but** `out_chunks=0` indicates Gemini Live is either ignoring the audio turn or not returning audio frames.
+- **Recommended next step:**
+  - Pull changes on Arch Linux and run `uv run care-assistant --greet --debug-frames` (plus `uv run python scripts/list_audio_devices.py --play-test` if not run yet), then paste the output lines from `[CONNECTING]` through `[ENDED]`.

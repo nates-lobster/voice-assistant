@@ -47,6 +47,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Immediately emit start_session after startup.",
     )
+    parser.add_argument(
+        "--greet",
+        action="store_true",
+        help="Ask Gemini Live to speak a brief greeting after connecting (helps diagnose audio output).",
+    )
+    parser.add_argument(
+        "--debug-frames",
+        action="store_true",
+        help="Print each unique frame class name emitted after Gemini Live once.",
+    )
     return parser
 
 
@@ -64,7 +74,13 @@ def _create_display(settings: Settings) -> DisplayAdapter:
     return NoOpDisplayAdapter()
 
 
-def _create_orchestrator(settings: Settings, *, dry_run: bool) -> SessionOrchestrator:
+def _create_orchestrator(
+    settings: Settings,
+    *,
+    dry_run: bool,
+    greet: bool = False,
+    debug_frames: bool = False,
+) -> SessionOrchestrator:
     display = _create_display(settings)
     trigger = TerminalTriggerAdapter()
 
@@ -87,6 +103,9 @@ def _create_orchestrator(settings: Settings, *, dry_run: bool) -> SessionOrchest
             settings,
             on_transcript=_on_transcript,
             on_notice=display.show_notice,
+            on_status=display.show_status,
+            greet_on_start=greet,
+            debug_frames=debug_frames,
         )
 
     orchestrator = SessionOrchestrator(
@@ -161,7 +180,12 @@ def main(argv: list[str] | None = None) -> int:
             print("Tip: run with --dry-run to test the terminal lifecycle locally.", file=sys.stderr)
             return 1
 
-    orchestrator = _create_orchestrator(settings, dry_run=args.dry_run)
+    orchestrator = _create_orchestrator(
+        settings,
+        dry_run=args.dry_run,
+        greet=args.greet,
+        debug_frames=args.debug_frames,
+    )
     try:
         asyncio.run(orchestrator.run(auto_start=args.auto_start))
     except KeyboardInterrupt:

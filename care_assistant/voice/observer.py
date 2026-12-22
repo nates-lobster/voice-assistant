@@ -1,4 +1,4 @@
-"""Framework-agnostic transcript buffering and live audio diagnostics.
+"""Framework-agnostic transcript buffering, live status tracking, and audio diagnostics.
 
 Keeps frame parsing/buffering logic pure Python so it can be unit-tested
 without Pipecat or audio hardware installed.
@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import array
 import math
+import time
 from collections.abc import Awaitable, Callable
 
-from care_assistant.core.events import TranscriptTurn
+from care_assistant.core.events import SessionState, TranscriptTurn
 
 TranscriptCallback = Callable[[TranscriptTurn], Awaitable[None]]
 NoticeCallback = Callable[[str], Awaitable[None]]
+StatusCallback = Callable[[SessionState, str], Awaitable[None]]
 
 
 def compute_pcm16_rms(pcm_bytes: bytes) -> float:
@@ -32,13 +34,15 @@ def _join_text_delta(buffer: str, chunk: str) -> str:
         return chunk.lstrip()
     if not chunk:
         return buffer
-    if buffer.endswith((" ", "\n")) or chunk.startswith((" ", "\n", ".", ",", "!", "?", ";", ":", "'")):
+    if buffer.endswith((" ", "\n")) or chunk.startswith(
+        (" ", "\n", ".", ",", "!", "?", ";", ":", "'")
+    ):
         return buffer + chunk
     return buffer + chunk
 
 
 class TranscriptAndAudioTracker:
-    """Buffers streaming transcript chunks and emits low-noise audio diagnostics."""
+    """Buffers streaming transcript chunks and emits debounced live status updates."""
 
     def __init__(
         self,
@@ -46,10 +50,22 @@ class TranscriptAndAudioTracker:
         *,
         on_transcript: TranscriptCallback | None = None,
         on_notice: NoticeCallback | None = None,
+        on_status: StatusCallback | None = None,
+        silence_timeout_ms: int = 1800,
+        speech_rms_threshold: float = 300.0,
+        response_warn_s: float = 8.0,
+        debug_frames: bool = False,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.session_id = session_id
         self.on_transcript = on_transcript
         self.on_notice = on_notice
+        self.on_status = on_status
+        self.silence_timeout_s = max(0.2, silence_timeout_ms / 1000.0)
+        self.speech_rms_threshold = speech_rms_threshold
+        self.response_warn_s = response_warn_s
+        self.debug_frames = debug_frames
+        self._clock = clock
 
         self.input_audio_chunks = 0
         self.input_audio_bytes = 0
@@ -57,12 +73,30 @@ class TranscriptAndAudioTracker:
         self.output_audio_chunks = 0
         self.output_audio_bytes = 0
         self.output_audio_chunks_in_turn = 0
+        self.current_state: SessionState = SessionState.CONNECTING
 
         self._reported_input_active = False
         self._reported_input_signal = False
         self._reported_output_active = False
+        self._reported_no_response = False
         self._assistant_buffer = ""
         self._last_user_text = ""
+        self._last_speech_at: float | None = None
+        self._processing_started_at: float | None = None
+        self._seen_frame_types: set[str] = set()
+
+    async def set_state(self, state: SessionState, message: str = "") -> None:
+        """Emit a status transition only when the state actually changes."""
+        if state == self.current_state:
+            return
+        self.current_state = state
+        if state is SessionState.PROCESSING:
+            self._processing_started_at = self._clock()
+            self._reported_no_response = False
+        else:
+            self._processing_started_at = None
+        if self.on_status is not None:
+            await self.on_status(state, message)
 
     async def record_input_audio(
         self,
@@ -73,6 +107,7 @@ class TranscriptAndAudioTracker:
     ) -> None:
         if paused or not pcm_bytes:
             return
+        now = self._clock()
         self.input_audio_chunks += 1
         self.input_audio_bytes += len(pcm_bytes)
         rms = compute_pcm16_rms(pcm_bytes)
@@ -84,9 +119,40 @@ class TranscriptAndAudioTracker:
             await self._emit_notice(
                 f"Mic stream active ({sample_rate} Hz, {len(pcm_bytes)} B/chunk) — speak normally."
             )
-        if not self._reported_input_signal and rms >= 80.0:
-            self._reported_input_signal = True
-            await self._emit_notice(f"Mic speech signal detected (RMS {rms:.0f}).")
+            if self.current_state is SessionState.CONNECTING:
+                await self.set_state(SessionState.LISTENING, "Mic ready — listening.")
+
+        if rms >= self.speech_rms_threshold:
+            if not self._reported_input_signal:
+                self._reported_input_signal = True
+                await self._emit_notice(f"Mic speech signal detected (RMS {rms:.0f}).")
+            self._last_speech_at = now
+            if self.current_state in {SessionState.LISTENING, SessionState.PROCESSING, SessionState.CONNECTING}:
+                await self.set_state(SessionState.HEARING, f"Voice detected (RMS {rms:.0f}).")
+            return
+
+        # Approximate local turn end when server-side VAD doesn't emit turn frames.
+        if (
+            self.current_state is SessionState.HEARING
+            and self._last_speech_at is not None
+            and (now - self._last_speech_at) >= self.silence_timeout_s
+        ):
+            await self.set_state(
+                SessionState.PROCESSING,
+                "Pause detected — waiting for Gemini Live response...",
+            )
+
+        if (
+            self.current_state is SessionState.PROCESSING
+            and self._processing_started_at is not None
+            and not self._reported_no_response
+            and (now - self._processing_started_at) >= self.response_warn_s
+        ):
+            self._reported_no_response = True
+            await self._emit_notice(
+                f"Still waiting after {self.response_warn_s:.0f}s with 0 output chunks from Gemini Live. "
+                "Try running with `--greet` and/or `--debug-frames` to verify whether Gemini responds at all."
+            )
 
     async def record_output_audio(
         self,
@@ -100,6 +166,9 @@ class TranscriptAndAudioTracker:
         self.output_audio_chunks += 1
         self.output_audio_chunks_in_turn += 1
         self.output_audio_bytes += len(pcm_bytes)
+        self._last_speech_at = None
+
+        await self.set_state(SessionState.RESPONDING, "Model speaking...")
 
         if not self._reported_output_active:
             self._reported_output_active = True
@@ -107,6 +176,10 @@ class TranscriptAndAudioTracker:
                 f"Model audio received ({sample_rate} Hz, {num_channels} ch, {len(pcm_bytes)} B/chunk). "
                 "If you hear nothing, check OUTPUT_DEVICE_INDEX / speaker mute / PipeWire routing."
             )
+
+    async def record_response_started(self) -> None:
+        if self.current_state not in {SessionState.RESPONDING, SessionState.PAUSED}:
+            await self.set_state(SessionState.PROCESSING, "Model preparing response...")
 
     async def record_user_transcript(self, text: str) -> None:
         cleaned = text.strip()
@@ -117,18 +190,22 @@ class TranscriptAndAudioTracker:
             await self.on_transcript(
                 TranscriptTurn(session_id=self.session_id, role="user", text=cleaned)
             )
+        if self.current_state in {SessionState.LISTENING, SessionState.HEARING}:
+            await self.set_state(SessionState.PROCESSING, "Transcript received — waiting for reply...")
 
     async def record_assistant_text(self, text: str) -> None:
         if not text:
             return
         self._assistant_buffer = _join_text_delta(self._assistant_buffer, text)
+        await self.set_state(SessionState.RESPONDING, "Model responding...")
 
-    async def flush_assistant_turn(self) -> None:
+    async def flush_assistant_turn(self, *, return_to_listening: bool = True) -> None:
         """Emit any buffered assistant text and warn if a turn produced zero audio."""
         text = self._assistant_buffer.strip()
         audio_in_turn = self.output_audio_chunks_in_turn
         self._assistant_buffer = ""
         self.output_audio_chunks_in_turn = 0
+        self._last_speech_at = None
 
         if text and self.on_transcript is not None:
             await self.on_transcript(
@@ -138,6 +215,18 @@ class TranscriptAndAudioTracker:
             await self._emit_notice(
                 "Model sent text with 0 audio chunks in this turn — check Gemini Live audio modality/model config."
             )
+        if return_to_listening and self.current_state in {
+            SessionState.RESPONDING,
+            SessionState.PROCESSING,
+        }:
+            await self.set_state(SessionState.LISTENING, "Listening...")
+
+    async def record_observed_frame(self, frame_name: str) -> None:
+        """Log each unique frame class name emitted after the LLM once when debug_frames=True."""
+        if not self.debug_frames or frame_name in self._seen_frame_types:
+            return
+        self._seen_frame_types.add(frame_name)
+        await self._emit_notice(f"[frame] {frame_name}")
 
     async def report_summary(self) -> None:
         """Emit concise session audio summary on teardown."""
