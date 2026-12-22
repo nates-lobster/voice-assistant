@@ -30,6 +30,7 @@ rpi = [
 # Optional offline wakeword trigger (Phase 4A, local CPU inference).
 wakeword = [
     "openwakeword>=0.6.0",
+    "onnxruntime>=1.16.0",
 ]
 
 # Development & testing tools.
