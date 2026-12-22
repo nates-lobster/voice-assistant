@@ -305,9 +305,33 @@ class WakeWordTriggerAdapter:
         """Re-open the microphone and resume wakeword detection after live voice stops."""
         if not self._running or not self._paused:
             return
-        self._paused = False
-        self.engine.reset()
-        await self._open_and_spawn_loop()
+        if self.release_delay_s > 0:
+            await asyncio.sleep(self.release_delay_s)
+
+        retry_delays = (0.0, 0.3, 0.6)
+        last_exc: Exception | None = None
+        for attempt, delay in enumerate(retry_delays, start=1):
+            if not self._running:
+                return
+            if delay > 0:
+                await asyncio.sleep(delay)
+            try:
+                self.engine.reset()
+                await self._open_and_spawn_loop()
+                self._paused = False
+                logger.info("Wakeword '%s' resumed listening.", self.engine.model_name)
+                return
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "Wakeword mic reopen attempt %d/%d failed: %s",
+                    attempt,
+                    len(retry_delays),
+                    exc,
+                )
+
+        assert last_exc is not None
+        raise last_exc
 
     async def stop(self) -> None:
         self._running = False

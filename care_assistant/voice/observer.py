@@ -7,6 +7,7 @@ Python so they can be unit-tested without Pipecat or audio hardware installed.
 from __future__ import annotations
 
 import array
+import asyncio
 import math
 import time
 from collections import deque
@@ -188,7 +189,12 @@ class TranscriptAndAudioTracker:
         self._last_user_text = ""
         self._last_speech_at: float | None = None
         self._processing_started_at: float | None = None
+        self.last_output_audio_at: float | None = None
+        self.last_turn_ended_at: float | None = None
         self._seen_frame_types: set[str] = set()
+
+    def clock_now(self) -> float:
+        return self._clock()
 
     @property
     def is_bot_speaking(self) -> bool:
@@ -280,6 +286,7 @@ class TranscriptAndAudioTracker:
         self.output_audio_chunks_in_turn += 1
         self.output_audio_bytes += len(pcm_bytes)
         self._last_speech_at = None
+        self.last_output_audio_at = self._clock()
 
         await self.set_state(SessionState.RESPONDING, "Model speaking...")
 
@@ -345,6 +352,7 @@ class TranscriptAndAudioTracker:
         self._last_assistant_chunk = ""
         self.output_audio_chunks_in_turn = 0
         self._last_speech_at = None
+        self.last_turn_ended_at = self._clock()
 
         if text:
             norm = " ".join(text.lower().split())
@@ -389,3 +397,75 @@ class TranscriptAndAudioTracker:
     async def _emit_notice(self, message: str) -> None:
         if self.on_notice is not None:
             await self.on_notice(message)
+
+
+async def wait_for_tracker_speech_end(
+    tracker: TranscriptAndAudioTracker,
+    *,
+    pre_speech_timeout_s: float = 4.0,
+    drain_s: float = 1.2,
+    silence_fallback_s: float = 2.0,
+    max_wait_s: float = 25.0,
+    poll_interval_s: float = 0.1,
+    should_abort: Callable[[], bool] | None = None,
+) -> None:
+    """Wait until the assistant finishes speaking its closing reply and playback drains.
+
+    Handles both cases cleanly:
+    - Model already speaking when `end_conversation` fires: waits for turn end + drain.
+    - Model invokes `end_conversation` first, then speaks its goodbye: waits up to
+      `pre_speech_timeout_s` for new audio/speech, then waits for turn end + drain.
+    - Missing turn-end frame fallback: treats `silence_fallback_s` without new output
+      audio chunks as finished so teardown never hangs until `max_wait_s`.
+    """
+    start = tracker.clock_now()
+    baseline_chunks = tracker.output_audio_chunks
+    baseline_turn_end = tracker.last_turn_ended_at
+    saw_activity = tracker.current_state is SessionState.RESPONDING
+    fallback_s = max(drain_s, silence_fallback_s)
+    processing_timeout_s = max(pre_speech_timeout_s, 6.0)
+
+    while True:
+        if should_abort is not None and should_abort():
+            return
+
+        now = tracker.clock_now()
+        elapsed = now - start
+        if elapsed >= max_wait_s:
+            return
+
+        has_new_audio = tracker.output_audio_chunks > baseline_chunks
+        turn_ended_since_start = (
+            tracker.last_turn_ended_at is not None
+            and tracker.last_turn_ended_at != baseline_turn_end
+        )
+        if has_new_audio or turn_ended_since_start or tracker.current_state is SessionState.RESPONDING:
+            saw_activity = True
+
+        last_audio_at = tracker.last_output_audio_at
+        since_last_audio = (now - last_audio_at) if last_audio_at is not None else None
+
+        if saw_activity:
+            if tracker.current_state not in {SessionState.RESPONDING, SessionState.PROCESSING}:
+                if since_last_audio is None or since_last_audio >= drain_s:
+                    return
+            elif (
+                tracker.current_state is SessionState.RESPONDING
+                and since_last_audio is not None
+                and since_last_audio >= fallback_s
+            ):
+                return
+            elif (
+                tracker.current_state is SessionState.PROCESSING
+                and not has_new_audio
+                and elapsed >= processing_timeout_s
+            ):
+                return
+        elif tracker.current_state is SessionState.PROCESSING:
+            if elapsed >= processing_timeout_s:
+                return
+        elif elapsed >= pre_speech_timeout_s:
+            if since_last_audio is None or since_last_audio >= drain_s:
+                return
+
+        await asyncio.sleep(poll_interval_s)

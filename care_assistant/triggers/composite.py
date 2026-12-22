@@ -49,10 +49,17 @@ class CompositeTriggerAdapter:
 
     async def resume(self) -> None:
         """Resume any child trigger that exposes an async `resume()` hook."""
+        last_exc: Exception | None = None
         for trigger in self._started_triggers:
             resume_fn = getattr(trigger, "resume", None)
             if callable(resume_fn):
-                await resume_fn()
+                try:
+                    await resume_fn()
+                except Exception as exc:
+                    last_exc = exc
+                    logger.exception("Error resuming trigger %s", type(trigger).__name__)
+        if last_exc is not None:
+            raise last_exc
 
     async def stop(self) -> None:
         triggers = list(reversed(self._started_triggers or self._triggers))

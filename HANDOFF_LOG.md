@@ -280,4 +280,25 @@
 - **Recommended next step:**
   - Pull changes on Arch Linux, test `uv run care-assistant --demo` with `ENABLE_MEMORY=true ENABLE_ASSESSMENTS=true ENABLE_POST_SESSION_ANALYSIS=true POST_SESSION_PROVIDER=gemini`, and inspect saved records with `uv run python scripts/review_data.py`. Next major milestone is **Phase 5** (localhost web bridge serving the caregiver dashboard + old Android tablet screen).
 
+---
 
+### 2026-12-21T20:20-08:00 — Agent B (Architect) — Fix mid-sentence goodbye cutoff & wakeword return reliability
+- **Branch:** `main`
+- **Files touched:**
+  - `care_assistant/voice/observer.py` (added `last_output_audio_at`, `last_turn_ended_at`, `clock_now()`, and `wait_for_tracker_speech_end()`)
+  - `care_assistant/voice/pipecat_gemini.py` (added `wait_for_speech_end()`, `PipelineRunner(handle_sigint=False)`, and graceful 3s wait on `runner_task` before forced cancel in `stop()`)
+  - `care_assistant/triggers/wakeword.py` (added symmetric `release_delay_s` settle wait and retry backoff in `resume()` without corrupting `_paused` state)
+  - `care_assistant/triggers/composite.py` (isolated child `resume()` exceptions so terminal fallback stays alive)
+  - `care_assistant/core/orchestrator.py` (deduplicated `_pending_end_task`, waited on `voice.wait_for_speech_end()`, guarded `_resume_trigger()`, announced wakeword standby whenever `enable_wakeword=True`, passed `exit_app=True` during `_shutdown`)
+  - `care_assistant/core/entrypoint.py` (updated `end_conversation` description/response note and wakeword standby startup hint)
+  - `tests/test_voice_observer.py`, `tests/test_assessments_and_demo.py`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Replaced the blind `await asyncio.sleep(1.5)` teardown delay in `_delayed_end_session()` with `wait_for_tracker_speech_end()`, which waits for the assistant's closing goodbye audio to start (if called before speaking), finish its turn, and drain for `1.2s` before closing the session (with a `2.0s` missing-turn-end fallback and `25s` cap).
+  - Hardened session-to-wakeword return so `PipelineRunner` doesn't hijack global `SIGINT`, `LocalAudioTransport` gets up to 3s to release ALSA cleanly before forced cancel, `WakeWordTriggerAdapter.resume()` waits `release_delay_ms` and retries transient mic-busy `OSError`s, and `_resume_trigger()` failures emit a clear `[NOTICE]` instead of killing the trigger loop.
+- **Interface / `.env` / SQLite schema changes:**
+  - Added optional `wait_for_speech_end()` method on `PipecatGeminiLiveAdapter`.
+  - No `.env` or SQLite schema changes.
+- **Errors / blockers / open questions:**
+  - Verify live on Arch Linux with `--demo` (and if the Python process itself ever exits back to the shell prompt after saying `"end"`, share the terminal lines from `[ENDED]` onward so we can confirm whether any platform-specific exit occurs).
+- **Recommended next step:**
+  - Pull changes onto Arch Linux, test saying `"end"` / goodbye in wakeword mode, and confirm it finishes its full sentence and returns to `Waiting for wakeword '...'...`.

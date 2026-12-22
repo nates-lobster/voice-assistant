@@ -59,6 +59,7 @@ class SessionOrchestrator:
         self._stop_event = asyncio.Event()
         self._lock = asyncio.Lock()
         self._idle_task: asyncio.Task[None] | None = None
+        self._pending_end_task: asyncio.Task[None] | None = None
 
     @property
     def state(self) -> SessionState:
@@ -98,15 +99,29 @@ class SessionOrchestrator:
         session_id = self._active_session_id
         if not session_id:
             return
-        asyncio.create_task(self._delayed_end_session(session_id, source))
+        if self._pending_end_task is not None and not self._pending_end_task.done():
+            return
+        self._pending_end_task = asyncio.create_task(self._delayed_end_session(session_id, source))
 
     async def _delayed_end_session(self, session_id: str, source: str) -> None:
-        # Brief grace window so the assistant's closing goodbye audio finishes playing.
-        await asyncio.sleep(1.5)
-        if self._active_session_id == session_id:
-            await self.handle_event(
-                SessionEvent(event_type=SessionEventType.END_SESSION, source=source)
-            )
+        try:
+            wait_fn = getattr(self.voice, "wait_for_speech_end", None)
+            if callable(wait_fn):
+                await wait_fn()
+            else:
+                await asyncio.sleep(1.5)
+            if self._active_session_id == session_id:
+                await self.handle_event(
+                    SessionEvent(event_type=SessionEventType.END_SESSION, source=source)
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Delayed end_session failed for %s", session_id)
+            await self.display.show_notice(f"Error ending session {session_id}: {exc}")
+        finally:
+            if self._pending_end_task is asyncio.current_task():
+                self._pending_end_task = None
 
     async def handle_event(self, event: SessionEvent) -> None:
         """Process a trigger event (`start_session`, `pause_audio`, `end_session`)."""
@@ -211,6 +226,7 @@ class SessionOrchestrator:
         self._active_session_id = None
         self._paused = False
         self._cancel_idle_timer()
+        self._cancel_pending_end_task()
 
         try:
             await self.voice.stop()
@@ -266,13 +282,18 @@ class SessionOrchestrator:
         if event.metadata.get("exit_app"):
             self._stop_event.set()
         else:
-            await self._resume_trigger()
+            resumed_ok = await self._resume_trigger()
             self._state = SessionState.IDLE
-            if self.settings.demo_mode and self.settings.features.enable_wakeword:
-                await self.display.show_status(
-                    self._state,
-                    f"Waiting for wakeword '{self.settings.wakeword_model}'...",
-                )
+            if self.settings.features.enable_wakeword:
+                if resumed_ok:
+                    await self.display.show_status(
+                        self._state,
+                        f"Waiting for wakeword '{self.settings.wakeword_model}'...",
+                    )
+                else:
+                    await self.display.show_notice(
+                        "Wakeword listener could not re-open the microphone; type 'start' to begin a new session or 'quit' to exit."
+                    )
 
     def _reset_idle_timer(self) -> None:
         self._cancel_idle_timer()
@@ -285,6 +306,14 @@ class SessionOrchestrator:
         task = self._idle_task
         self._idle_task = None
         if task is not None and not task.done():
+            task.cancel()
+
+    def _cancel_pending_end_task(self) -> None:
+        task = self._pending_end_task
+        if task is None or task is asyncio.current_task():
+            return
+        self._pending_end_task = None
+        if not task.done():
             task.cancel()
 
     async def _watch_idle(self, expected_session_id: str) -> None:
@@ -305,17 +334,29 @@ class SessionOrchestrator:
         if callable(pause_fn):
             await pause_fn()
 
-    async def _resume_trigger(self) -> None:
+    async def _resume_trigger(self) -> bool:
         resume_fn = getattr(self.trigger, "resume", None)
-        if callable(resume_fn):
+        if not callable(resume_fn):
+            return True
+        try:
             await resume_fn()
+            return True
+        except Exception as exc:
+            logger.exception("Failed to resume trigger after session end")
+            await self.display.show_notice(f"Could not resume trigger: {exc}")
+            return False
 
     async def _shutdown(self) -> None:
         self._cancel_idle_timer()
+        self._cancel_pending_end_task()
         try:
             if self._active_session_id is not None:
                 await self._end_session(
-                    SessionEvent(event_type=SessionEventType.END_SESSION, source="shutdown")
+                    SessionEvent(
+                        event_type=SessionEventType.END_SESSION,
+                        source="shutdown",
+                        metadata={"exit_app": True},
+                    )
                 )
         finally:
             await self.trigger.stop()

@@ -203,7 +203,10 @@ def _create_orchestrator(
             orchestrator.schedule_end_session(source=f"voice:{reason}")
             return {
                 "ending": True,
-                "note": "Conversation will close shortly after your brief warm goodbye.",
+                "note": (
+                    "The session will stay open until you finish speaking your full goodbye, "
+                    "then automatically return to wakeword standby."
+                ),
             }
 
         tools.append(
@@ -211,7 +214,9 @@ def _create_orchestrator(
                 name="end_conversation",
                 description=(
                     "Gracefully end the current conversation and return to wakeword standby "
-                    "ONLY after the speaker says goodbye or asks to stop chatting."
+                    "ONLY after the speaker says goodbye or asks to stop chatting. "
+                    "You may deliver your complete warm goodbye right after calling this tool; "
+                    "the session automatically waits until your audio finishes playing."
                 ),
                 properties={
                     "reason": {
@@ -328,6 +333,11 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"Demo mode ready — waiting for wakeword '{settings.wakeword_model}' "
             "(type 'quit' to exit)."
+        )
+    elif settings.features.enable_wakeword:
+        print(
+            f"Wakeword mode ready — waiting for '{settings.wakeword_model}' "
+            "(type 'end' to return to standby, 'quit' to exit)."
         )
 
     orchestrator = _create_orchestrator(

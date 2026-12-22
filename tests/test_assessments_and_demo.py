@@ -11,11 +11,12 @@ from care_assistant.assessments.analyzer import LocalAssessmentRubricAnalyzer
 from care_assistant.assessments.registry import load_assessment_protocols
 from care_assistant.assessments.tools import build_assessment_tools
 from care_assistant.core.config import load_settings
-from care_assistant.core.events import SessionEvent, SessionEventType, TranscriptTurn
+from care_assistant.core.events import SessionEvent, SessionEventType, SessionState, TranscriptTurn
 from care_assistant.core.orchestrator import SessionOrchestrator
 from care_assistant.display.terminal import NoOpDisplayAdapter
 from care_assistant.memory.sqlite_store import SQLiteMemoryStore
 from care_assistant.memory.tools import build_memory_tools
+from care_assistant.triggers.wakeword import WakeWordTriggerAdapter
 from care_assistant.voice.mock import MockVoiceSessionAdapter
 
 
@@ -202,6 +203,121 @@ class AssessmentsAndDemoTests(unittest.TestCase):
             await asyncio.sleep(0.15)
             self.assertIsNone(orch.active_session_id)
             self.assertEqual(trigger.resumed, 1)
+
+        asyncio.run(_scenario())
+
+    def test_schedule_end_session_waits_for_speech_end_and_stays_alive(self) -> None:
+        async def _scenario() -> None:
+            events: list[str] = []
+            release_speech = asyncio.Event()
+
+            class _SpeechWaitingVoice:
+                async def start(self, session_id: str, system_prompt: str, tools=()) -> None:  # type: ignore[no-untyped-def]
+                    del session_id, system_prompt, tools
+                    events.append("voice.start")
+
+                async def set_paused(self, paused: bool) -> None:
+                    events.append(f"voice.pause:{paused}")
+
+                async def wait_for_speech_end(self) -> None:
+                    events.append("voice.wait_start")
+                    await release_speech.wait()
+                    events.append("voice.wait_done")
+
+                async def stop(self) -> None:
+                    events.append("voice.stop")
+
+            class _RecordingTrigger(_NoOpTrigger):
+                async def resume(self) -> None:
+                    await super().resume()
+                    events.append("trigger.resume")
+
+            settings = load_settings(
+                environ={"ENABLE_MEMORY": "false", "DEMO_MODE": "true", "ENABLE_WAKEWORD": "true"}
+            )
+            trigger = _RecordingTrigger()
+            orch = SessionOrchestrator(
+                settings,
+                trigger=trigger,
+                display=NoOpDisplayAdapter(),
+                voice=_SpeechWaitingVoice(),
+            )
+            await orch.handle_event(
+                SessionEvent(SessionEventType.START_SESSION, source="wakeword:hey_jarvis")
+            )
+            # Calling twice must only schedule one pending teardown task.
+            orch.schedule_end_session("voice:speaker_goodbye")
+            orch.schedule_end_session("voice:speaker_goodbye")
+            await asyncio.sleep(0.02)
+            # Must NOT stop while assistant is still speaking its goodbye.
+            self.assertIsNotNone(orch.active_session_id)
+            self.assertEqual(events, ["voice.start", "voice.wait_start"])
+
+            release_speech.set()
+            await asyncio.sleep(0.05)
+
+            self.assertIsNone(orch.active_session_id)
+            self.assertEqual(orch.state, SessionState.IDLE)
+            self.assertFalse(orch._stop_event.is_set())
+            self.assertEqual(trigger.resumed, 1)
+            self.assertEqual(
+                events,
+                ["voice.start", "voice.wait_start", "voice.wait_done", "voice.stop", "trigger.resume"],
+            )
+
+        asyncio.run(_scenario())
+
+    def test_wakeword_resume_retries_transient_mic_busy_error(self) -> None:
+        async def _scenario() -> None:
+            class _FlakySource:
+                def __init__(self) -> None:
+                    self.attempts = 0
+                    self.is_open = False
+
+                def open(self) -> None:
+                    self.attempts += 1
+                    if self.attempts == 2:
+                        raise OSError("Device unavailable")
+                    self.is_open = True
+
+                def read(self, num_samples: int) -> bytes:
+                    del num_samples
+                    return b"\x00\x00" * 160
+
+                def close(self) -> None:
+                    self.is_open = False
+
+            class _SilentEngine:
+                model_name = "test_wake"
+
+                def detect(self, pcm16_frame: bytes) -> float:
+                    del pcm16_frame
+                    return 0.0
+
+                def reset(self) -> None:
+                    return None
+
+            source = _FlakySource()
+            adapter = WakeWordTriggerAdapter(
+                engine=_SilentEngine(),
+                audio_source=source,
+                release_delay_ms=0,
+            )
+
+            async def _emit(_event: SessionEvent) -> None:
+                return None
+
+            await adapter.start(_emit)
+            self.assertTrue(source.is_open)
+            await adapter.pause()
+            self.assertFalse(source.is_open)
+
+            await adapter.resume()
+            self.assertTrue(source.is_open)
+            self.assertTrue(adapter.is_mic_open)
+            self.assertEqual(source.attempts, 3)
+
+            await adapter.stop()
 
         asyncio.run(_scenario())
 

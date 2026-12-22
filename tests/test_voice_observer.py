@@ -7,7 +7,11 @@ import struct
 import unittest
 
 from care_assistant.core.events import SessionState, TranscriptTurn
-from care_assistant.voice.observer import TranscriptAndAudioTracker, compute_pcm16_rms
+from care_assistant.voice.observer import (
+    TranscriptAndAudioTracker,
+    compute_pcm16_rms,
+    wait_for_tracker_speech_end,
+)
 
 
 def _make_pcm16(amplitude: int, samples: int = 160) -> bytes:
@@ -155,6 +159,80 @@ class VoiceObserverTests(unittest.TestCase):
             self.assertEqual(turns[1].role, "assistant")
             self.assertEqual(turns[1].text, "Hello! How are you?")
             self.assertTrue(any("0 audio chunks" in n for n in notices))
+
+        asyncio.run(_scenario())
+
+    def test_wait_for_speech_end_waits_for_post_tool_goodbye_and_drain(self) -> None:
+        async def _scenario() -> None:
+            now = 0.0
+            tracker = TranscriptAndAudioTracker("s-end", clock=lambda: now)
+            await tracker.set_state(SessionState.LISTENING)
+
+            finished = asyncio.Event()
+
+            async def _waiter() -> None:
+                await wait_for_tracker_speech_end(
+                    tracker,
+                    pre_speech_timeout_s=2.0,
+                    drain_s=0.5,
+                    silence_fallback_s=1.0,
+                    max_wait_s=10.0,
+                    poll_interval_s=0.01,
+                )
+                finished.set()
+
+            task = asyncio.create_task(_waiter())
+            await asyncio.sleep(0.03)
+            # Tool fired before goodbye started; waiter should still be waiting.
+            self.assertFalse(finished.is_set())
+
+            # Assistant starts speaking its goodbye at t=0.4s.
+            now = 0.4
+            await tracker.record_output_audio(_make_pcm16(500))
+            await asyncio.sleep(0.03)
+            self.assertFalse(finished.is_set())
+
+            # Still speaking at t=2.5s; must NOT cut off mid-sentence.
+            now = 2.5
+            await tracker.record_output_audio(_make_pcm16(500))
+            await asyncio.sleep(0.03)
+            self.assertFalse(finished.is_set())
+
+            # Turn ends at t=2.6s, but playback drain (0.5s) hasn't elapsed yet.
+            now = 2.6
+            await tracker.flush_assistant_turn()
+            await asyncio.sleep(0.03)
+            self.assertFalse(finished.is_set())
+
+            # Drain finishes at t=3.1s -> waiter exits cleanly.
+            now = 3.1
+            await asyncio.wait_for(task, timeout=1.0)
+            self.assertTrue(finished.is_set())
+
+        asyncio.run(_scenario())
+
+    def test_wait_for_speech_end_handles_missing_turn_end_frame(self) -> None:
+        async def _scenario() -> None:
+            now = 0.0
+            tracker = TranscriptAndAudioTracker("s-fallback", clock=lambda: now)
+            await tracker.record_output_audio(_make_pcm16(500))  # RESPONDING at t=0.0
+
+            task = asyncio.create_task(
+                wait_for_tracker_speech_end(
+                    tracker,
+                    pre_speech_timeout_s=2.0,
+                    drain_s=0.5,
+                    silence_fallback_s=1.2,
+                    max_wait_s=10.0,
+                    poll_interval_s=0.01,
+                )
+            )
+            await asyncio.sleep(0.03)
+            self.assertFalse(task.done())
+
+            # No TurnEndFrame ever arrives, but audio stopped 1.3s ago -> fallback exits.
+            now = 1.3
+            await asyncio.wait_for(task, timeout=1.0)
 
         asyncio.run(_scenario())
 

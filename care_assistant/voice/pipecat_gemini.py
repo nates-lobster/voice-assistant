@@ -18,6 +18,7 @@ from care_assistant.voice.observer import (
     NoticeCallback,
     StatusCallback,
     TranscriptAndAudioTracker,
+    wait_for_tracker_speech_end,
 )
 
 logger = logging.getLogger(__name__)
@@ -176,7 +177,10 @@ class PipecatGeminiLiveAdapter:
         )
 
         task = pipecat_mods["PipelineTask"](pipeline, params=pipeline_params)
-        runner = pipecat_mods["PipelineRunner"]()
+        try:
+            runner = pipecat_mods["PipelineRunner"](handle_sigint=False)
+        except TypeError:
+            runner = pipecat_mods["PipelineRunner"]()
 
         self._task = task
         self._runner_task = asyncio.create_task(runner.run(task))
@@ -216,6 +220,26 @@ class PipecatGeminiLiveAdapter:
             await self._tracker.set_state(SessionState.LISTENING, "Audio resumed — listening.")
         logger.info("Voice session %s paused=%s", self._session_id, paused)
 
+    async def wait_for_speech_end(
+        self,
+        *,
+        pre_speech_timeout_s: float = 4.0,
+        drain_s: float = 1.2,
+        max_wait_s: float = 25.0,
+    ) -> None:
+        """Wait until any active or imminent closing speech finishes playing."""
+        tracker = self._tracker
+        session_id = self._session_id
+        if tracker is None or session_id is None:
+            return
+        await wait_for_tracker_speech_end(
+            tracker,
+            pre_speech_timeout_s=pre_speech_timeout_s,
+            drain_s=drain_s,
+            max_wait_s=max_wait_s,
+            should_abort=lambda: self._tracker is not tracker or self._session_id != session_id,
+        )
+
     async def stop(self) -> None:
         """Cancel background tasks and Pipecat pipeline, flush transcripts, report audio stats."""
         task = self._task
@@ -246,9 +270,16 @@ class PipecatGeminiLiveAdapter:
                 logger.exception("Error while cancelling Pipecat task")
 
         if runner_task is not None and not runner_task.done():
-            runner_task.cancel()
             try:
-                await runner_task
+                await asyncio.wait_for(asyncio.shield(runner_task), timeout=3.0)
+            except asyncio.TimeoutError:
+                runner_task.cancel()
+                try:
+                    await runner_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.exception("Pipecat runner exited with error during stop")
             except asyncio.CancelledError:
                 pass
             except Exception:
