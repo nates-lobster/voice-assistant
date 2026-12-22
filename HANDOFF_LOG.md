@@ -194,3 +194,21 @@
   - Verify noise resistance and speech replay feel on Arch Linux with real speakers/background noise; tune `NOISE_GATE_RMS` (e.g. `200`–`350`) and `ECHO_TAIL_MS` if needed.
 - **Recommended next step:**
   - Pull changes on Arch Linux, run the verification checklist (noise/turn buffering, memory tools, check-ins, and local post-session summary), push checkpoint to GitHub, then decide between Phase 4 (Raspberry Pi 4B + sensor trigger), Phase 4A (wakeword), or Phase 5 (caregiver dashboard).
+
+---
+
+### 2026-12-21T17:16-08:00 — Agent B (Architect) — Added Gemini post-session analyzer & noted memory-update queue
+- **Branch:** `main`
+- **Files touched:**
+  - `care_assistant/analysis/post_session.py` (added `GeminiPostSessionAnalyzer`, shared `_format_session_payload`, routed `POST_SESSION_PROVIDER=gemini`)
+  - `.env.example`, `pyproject.toml`, `tests/test_phase3.py`, `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Full Arch Linux verification checklist confirmed working by user.
+  - Added `GeminiPostSessionAnalyzer` reusing the existing `GOOGLE_API_KEY` / `GEMINI_API_KEY` (default model `gemini-helium`, overridable via `POST_SESSION_MODEL`), preferring `client.interactions.create` with a `generate_content` fallback for `google-genai` 1.x.
+  - Noted future caregiver-approved `memory_candidates` queue in `PLAN.md` so verified `patient_facts` remain protected during casual chat.
+- **Interface / `.env` / SQLite schema changes:**
+  - `POST_SESSION_PROVIDER` now supports `local | gemini | anthropic`. No new `.env` keys or SQLite schema changes.
+- **Errors / blockers / open questions:**
+  - None.
+- **Recommended next step:**
+  - Pull changes on Arch Linux and optionally set `ENABLE_POST_SESSION_ANALYSIS=true` and `POST_SESSION_PROVIDER=gemini` to test Gemini-generated summaries after `end`. Next major milestone is Phase 4 (Raspberry Pi 4B + sensors), Phase 4A (wakeword), or Phase 5 (caregiver dashboard).

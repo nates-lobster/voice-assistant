@@ -152,13 +152,7 @@ class AnthropicPostSessionAnalyzer:
                 "Missing optional dependency 'anthropic'. Run `uv sync --extra analysis`."
             ) from exc
 
-        transcript_text = "\n".join(f"{t.role.upper()}: {t.text}" for t in turns) or "(empty transcript)"
-        checkins_text = json.dumps(list(checkins), indent=2) if checkins else "[]"
-        user_payload = (
-            f"Session ID: {session_id}\n\n"
-            f"Transcript:\n{transcript_text}\n\n"
-            f"Logged Check-Ins:\n{checkins_text}"
-        )
+        user_payload = _format_session_payload(session_id, turns, checkins)
 
         client = anthropic.AsyncAnthropic(api_key=self.api_key)
         response = await client.messages.create(
@@ -183,6 +177,94 @@ class AnthropicPostSessionAnalyzer:
         )
 
 
+class GeminiPostSessionAnalyzer:
+    """Optional post-session analyzer using Google Gemini (`google-genai` SDK).
+
+    Reuses `POST_SESSION_API_KEY` or falls back to `settings.gemini_api_key` so no
+    separate provider key is required. Strictly runs after `voice.stop()`.
+    """
+
+    DEFAULT_MODEL = "gemini-helium"
+
+    def __init__(self, *, api_key: str, model: str = "") -> None:
+        self.api_key = api_key.strip()
+        self.model = model.strip() or self.DEFAULT_MODEL
+        if not self.api_key:
+            raise ValueError(
+                "GeminiPostSessionAnalyzer requires POST_SESSION_API_KEY or GOOGLE_API_KEY / GEMINI_API_KEY."
+            )
+
+    async def analyze(
+        self,
+        session_id: str,
+        turns: Sequence[TranscriptTurn],
+        checkins: Sequence[dict[str, Any]],
+    ) -> dict[str, Any]:
+        import asyncio
+
+        try:
+            from google import genai
+            from google.genai import types
+        except ImportError as exc:
+            raise RuntimeError(
+                "Missing optional dependency 'google-genai'. "
+                "Run `uv sync --extra voice` or `uv sync --extra analysis`."
+            ) from exc
+
+        user_payload = _format_session_payload(session_id, turns, checkins)
+
+        def _call_gemini() -> str:
+            client = genai.Client(api_key=self.api_key)
+            # Prefer modern Interactions API when available on the installed google-genai SDK.
+            interactions = getattr(client, "interactions", None)
+            if interactions is not None and hasattr(interactions, "create"):
+                interaction = interactions.create(
+                    model=self.model,
+                    input=user_payload,
+                    system_instruction=_ANALYZER_SYSTEM_PROMPT,
+                    response_format={"type": "text", "mime_type": "application/json"},
+                    store=False,
+                )
+                return str(getattr(interaction, "output_text", "") or "").strip()
+
+            response = client.models.generate_content(
+                model=self.model,
+                contents=user_payload,
+                config=types.GenerateContentConfig(
+                    system_instruction=_ANALYZER_SYSTEM_PROMPT,
+                    response_mime_type="application/json",
+                ),
+            )
+            return str(getattr(response, "text", "") or "").strip()
+
+        raw_text = await asyncio.to_thread(_call_gemini)
+        parsed = _parse_json_summary(raw_text)
+
+        return enforce_non_diagnostic_guardrails(
+            {
+                "session_id": session_id,
+                "summary_text": parsed.get("summary_text", raw_text),
+                "highlights": parsed.get("highlights", []),
+                "indicators": parsed.get("indicators", {}),
+                "analyzer_model": self.model,
+            }
+        )
+
+
+def _format_session_payload(
+    session_id: str,
+    turns: Sequence[TranscriptTurn],
+    checkins: Sequence[dict[str, Any]],
+) -> str:
+    transcript_text = "\n".join(f"{t.role.upper()}: {t.text}" for t in turns) or "(empty transcript)"
+    checkins_text = json.dumps(list(checkins), indent=2) if checkins else "[]"
+    return (
+        f"Session ID: {session_id}\n\n"
+        f"Transcript:\n{transcript_text}\n\n"
+        f"Logged Check-Ins:\n{checkins_text}"
+    )
+
+
 def _parse_json_summary(raw_text: str) -> dict[str, Any]:
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
@@ -204,6 +286,12 @@ def build_post_session_analyzer(settings: Settings) -> PostSessionAnalyzer:
     provider = settings.post_session_provider.strip().lower()
     if provider in {"", "local"}:
         return LocalTranscriptSummaryAnalyzer()
+    if provider == "gemini":
+        api_key = settings.post_session_api_key.strip() or settings.gemini_api_key.strip()
+        return GeminiPostSessionAnalyzer(
+            api_key=api_key,
+            model=settings.post_session_model,
+        )
     if provider == "anthropic":
         return AnthropicPostSessionAnalyzer(
             api_key=settings.post_session_api_key,
@@ -211,5 +299,5 @@ def build_post_session_analyzer(settings: Settings) -> PostSessionAnalyzer:
         )
     raise ValueError(
         f"Unsupported POST_SESSION_PROVIDER: {settings.post_session_provider!r} "
-        "(expected 'local' or 'anthropic')."
+        "(expected 'local', 'gemini', or 'anthropic')."
     )

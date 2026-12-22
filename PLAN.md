@@ -195,10 +195,11 @@ Single local file at `SQLITE_DB_PATH` (default: `data/assistant.db`). Enable `PR
 - [ ] Manual smoke test of live Gemini Live tool calls with `ENABLE_MEMORY=true` on Arch Linux
 
 ### Phase 3 — Optional Post-Session Reasoning Hook (Code Complete)
-- [x] Implement post-session analyzer adapters (`care_assistant/analysis/post_session.py`: offline `LocalTranscriptSummaryAnalyzer` + lazy-imported `AnthropicPostSessionAnalyzer` for Claude Haiku 5.5 via `POST_SESSION_*`)
+- [x] Implement post-session analyzer adapters (`care_assistant/analysis/post_session.py`: offline `LocalTranscriptSummaryAnalyzer`, `GeminiPostSessionAnalyzer` reusing `GEMINI_API_KEY`/`GOOGLE_API_KEY`, and lazy-imported `AnthropicPostSessionAnalyzer` for Claude Haiku 5.5 via `POST_SESSION_*`)
 - [x] Trigger analyzer asynchronously strictly after `end_session` teardown and forward stored check-ins
 - [x] Validate non-diagnostic output guardrails (`enforce_non_diagnostic_guardrails`) and persist to `session_summaries`
 - [x] Add unit tests verifying non-diagnostic redactions, factory selection, and live-loop isolation (`tests/test_phase3.py`)
+- [ ] Optional future enhancement (with Phase 5): add a separate append-only `memory_candidates` table so live chat can propose new facts/preferences for caregiver approval without overwriting verified `patient_facts`
 
 ### Phase 4 — Raspberry Pi 4B Portability & Hardware Triggers
 - [ ] Validate `uv sync --extra voice --extra rpi` on Raspberry Pi OS (`aarch64`)

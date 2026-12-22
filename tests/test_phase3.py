@@ -9,6 +9,7 @@ import unittest
 from care_assistant.analysis.base import NoOpPostSessionAnalyzer
 from care_assistant.analysis.post_session import (
     AnthropicPostSessionAnalyzer,
+    GeminiPostSessionAnalyzer,
     LocalTranscriptSummaryAnalyzer,
     build_post_session_analyzer,
     enforce_non_diagnostic_guardrails,
@@ -117,6 +118,18 @@ class HalfDuplexAndPhase3Tests(unittest.TestCase):
             environ={"ENABLE_POST_SESSION_ANALYSIS": "true", "POST_SESSION_PROVIDER": "local"}
         )
         self.assertIsInstance(build_post_session_analyzer(s_local), LocalTranscriptSummaryAnalyzer)
+
+        s_gemini = load_settings(
+            environ={
+                "ENABLE_POST_SESSION_ANALYSIS": "true",
+                "POST_SESSION_PROVIDER": "gemini",
+                "GEMINI_API_KEY": "gm-test-placeholder",
+            }
+        )
+        gemini_analyzer = build_post_session_analyzer(s_gemini)
+        self.assertIsInstance(gemini_analyzer, GeminiPostSessionAnalyzer)
+        self.assertEqual(gemini_analyzer.api_key, "gm-test-placeholder")
+        self.assertEqual(gemini_analyzer.model, "gemini-helium")
 
         s_anthropic = load_settings(
             environ={
