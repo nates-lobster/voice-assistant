@@ -190,8 +190,10 @@ class SessionOrchestrator:
                 summary = await self.analyzer.analyze(session_id, list(self._turns), checkins)
                 if self.memory is not None and self.settings.features.enable_memory:
                     self.memory.save_session_summary(summary)
+                preview = str(summary.get("summary_text", "")).strip()
+                suffix = f" {preview}" if preview else ""
                 await self.display.show_notice(
-                    f"Post-session analysis completed for {session_id}."
+                    f"Post-session analysis completed for {session_id}.{suffix}"
                 )
             except Exception as exc:
                 logger.exception("Post-session analysis failed for %s", session_id)

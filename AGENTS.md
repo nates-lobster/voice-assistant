@@ -65,5 +65,6 @@ Before ending your session or opening a PR:
 - `care_assistant/display/terminal.py` — Terminal status and speaker-labeled transcript display
 - `care_assistant/memory/sqlite_store.py` — Single-file WAL SQLite repository (`MemoryStore`)
 - `care_assistant/memory/tools.py` — Read-only `patient_facts` tools + optional `log_cognitive_checkin`
+- `care_assistant/analysis/post_session.py` — Optional post-session analyzers (`local`, `anthropic`) with non-diagnostic guardrails
 - `scripts/list_audio_devices.py` — PyAudio/PortAudio device index inspector for Arch Linux & Raspberry Pi 4B
 - `scripts/seed_synthetic_data.py` — Idempotent synthetic-only SQLite seed script

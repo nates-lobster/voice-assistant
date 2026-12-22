@@ -10,10 +10,10 @@
 | Phase | Milestone | Status | Primary Owner |
 | --- | --- | --- | --- |
 | **Phase 0** | Foundation, coordination docs, config, Markdown prompts, minimal interface stubs | Complete | Agent B (Architect) |
-| **Phase 1** | Standalone core voice loop (Pipecat + Gemini Live + terminal trigger/display) | Code Complete (live mic/API test pending) | Agent B (built here) |
+| **Phase 1** | Standalone core voice loop (Pipecat + Gemini Live + terminal trigger/display) | Working on Arch Linux (anti-noise tuning added) | Agent B (built here) |
 | **Phase 2** | Local SQLite memory, synthetic seed data, async live tool calls | Code Complete (live tool test pending) | Agent B (built here) |
-| **Phase 3** | Optional post-session async reasoning hook (e.g., Claude Haiku 5.5) | Next Up | Agent A / Agent B |
-| **Phase 4** | Raspberry Pi 4B (`aarch64`) portability + real sensor trigger adapter | Pending | Agent B + Agent A |
+| **Phase 3** | Optional post-session async reasoning hook (e.g., Claude Haiku 5.5) | Code Complete (live check pending) | Agent B (built here) |
+| **Phase 4** | Raspberry Pi 4B (`aarch64`) portability + real sensor trigger adapter | Next Up | Agent B + Agent A |
 | **Phase 4A** | Optional offline wakeword trigger (`WakeWordTriggerAdapter`) | Planned | Agent A / Agent B |
 | **Phase 5** | Decoupled read-only caregiver dashboard | Pending | Agent B (UI/Design) |
 
@@ -183,7 +183,8 @@ Single local file at `SQLITE_DB_PATH` (default: `data/assistant.db`). Enable `PR
 - [x] Wire `care_assistant.core.entrypoint` so core voice loop runs standalone with `ENABLE_MEMORY=false` (plus `--check` and `--dry-run`)
 - [x] Add unit tests for config loading, prompt assembly, and event lifecycle (`tests/test_phase1.py`)
 - [x] Add live frame observer (`care_assistant/voice/observer.py`) for terminal transcriptions, mic RMS check, output audio chunk diagnostics, and `scripts/list_audio_devices.py --play-test`
-- [ ] Manual smoke test with real microphone/speaker and `.env` API key on Arch Linux (`uv sync --extra voice`)
+- [x] Live audio smoke test succeeded on Arch Linux after adding `LLMContextAggregatorPair`
+- [x] Add half-duplex buffered speech replay (`ALLOW_BARGE_IN=false`), `NOISE_GATE_RMS`, `ECHO_TAIL_MS`, and `VAD_START_SENSITIVITY=LOW` / `VAD_END_SENSITIVITY=LOW`
 
 ### Phase 2 — Local SQLite Memory & Async Live Tools (Code Complete — Live Tool Test Pending)
 - [x] Implement `SQLiteMemoryStore` (WAL mode, schema init, idempotent `schema_meta` versioning)
@@ -193,11 +194,11 @@ Single local file at `SQLITE_DB_PATH` (default: `data/assistant.db`). Enable `PR
 - [x] Add tests confirming `patient_facts` cannot be mutated via live tools (`tests/test_phase2.py`)
 - [ ] Manual smoke test of live Gemini Live tool calls with `ENABLE_MEMORY=true` on Arch Linux
 
-### Phase 3 — Optional Post-Session Reasoning Hook
-- [ ] Implement post-session analyzer adapter (e.g., Claude Haiku 5.5 via `POST_SESSION_*` env vars)
-- [ ] Trigger analyzer asynchronously strictly after `end_session` teardown
-- [ ] Validate non-diagnostic output guardrails and persist to `session_summaries`
-- [ ] Verify live loop latency is untouched when enabled or disabled
+### Phase 3 — Optional Post-Session Reasoning Hook (Code Complete)
+- [x] Implement post-session analyzer adapters (`care_assistant/analysis/post_session.py`: offline `LocalTranscriptSummaryAnalyzer` + lazy-imported `AnthropicPostSessionAnalyzer` for Claude Haiku 5.5 via `POST_SESSION_*`)
+- [x] Trigger analyzer asynchronously strictly after `end_session` teardown and forward stored check-ins
+- [x] Validate non-diagnostic output guardrails (`enforce_non_diagnostic_guardrails`) and persist to `session_summaries`
+- [x] Add unit tests verifying non-diagnostic redactions, factory selection, and live-loop isolation (`tests/test_phase3.py`)
 
 ### Phase 4 — Raspberry Pi 4B Portability & Hardware Triggers
 - [ ] Validate `uv sync --extra voice --extra rpi` on Raspberry Pi OS (`aarch64`)

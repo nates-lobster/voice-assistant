@@ -1,7 +1,7 @@
 """Framework-agnostic transcript buffering, live status tracking, and audio diagnostics.
 
-Keeps frame parsing/buffering logic pure Python so it can be unit-tested
-without Pipecat or audio hardware installed.
+Keeps frame parsing, anti-noise gating, and half-duplex barge-in buffering pure
+Python so they can be unit-tested without Pipecat or audio hardware installed.
 """
 
 from __future__ import annotations
@@ -9,7 +9,9 @@ from __future__ import annotations
 import array
 import math
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from care_assistant.core.events import SessionState, TranscriptTurn
 
@@ -41,6 +43,107 @@ def _join_text_delta(buffer: str, chunk: str) -> str:
     return buffer + chunk
 
 
+class HalfDuplexAudioGate:
+    """Buffers sustained speech spoken overtop the assistant when barge-in is disabled.
+
+    Single clicks/bumps are ignored because buffering only latches after
+    `min_speech_chunks` consecutive frames exceed `barge_in_rms_threshold`.
+    Once the assistant finishes speaking and `echo_tail_ms` elapses, buffered
+    frames are flushed forward so Gemini Live hears what the user said.
+    """
+
+    def __init__(
+        self,
+        *,
+        allow_barge_in: bool = False,
+        noise_gate_rms: float = 0.0,
+        barge_in_rms_threshold: float = 550.0,
+        min_speech_chunks: int = 3,
+        echo_tail_ms: int = 300,
+        max_buffer_chunks: int = 300,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.allow_barge_in = allow_barge_in
+        self.noise_gate_rms = max(0.0, noise_gate_rms)
+        self.barge_in_rms_threshold = barge_in_rms_threshold
+        self.min_speech_chunks = max(1, min_speech_chunks)
+        self.echo_tail_s = max(0.0, echo_tail_ms / 1000.0)
+        self._clock = clock
+
+        self._buffer: deque[Any] = deque(maxlen=max(1, max_buffer_chunks))
+        self._consecutive_loud = 0
+        self._latched_speech = False
+        self._echo_cooldown_until = 0.0
+        self.buffered_dropped_chunks = 0
+        self.buffered_replayed_chunks = 0
+
+    def notify_bot_stopped_speaking(self) -> None:
+        """Start the brief echo tail cooldown when the assistant finishes speaking."""
+        self._echo_cooldown_until = self._clock() + self.echo_tail_s
+        self._consecutive_loud = 0
+
+    def has_pending_audio(self) -> bool:
+        return bool(self._buffer)
+
+    def clear(self) -> None:
+        self._buffer.clear()
+        self._consecutive_loud = 0
+        self._latched_speech = False
+        self._echo_cooldown_until = 0.0
+
+    def process_chunk(
+        self,
+        frame: Any,
+        pcm_bytes: bytes,
+        *,
+        bot_speaking: bool,
+    ) -> tuple[list[Any], bool]:
+        """Decide which frames to forward to Gemini Live right now.
+
+        Returns:
+            (frames_to_forward, is_muted_noise)
+        """
+        rms = compute_pcm16_rms(pcm_bytes)
+
+        if self.allow_barge_in:
+            if self.noise_gate_rms > 0 and rms < self.noise_gate_rms:
+                return [], True
+            return [frame], False
+
+        now = self._clock()
+        in_echo_tail = (not bot_speaking) and (now < self._echo_cooldown_until)
+
+        if bot_speaking or in_echo_tail:
+            # Ignore single short bumps/clicks; only buffer sustained speech.
+            if rms >= self.barge_in_rms_threshold:
+                self._consecutive_loud += 1
+                if self._consecutive_loud >= self.min_speech_chunks:
+                    self._latched_speech = True
+            else:
+                self._consecutive_loud = 0
+
+            if self._latched_speech and (bot_speaking or rms >= self.barge_in_rms_threshold):
+                self._buffer.append(frame)
+            else:
+                self.buffered_dropped_chunks += 1
+            return [], True
+
+        # Bot finished and echo tail expired: replay remembered speech first.
+        out: list[Any] = []
+        if self._buffer:
+            out.extend(self._buffer)
+            self.buffered_replayed_chunks += len(self._buffer)
+            self._buffer.clear()
+            self._latched_speech = False
+            self._consecutive_loud = 0
+
+        if self.noise_gate_rms > 0 and rms < self.noise_gate_rms:
+            return out, (len(out) == 0)
+
+        out.append(frame)
+        return out, False
+
+
 class TranscriptAndAudioTracker:
     """Buffers streaming transcript chunks and emits debounced live status updates."""
 
@@ -52,7 +155,7 @@ class TranscriptAndAudioTracker:
         on_notice: NoticeCallback | None = None,
         on_status: StatusCallback | None = None,
         silence_timeout_ms: int = 1800,
-        speech_rms_threshold: float = 300.0,
+        speech_rms_threshold: float = 350.0,
         response_warn_s: float = 8.0,
         debug_frames: bool = False,
         clock: Callable[[], float] = time.monotonic,
@@ -84,6 +187,10 @@ class TranscriptAndAudioTracker:
         self._last_speech_at: float | None = None
         self._processing_started_at: float | None = None
         self._seen_frame_types: set[str] = set()
+
+    @property
+    def is_bot_speaking(self) -> bool:
+        return self.current_state is SessionState.RESPONDING
 
     async def set_state(self, state: SessionState, message: str = "") -> None:
         """Emit a status transition only when the state actually changes."""
@@ -127,7 +234,11 @@ class TranscriptAndAudioTracker:
                 self._reported_input_signal = True
                 await self._emit_notice(f"Mic speech signal detected (RMS {rms:.0f}).")
             self._last_speech_at = now
-            if self.current_state in {SessionState.LISTENING, SessionState.PROCESSING, SessionState.CONNECTING}:
+            if self.current_state in {
+                SessionState.LISTENING,
+                SessionState.PROCESSING,
+                SessionState.CONNECTING,
+            }:
                 await self.set_state(SessionState.HEARING, f"Voice detected (RMS {rms:.0f}).")
             return
 
@@ -228,12 +339,13 @@ class TranscriptAndAudioTracker:
         self._seen_frame_types.add(frame_name)
         await self._emit_notice(f"[frame] {frame_name}")
 
-    async def report_summary(self) -> None:
+    async def report_summary(self, *, replayed_chunks: int = 0) -> None:
         """Emit concise session audio summary on teardown."""
+        extra = f", replayed_chunks={replayed_chunks}" if replayed_chunks else ""
         await self._emit_notice(
             f"Audio summary: mic_chunks={self.input_audio_chunks} "
             f"(peak_rms={self.input_peak_rms:.0f}), "
-            f"out_chunks={self.output_audio_chunks} ({self.output_audio_bytes} B)."
+            f"out_chunks={self.output_audio_chunks} ({self.output_audio_bytes} B{extra})."
         )
 
     async def report_error(self, message: str) -> None:

@@ -14,6 +14,7 @@ from typing import Any
 from care_assistant.core.config import Settings
 from care_assistant.core.events import SessionState, TranscriptTurn
 from care_assistant.voice.observer import (
+    HalfDuplexAudioGate,
     NoticeCallback,
     StatusCallback,
     TranscriptAndAudioTracker,
@@ -96,17 +97,25 @@ class PipecatGeminiLiveAdapter:
         if self.on_status is not None:
             await self.on_status(SessionState.CONNECTING, "Connecting to Gemini Live...")
 
+        half_duplex_gate = HalfDuplexAudioGate(
+            allow_barge_in=self.settings.allow_barge_in,
+            noise_gate_rms=float(self.settings.noise_gate_rms),
+            echo_tail_ms=self.settings.echo_tail_ms,
+        )
+
         pause_gate = _build_pause_gate(
             pipecat_mods["FrameProcessor"],
             pipecat_mods["InputAudioRawFrame"],
             is_paused=lambda: self._paused,
             tracker=self._tracker,
+            audio_gate=half_duplex_gate,
             sample_rate=self.settings.audio_input_sample_rate,
         )
 
         output_observer = _build_output_observer(
             pipecat_mods,
             tracker=self._tracker,
+            audio_gate=half_duplex_gate,
         )
 
         transport = pipecat_mods["LocalAudioTransport"](
@@ -127,9 +136,12 @@ class PipecatGeminiLiveAdapter:
             voice=self.settings.gemini_live_voice,
             system_prompt=system_prompt,
             silence_timeout_ms=self.settings.silence_timeout_ms,
+            vad_start_sensitivity=self.settings.vad_start_sensitivity,
+            vad_end_sensitivity=self.settings.vad_end_sensitivity,
             tools=tools,
         )
         self._llm = llm
+        self._audio_gate = half_duplex_gate
 
         _register_tool_handlers(llm, tools)
         self._register_transcript_handlers(llm, self._tracker)
@@ -238,9 +250,13 @@ class PipecatGeminiLiveAdapter:
                 logger.exception("Pipecat runner exited with error during stop")
 
         if tracker is not None:
+            replayed = getattr(self, "_audio_gate", None)
             await tracker.flush_assistant_turn(return_to_listening=False)
-            await tracker.report_summary()
+            await tracker.report_summary(
+                replayed_chunks=replayed.buffered_replayed_chunks if replayed is not None else 0
+            )
 
+        self._audio_gate = None
         self._session_id = None
 
     async def _initialize_context_and_optional_greeting(
@@ -564,6 +580,35 @@ def _build_pipeline_params(
         return params_cls(**kwargs)
 
 
+def _build_vad_params(
+    vad_params_cls: Any,
+    *,
+    silence_timeout_ms: int,
+    start_sensitivity: str,
+    end_sensitivity: str,
+) -> Any | None:
+    if vad_params_cls is None:
+        return None
+    kwargs: dict[str, Any] = {"silence_duration_ms": silence_timeout_ms}
+
+    start_enum = getattr(vad_params_cls, "StartSensitivity", None)
+    if start_enum is not None:
+        attr_name = f"START_SENSITIVITY_{start_sensitivity.upper()}"
+        if hasattr(start_enum, attr_name):
+            kwargs["start_sensitivity"] = getattr(start_enum, attr_name)
+
+    end_enum = getattr(vad_params_cls, "EndSensitivity", None)
+    if end_enum is not None:
+        attr_name = f"END_SENSITIVITY_{end_sensitivity.upper()}"
+        if hasattr(end_enum, attr_name):
+            kwargs["end_sensitivity"] = getattr(end_enum, attr_name)
+
+    try:
+        return vad_params_cls(**kwargs)
+    except TypeError:
+        return vad_params_cls(silence_duration_ms=silence_timeout_ms)
+
+
 def _build_gemini_live_service(
     mods: dict[str, Any],
     *,
@@ -572,12 +617,20 @@ def _build_gemini_live_service(
     voice: str,
     system_prompt: str,
     silence_timeout_ms: int,
+    vad_start_sensitivity: str,
+    vad_end_sensitivity: str,
     tools: Sequence[Any],
 ) -> Any:
     service_cls = mods["GeminiLiveLLMService"]
     modalities_cls = mods["GeminiModalities"]
     vad_params_cls = mods["GeminiVADParams"]
 
+    vad_obj = _build_vad_params(
+        vad_params_cls,
+        silence_timeout_ms=silence_timeout_ms,
+        start_sensitivity=vad_start_sensitivity,
+        end_sensitivity=vad_end_sensitivity,
+    )
     formatted_tools = _format_tools_for_pipecat(tools) if tools else None
     input_params_cls = getattr(service_cls, "InputParams", None)
     params_obj: Any | None = None
@@ -585,8 +638,8 @@ def _build_gemini_live_service(
         params_kwargs: dict[str, Any] = {}
         if modalities_cls is not None and hasattr(modalities_cls, "AUDIO"):
             params_kwargs["modalities"] = modalities_cls.AUDIO
-        if vad_params_cls is not None:
-            params_kwargs["vad"] = vad_params_cls(silence_duration_ms=silence_timeout_ms)
+        if vad_obj is not None:
+            params_kwargs["vad"] = vad_obj
         if params_kwargs:
             try:
                 params_obj = input_params_cls(**params_kwargs)
@@ -621,8 +674,8 @@ def _build_gemini_live_service(
                 settings_kwargs["voice"] = voice
             if modalities_cls is not None and hasattr(modalities_cls, "AUDIO"):
                 settings_kwargs["modalities"] = modalities_cls.AUDIO
-            if vad_params_cls is not None:
-                settings_kwargs["vad"] = vad_params_cls(silence_duration_ms=silence_timeout_ms)
+            if vad_obj is not None:
+                settings_kwargs["vad"] = vad_obj
 
             for attempt in range(3):
                 try:
@@ -723,19 +776,29 @@ def _build_pause_gate(
     *,
     is_paused: Callable[[], bool],
     tracker: TranscriptAndAudioTracker,
+    audio_gate: HalfDuplexAudioGate,
     sample_rate: int,
 ) -> Any:
-    """Drop mic frames while paused and track one-time mic signal diagnostics."""
+    """Drop mic frames while paused and apply half-duplex buffering / noise gating."""
 
     class _AudioPauseGate(frame_processor_cls):  # type: ignore[misc,valid-type]
         async def process_frame(self, frame: Any, direction: Any) -> None:
             await super().process_frame(frame, direction)
             if isinstance(frame, input_audio_frame_cls):
                 if is_paused():
+                    audio_gate.clear()
                     return
                 audio_bytes = getattr(frame, "audio", b"") or b""
                 frame_rate = int(getattr(frame, "sample_rate", sample_rate) or sample_rate)
                 await tracker.record_input_audio(audio_bytes, sample_rate=frame_rate, paused=False)
+                frames_to_send, _muted = audio_gate.process_chunk(
+                    frame,
+                    audio_bytes,
+                    bot_speaking=tracker.is_bot_speaking,
+                )
+                for out_frame in frames_to_send:
+                    await self.push_frame(out_frame, direction)
+                return
             await self.push_frame(frame, direction)
 
     return _AudioPauseGate()
@@ -745,6 +808,7 @@ def _build_output_observer(
     mods: dict[str, Any],
     *,
     tracker: TranscriptAndAudioTracker,
+    audio_gate: HalfDuplexAudioGate,
 ) -> Any:
     """Observe transcripts, status boundaries, output audio chunks, and error frames."""
     frame_processor_cls = mods["FrameProcessor"]
@@ -778,6 +842,7 @@ def _build_output_observer(
             elif response_start_types and isinstance(frame, response_start_types):
                 await tracker.record_response_started()
             elif turn_end_types and isinstance(frame, turn_end_types):
+                audio_gate.notify_bot_stopped_speaking()
                 await tracker.flush_assistant_turn()
             elif error_types and isinstance(frame, error_types):
                 err = getattr(frame, "error", None) or getattr(frame, "message", None) or str(frame)

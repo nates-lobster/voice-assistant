@@ -9,6 +9,7 @@ import logging
 import sys
 from pathlib import Path
 
+from care_assistant.analysis.post_session import build_post_session_analyzer
 from care_assistant.core.config import ConfigError, Settings, load_settings
 from care_assistant.core.orchestrator import SessionOrchestrator
 from care_assistant.core.prompts import PromptLoadError, load_system_prompt
@@ -108,12 +109,14 @@ def _create_orchestrator(
             debug_frames=debug_frames,
         )
 
+    analyzer = build_post_session_analyzer(settings)
     orchestrator = SessionOrchestrator(
         settings,
         trigger=trigger,
         display=display,
         voice=voice,
         memory=memory,
+        analyzer=analyzer,
     )
     orchestrator_ref.append(orchestrator)
 
@@ -155,6 +158,12 @@ def run_check(settings: Settings) -> int:
             )
     else:
         print("Memory disabled (standalone voice loop mode).")
+
+    if settings.features.enable_post_session_analysis:
+        provider = settings.post_session_provider or "local"
+        print(f"Post-session analysis enabled (provider={provider}).")
+    else:
+        print("Post-session analysis disabled.")
 
     return 0
 

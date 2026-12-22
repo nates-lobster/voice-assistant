@@ -169,3 +169,28 @@
   - Confirm on Arch Linux whether adding `LLMContextAggregatorPair` unblocks both `--greet` audio output and normal mic-to-voice replies. If `out_chunks` is still 0, share the `[llm-state]` line from `--debug-frames`.
 - **Recommended next step:**
   - Pull onto Arch Linux and run `uv run care-assistant --greet --debug-frames`, type `start`, wait ~6–8 seconds without speaking first so `--greet` runs cleanly, then speak once.
+
+---
+
+### 2026-12-21T17:08-08:00 — Agent B (Architect) — Half-duplex noise/barge-in buffer + Phase 3 post-session analyzer
+- **Branch:** `main` (ready to push/pull to Arch Linux)
+- **Files touched:**
+  - `.env.example`, `care_assistant/core/config.py` (added `VAD_START_SENSITIVITY=LOW`, `VAD_END_SENSITIVITY=LOW`, `NOISE_GATE_RMS=0`, `ECHO_TAIL_MS=300`, switched default `ALLOW_BARGE_IN=false`)
+  - `care_assistant/voice/observer.py` (added `HalfDuplexAudioGate` buffering sustained speech overtop the bot & replaying after cooldown)
+  - `care_assistant/voice/pipecat_gemini.py` (wired `HalfDuplexAudioGate` + `StartSensitivity`/`EndSensitivity` into `GeminiVADParams`)
+  - `care_assistant/analysis/post_session.py` (new Phase 3 module: `enforce_non_diagnostic_guardrails`, `LocalTranscriptSummaryAnalyzer`, `AnthropicPostSessionAnalyzer`, `build_post_session_analyzer`)
+  - `care_assistant/core/orchestrator.py` (prints concise post-session summary preview on completion)
+  - `care_assistant/core/entrypoint.py` (wired `build_post_session_analyzer` & reported status in `--check`)
+  - `tests/test_phase3.py`
+  - `PLAN.md`, `README.md`, `AGENTS.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Confirmed live Gemini Live audio works on Arch Linux after adding `LLMContextAggregatorPair`.
+  - Addressed false interruptions from background noise/speaker echo by defaulting `ALLOW_BARGE_IN=false` with `HalfDuplexAudioGate` (ignores short bumps, remembers sustained speech spoken overtop the assistant, waits `ECHO_TAIL_MS`, then replays the buffered audio so nothing is lost) plus `GeminiVADParams` LOW sensitivity and optional `NOISE_GATE_RMS`.
+  - Implemented Phase 3 strictly outside the live voice loop, including a zero-API `LocalTranscriptSummaryAnalyzer` and lazy-imported `AnthropicPostSessionAnalyzer` (for e.g. Claude Haiku 5.5) with non-diagnostic guardrail redaction.
+- **Interface / `.env` / SQLite schema changes:**
+  - Added `.env` keys: `VAD_START_SENSITIVITY`, `VAD_END_SENSITIVITY`, `NOISE_GATE_RMS`, `ECHO_TAIL_MS`. Default `ALLOW_BARGE_IN` changed to `false` (override to `true` in `.env` if wearing headphones).
+  - No SQLite schema changes.
+- **Errors / blockers / open questions:**
+  - Verify noise resistance and speech replay feel on Arch Linux with real speakers/background noise; tune `NOISE_GATE_RMS` (e.g. `200`–`350`) and `ECHO_TAIL_MS` if needed.
+- **Recommended next step:**
+  - Pull changes on Arch Linux, run the verification checklist (noise/turn buffering, memory tools, check-ins, and local post-session summary), push checkpoint to GitHub, then decide between Phase 4 (Raspberry Pi 4B + sensor trigger), Phase 4A (wakeword), or Phase 5 (caregiver dashboard).

@@ -37,7 +37,11 @@ class Settings:
     gemini_live_model: str = ""
     gemini_live_voice: str = ""
     silence_timeout_ms: int = 1800
-    allow_barge_in: bool = True
+    allow_barge_in: bool = False
+    vad_start_sensitivity: str = "LOW"
+    vad_end_sensitivity: str = "LOW"
+    noise_gate_rms: int = 0
+    echo_tail_ms: int = 300
     audio_input_sample_rate: int = 16000
     audio_output_sample_rate: int = 24000
     input_device_index: int | None = None
@@ -78,6 +82,10 @@ class Settings:
             "gemini_live_voice": self.gemini_live_voice or "(default)",
             "silence_timeout_ms": self.silence_timeout_ms,
             "allow_barge_in": self.allow_barge_in,
+            "vad_start_sensitivity": self.vad_start_sensitivity,
+            "vad_end_sensitivity": self.vad_end_sensitivity,
+            "noise_gate_rms": self.noise_gate_rms,
+            "echo_tail_ms": self.echo_tail_ms,
             "audio_input_sample_rate": self.audio_input_sample_rate,
             "audio_output_sample_rate": self.audio_output_sample_rate,
             "input_device_index": self.input_device_index,
@@ -208,6 +216,29 @@ def load_settings(
         ),
     )
 
+    vad_start = (source.get("VAD_START_SENSITIVITY", "").strip() or "LOW").upper()
+    vad_end = (source.get("VAD_END_SENSITIVITY", "").strip() or "LOW").upper()
+    if vad_start not in {"LOW", "HIGH"}:
+        raise ConfigError(f"Invalid VAD_START_SENSITIVITY: {vad_start!r} (expected LOW or HIGH).")
+    if vad_end not in {"LOW", "HIGH"}:
+        raise ConfigError(f"Invalid VAD_END_SENSITIVITY: {vad_end!r} (expected LOW or HIGH).")
+
+    noise_gate_rms = _parse_int(
+        source.get("NOISE_GATE_RMS"),
+        default=0,
+        key="NOISE_GATE_RMS",
+    )
+    if noise_gate_rms < 0:
+        raise ConfigError("NOISE_GATE_RMS must be >= 0.")
+
+    echo_tail_ms = _parse_int(
+        source.get("ECHO_TAIL_MS"),
+        default=300,
+        key="ECHO_TAIL_MS",
+    )
+    if echo_tail_ms < 0:
+        raise ConfigError("ECHO_TAIL_MS must be >= 0.")
+
     return Settings(
         app_name=app_name,
         gemini_api_key=resolved_api_key,
@@ -215,8 +246,12 @@ def load_settings(
         gemini_live_voice=source.get("GEMINI_LIVE_VOICE", "").strip(),
         silence_timeout_ms=silence_timeout_ms,
         allow_barge_in=_parse_bool(
-            source.get("ALLOW_BARGE_IN"), default=True, key="ALLOW_BARGE_IN"
+            source.get("ALLOW_BARGE_IN"), default=False, key="ALLOW_BARGE_IN"
         ),
+        vad_start_sensitivity=vad_start,
+        vad_end_sensitivity=vad_end,
+        noise_gate_rms=noise_gate_rms,
+        echo_tail_ms=echo_tail_ms,
         audio_input_sample_rate=audio_in,
         audio_output_sample_rate=audio_out,
         input_device_index=_parse_optional_int(

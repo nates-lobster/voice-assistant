@@ -8,7 +8,7 @@ Modular, proactive, real-time voice assistant for Alzheimer's and dementia care 
 
 ## Status
 
-**Phase 2 code is complete** (standalone voice loop, SQLite WAL memory, read-only live fact tools, and synthetic seeding are all implemented; awaiting local audio hardware + API key smoke test on Arch Linux / Raspberry Pi 4B). See [`AGENTS.md`](AGENTS.md) for agent onboarding, [`PLAN.md`](PLAN.md) for the full phased roadmap, and [`HANDOFF_LOG.md`](HANDOFF_LOG.md) for the latest handoffs.
+**Phase 3 code is complete** (live Pipecat + Gemini Live voice loop working on Arch Linux with calm half-duplex buffering, SQLite WAL memory, read-only live fact tools, synthetic seeding, and post-session non-diagnostic analysis). See [`AGENTS.md`](AGENTS.md) for agent onboarding, [`PLAN.md`](PLAN.md) for the full phased roadmap, and [`HANDOFF_LOG.md`](HANDOFF_LOG.md) for the latest handoffs.
 
 ## Stack & Design Principles
 
