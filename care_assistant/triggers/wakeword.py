@@ -138,7 +138,13 @@ class PyAudioFrameSource:
 
 
 class OpenWakeWordEngine:
-    """Lazy `openWakeWord` engine (local CPU inference, zero cloud traffic while idle)."""
+    """Lazy `openWakeWord` engine (local CPU inference, zero cloud traffic while idle).
+
+    Prefers `inference_framework="onnx"` so it works cleanly across Python 3.10+
+    without requiring legacy `tflite-runtime` wheels. Accepts either a built-in
+    model name (e.g. `hey_jarvis`, `alexa`, `hey_mycroft`) or a path to a custom
+    `.onnx` wakeword model file.
+    """
 
     def __init__(self, *, model_name: str = "hey_jarvis") -> None:
         self._model_name = model_name.strip() or "hey_jarvis"
@@ -153,20 +159,49 @@ class OpenWakeWordEngine:
         if self._model is not None:
             return self._model
         try:
+            from pathlib import Path
+
             import numpy as np
+            import openwakeword
             from openwakeword.model import Model
         except ImportError as exc:
             raise WakeWordDependencyError(
                 "Missing optional dependency 'openwakeword'. "
-                "Install it with `uv sync --extra wakeword`."
+                "Install it with `uv sync --extra wakeword` (recommended on Python 3.11)."
             ) from exc
 
         self._np = np
+        model_path = Path(self._model_name)
+        if not model_path.exists() and hasattr(openwakeword, "utils"):
+            download_models = getattr(openwakeword.utils, "download_models", None)
+            if callable(download_models):
+                try:
+                    download_models(model_names=[self._model_name])
+                except Exception as exc:
+                    logger.warning(
+                        "Could not auto-download wakeword model '%s': %s. "
+                        "Run `uv run python -c \"import openwakeword.utils; openwakeword.utils.download_models()\"`.",
+                        self._model_name,
+                        exc,
+                    )
+
         try:
-            self._model = Model(wakeword_models=[self._model_name])
+            self._model = Model(
+                wakeword_models=[self._model_name],
+                inference_framework="onnx",
+            )
         except TypeError:
-            self._model = Model()
-        logger.info("Loaded openWakeWord model '%s'", self._model_name)
+            try:
+                self._model = Model(wakeword_models=[self._model_name])
+            except TypeError:
+                self._model = Model()
+        except Exception as exc:
+            raise WakeWordDependencyError(
+                f"Failed to load wakeword model '{self._model_name}': {exc}. "
+                "Try running `uv run python -c \"import openwakeword.utils; "
+                "openwakeword.utils.download_models()\"`."
+            ) from exc
+        logger.info("Loaded openWakeWord model '%s' (onnx)", self._model_name)
         return self._model
 
     def detect(self, pcm16_frame: bytes) -> float:
@@ -311,11 +346,12 @@ class WakeWordTriggerAdapter:
 
             try:
                 score = await asyncio.to_thread(self.engine.detect, frame)
-            except WakeWordDependencyError:
-                logger.exception("Wakeword engine dependency missing; stopping listener.")
+            except WakeWordDependencyError as exc:
+                logger.error("Wakeword disabled due to setup error: %s", exc)
                 break
             except Exception as exc:
                 logger.warning("Wakeword inference error: %s", exc)
+                await asyncio.sleep(1.0)
                 continue
 
             if score >= self.threshold:

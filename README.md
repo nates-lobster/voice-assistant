@@ -60,7 +60,7 @@ uv sync --extra voice --extra rpi --extra wakeword
 
 - Run `uv run python scripts/list_audio_devices.py` to inspect ALSA/PortAudio device indices, then set `INPUT_DEVICE_INDEX` / `OUTPUT_DEVICE_INDEX` in `.env` (leave blank for OS default).
 - Set `ENABLE_SENSOR_TRIGGER=true` and `SENSOR_TYPE=pir` (default BCM `SENSOR_GPIO_PIN=17`) or `SENSOR_TYPE=ultrasonic` (`SENSOR_GPIO_PIN=23`, `SENSOR_ECHO_PIN=24` — use a voltage divider on 5V HC-SR04 echo pins before connecting to a 3.3V Pi GPIO pin).
-- Set `ENABLE_WAKEWORD=true` to enable local offline `openWakeWord` detection (`WAKEWORD_MODEL="hey_jarvis"` default test phrase). The terminal keyboard trigger stays active alongside sensors and wakeword, and the wakeword mic stream closes cleanly before every live voice session.
+- Set `ENABLE_WAKEWORD=true` to enable local offline `openWakeWord` detection (`WAKEWORD_MODEL="hey_jarvis"` default; built-ins include `alexa`, `hey_jarvis`, `hey_mycroft`, `hey_rhasspy`, `weather`, and `timers`, or pass a path to a custom `.onnx` model file). Because `tflite-runtime` only ships wheels up to Python 3.11, run `uv python pin 3.11 && rm -rf .venv && uv sync --extra voice --extra wakeword --extra dev` when switching from Python 3.12+/3.14. The terminal keyboard trigger stays active alongside sensors and wakeword, and the wakeword mic stream closes cleanly before every live voice session.
 
 *(Optional extra for Anthropic/Gemini post-session analysis: `--extra analysis`.)*
 

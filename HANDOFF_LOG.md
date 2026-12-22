@@ -239,3 +239,19 @@
 - **Recommended next step:**
   - Pull changes on Arch Linux, run one short voice conversation with `ENABLE_POST_SESSION_ANALYSIS=true` and `POST_SESSION_PROVIDER=gemini` to confirm user transcripts now appear and assistant text is clean/single (no doubling). Optionally test `uv sync --extra voice --extra wakeword` with `ENABLE_WAKEWORD=true`. Next milestone is **Phase 5** (read-only caregiver dashboard) or optional `memory_candidates` caregiver-approval queue.
 
+---
+
+### 2026-12-21T19:21-08:00 — Agent B (Architect) — OpenWakeWord ONNX preference & Python 3.11 guidance
+- **Branch:** `main`
+- **Files touched:**
+  - `care_assistant/triggers/wakeword.py`, `README.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Updated `OpenWakeWordEngine` to prefer `inference_framework="onnx"` (avoiding legacy `tflite-runtime` issues) and auto-download built-in models if missing, while still accepting custom `.onnx` model paths.
+  - Documented Python 3.11 clean venv reset (`rm -rf .venv && uv sync --extra voice --extra wakeword --extra dev`) and built-in wakeword options in `README.md`.
+- **Interface / `.env` / SQLite schema changes:**
+  - None.
+- **Errors / blockers / open questions:**
+  - User reported breakage after running `uv python pin 3.11` over an existing Python 3.14 `.venv`; share exact traceback if anything still fails after recreating `.venv`.
+- **Recommended next step:**
+  - Recreate `.venv` cleanly on Python 3.11 and run `uv run care-assistant --check` and a short wakeword test.
+
