@@ -302,3 +302,30 @@
   - Verify live on Arch Linux with `--demo` (and if the Python process itself ever exits back to the shell prompt after saying `"end"`, share the terminal lines from `[ENDED]` onward so we can confirm whether any platform-specific exit occurs).
 - **Recommended next step:**
   - Pull changes onto Arch Linux, test saying `"end"` / goodbye in wakeword mode, and confirm it finishes its full sentence and returns to `Waiting for wakeword '...'...`.
+
+---
+
+### 2026-12-21T20:35-08:00 — Agent B (Architect) — Phase 5 localhost web bridge, caregiver dashboard, tablet screen & web lookup tools
+- **Branch:** `main`
+- **Files touched:**
+  - `care_assistant/display/composite.py`, `care_assistant/display/web.py` (`CompositeDisplayAdapter`, `WebBridgeState`, `WebDisplayAdapter`)
+  - `care_assistant/web/__init__.py`, `care_assistant/web/server.py` (stdlib `ThreadingHTTPServer` + SSE `/api/events` + SQLite REST API + static SPA server)
+  - `care_assistant/tools/web_lookup.py` (keyless Open-Meteo weather + Wikipedia concise summary tools behind `ENABLE_WEB_SEARCH`)
+  - `care_assistant/memory/sqlite_store.py` (added `list_sessions()`)
+  - `care_assistant/core/config.py`, `care_assistant/core/entrypoint.py`, `.env.example`, `scripts/run_web.py`
+  - `index.html`, `src/index.css`, `src/types.ts`, `src/lib/api.ts`, `src/lib/previewData.ts`, `src/lib/format.ts`, `src/App.tsx`, `src/components/*.tsx`
+  - `tests/test_phase5.py`, `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Confirmed wakeword + goodbye end-of-sentence fix works on Arch Linux.
+  - Implemented zero-dependency stdlib HTTP + SSE bridge (`ENABLE_WEB_DASHBOARD`, `WEB_HOST`, `WEB_PORT`, `WEB_STATIC_DIR`, plus `--web` flag and standalone `scripts/run_web.py`).
+  - Built calm clinical-grade Caregiver Dashboard (Overview, Memory Review queue with Approve & Promote / Save Context Note / Reject + verified fact editor, Sessions & Transcripts reader, longitudinal Assessment Trends SVG chart) and high-legibility Patient Tablet Screen (`?view=tablet&kiosk=1` for an old Android tablet over LAN). Automatically uses live `/api/*` + SSE when served by the Python bridge, or clearly labeled local preview data when opened standalone.
+  - Implemented optional keyless weather & concise topic lookup tools gated behind `ENABLE_WEB_SEARCH=true`.
+- **Interface / `.env` / SQLite schema changes:**
+  - Added `.env` keys: `ENABLE_WEB_DASHBOARD`, `WEB_HOST`, `WEB_PORT`, `WEB_STATIC_DIR`.
+  - Added `--web` CLI flag and `SQLiteMemoryStore.list_sessions()`.
+  - No SQLite schema changes (`SCHEMA_VERSION` remains `2`).
+- **Errors / blockers / open questions:**
+  - Note from user: wakeword session startup takes ~2s (likely prompt size + WebSocket handshake) — flagged as a future optional tweak once hardware/demo polish begins.
+- **Recommended next step:**
+  - Pull changes on Arch Linux, run `npm run build` once to populate `dist/`, then start `uv run care-assistant --demo --web` (with `WEB_HOST=0.0.0.0` in `.env` for LAN access) and open `http://<lan-ip>:8765` on desktop or `http://<lan-ip>:8765/?view=tablet&kiosk=1` on an Android tablet.
+

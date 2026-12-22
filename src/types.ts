@@ -1,0 +1,134 @@
+export type SessionState =
+  | 'idle'
+  | 'connecting'
+  | 'listening'
+  | 'hearing'
+  | 'processing'
+  | 'responding'
+  | 'paused'
+  | 'ended';
+
+export type ViewId = 'overview' | 'memory' | 'sessions' | 'assessments' | 'tablet';
+
+export interface TranscriptTurn {
+  session_id: string;
+  role: 'user' | 'assistant' | 'system' | string;
+  text: string;
+  timestamp: string;
+}
+
+export interface VisualPrompt {
+  title: string;
+  subtitle?: string;
+  items?: string[];
+}
+
+export interface LiveSnapshot {
+  app_name: string;
+  state: SessionState;
+  message: string;
+  session_id: string | null;
+  notice: string;
+  visual_prompt: VisualPrompt | null;
+  recent_turns: TranscriptTurn[];
+  updated_at: string;
+}
+
+export interface SessionSummary {
+  session_id: string;
+  summary_text: string;
+  highlights: string[];
+  indicators: Record<string, unknown>;
+  analyzer_model: string;
+  created_at: string;
+}
+
+export interface SessionRecord {
+  session_id: string;
+  started_at: string;
+  ended_at: string | null;
+  trigger_source: string;
+  model_name: string | null;
+  prompt_version: string | null;
+  status: string;
+  summary?: SessionSummary | null;
+}
+
+export interface CheckinRecord {
+  id: number;
+  session_id: string;
+  category: string;
+  question_label: string;
+  response_text: string;
+  notes: string;
+  recorded_at: string;
+}
+
+export interface AssessmentRun {
+  run_id: string;
+  session_id: string;
+  protocol_id: string;
+  protocol_version: string;
+  status: string;
+  started_at: string;
+  ended_at: string | null;
+  exchange_transcript: Array<{ role?: string; text?: string; timestamp?: string }>;
+  adherence_notes: string;
+}
+
+export interface AssessmentScore {
+  id: number;
+  run_id: string;
+  protocol_id: string;
+  protocol_version: string;
+  scored_at: string;
+  analyzer_model: string;
+  metrics: Record<string, unknown>;
+  rationale: Record<string, unknown>;
+  summary_text: string;
+}
+
+export interface SessionDetail {
+  session: SessionRecord;
+  summary: SessionSummary | null;
+  checkins: CheckinRecord[];
+  turns: TranscriptTurn[];
+  assessment_runs: AssessmentRun[];
+}
+
+export interface MemoryCandidate {
+  id: number;
+  session_id: string | null;
+  proposed_key: string;
+  category: string;
+  proposed_value: string;
+  confidence: 'unverified' | 'low' | 'needs_context' | string;
+  speaker_context: string;
+  status: 'pending' | 'approved' | 'rejected' | 'contextualized' | string;
+  caregiver_note: string;
+  created_at: string;
+  reviewed_at: string | null;
+}
+
+export interface PatientFact {
+  fact_key: string;
+  category: string;
+  fact_value: string;
+  source: string;
+  updated_at: string;
+}
+
+export interface OverviewPayload {
+  app_name: string;
+  db_connected: boolean;
+  live: LiveSnapshot;
+  counts: {
+    sessions: number;
+    pending_candidates: number;
+    verified_facts: number;
+    assessment_scores: number;
+  };
+  latest_summary: SessionSummary | null;
+  pending_candidates: MemoryCandidate[];
+  recent_sessions: SessionRecord[];
+}

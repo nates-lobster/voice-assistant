@@ -1,0 +1,124 @@
+import type {
+  AssessmentRun,
+  AssessmentScore,
+  LiveSnapshot,
+  MemoryCandidate,
+  OverviewPayload,
+  PatientFact,
+  SessionDetail,
+  SessionRecord,
+  TranscriptTurn,
+  VisualPrompt,
+} from '../types';
+
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return (await res.json()) as T;
+}
+
+export async function probeBridge(): Promise<boolean> {
+  try {
+    const res = await fetch('/api/health', { cache: 'no-store' });
+    if (!res.ok) return false;
+    const data = (await res.json()) as { ok?: boolean };
+    return Boolean(data.ok);
+  } catch {
+    return false;
+  }
+}
+
+export const bridgeApi = {
+  getOverview: () => fetchJson<OverviewPayload>('/api/overview'),
+  getState: () => fetchJson<LiveSnapshot>('/api/state'),
+  getSessions: () => fetchJson<{ sessions: SessionRecord[] }>('/api/sessions'),
+  getSessionDetail: (sessionId: string) => fetchJson<SessionDetail>(`/api/sessions/${encodeURIComponent(sessionId)}`),
+  getCandidates: (status?: string) =>
+    fetchJson<{ candidates: MemoryCandidate[] }>(
+      status ? `/api/memory/candidates?status=${encodeURIComponent(status)}` : '/api/memory/candidates'
+    ),
+  reviewCandidate: (
+    candidateId: number,
+    payload: { decision: 'approved' | 'rejected' | 'contextualized'; caregiver_note: string; promote_to_fact: boolean }
+  ) =>
+    fetchJson<{ ok: boolean; promoted: boolean }>(`/api/memory/candidates/${candidateId}/review`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getFacts: () => fetchJson<{ facts: PatientFact[] }>('/api/memory/facts'),
+  upsertFact: (payload: { fact_key: string; category: string; fact_value: string }) =>
+    fetchJson<{ ok: boolean }>('/api/memory/facts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getAssessments: (protocolId?: string) =>
+    fetchJson<{ scores: AssessmentScore[]; runs: AssessmentRun[] }>(
+      protocolId
+        ? `/api/assessments/scores?protocol_id=${encodeURIComponent(protocolId)}`
+        : '/api/assessments/scores'
+    ),
+  setTabletPrompt: (visualPrompt: VisualPrompt | null) =>
+    fetchJson<{ ok: boolean }>('/api/tablet/prompt', {
+      method: 'POST',
+      body: JSON.stringify({ visual_prompt: visualPrompt }),
+    }),
+};
+
+export interface LiveEventHandlers {
+  onSnapshot: (snapshot: LiveSnapshot) => void;
+  onStatus: (payload: { state: LiveSnapshot['state']; message: string; session_id: string | null; updated_at: string }) => void;
+  onTranscript: (turn: TranscriptTurn) => void;
+  onNotice: (payload: { message: string; updated_at: string }) => void;
+  onVisualPrompt: (payload: { visual_prompt: VisualPrompt | null; updated_at: string }) => void;
+  onDataUpdated: () => void;
+  onConnectionChange: (connected: boolean) => void;
+}
+
+export function subscribeLiveEvents(handlers: LiveEventHandlers): () => void {
+  const source = new EventSource('/api/events');
+
+  source.onopen = () => handlers.onConnectionChange(true);
+  source.onerror = () => handlers.onConnectionChange(false);
+
+  source.addEventListener('snapshot', (ev) => {
+    handlers.onSnapshot(JSON.parse((ev as MessageEvent).data) as LiveSnapshot);
+  });
+  source.addEventListener('status', (ev) => {
+    const data = JSON.parse((ev as MessageEvent).data) as {
+      state: LiveSnapshot['state'];
+      message: string;
+      session_id: string | null;
+      updated_at: string;
+    };
+    handlers.onStatus(data);
+    if (data.state === 'ended' || data.state === 'idle') {
+      handlers.onDataUpdated();
+    }
+  });
+  source.addEventListener('transcript', (ev) => {
+    handlers.onTranscript(JSON.parse((ev as MessageEvent).data) as TranscriptTurn);
+  });
+  source.addEventListener('notice', (ev) => {
+    handlers.onNotice(JSON.parse((ev as MessageEvent).data) as { message: string; updated_at: string });
+  });
+  source.addEventListener('visual_prompt', (ev) => {
+    handlers.onVisualPrompt(
+      JSON.parse((ev as MessageEvent).data) as { visual_prompt: VisualPrompt | null; updated_at: string }
+    );
+  });
+  source.addEventListener('data_updated', () => {
+    handlers.onDataUpdated();
+  });
+
+  return () => {
+    source.close();
+  };
+}

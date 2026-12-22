@@ -18,9 +18,12 @@ from care_assistant.core.config import ConfigError, Settings, load_settings
 from care_assistant.core.orchestrator import SessionOrchestrator
 from care_assistant.core.prompts import PromptLoadError, load_system_prompt
 from care_assistant.display.base import DisplayAdapter
+from care_assistant.display.composite import CompositeDisplayAdapter
 from care_assistant.display.terminal import NoOpDisplayAdapter, TerminalDisplayAdapter
+from care_assistant.display.web import WebBridgeState, WebDisplayAdapter
 from care_assistant.memory.sqlite_store import SQLiteMemoryStore
 from care_assistant.memory.tools import LiveToolSpec, build_memory_tools
+from care_assistant.tools.web_lookup import build_web_lookup_tools
 from care_assistant.triggers.base import TriggerAdapter
 from care_assistant.triggers.composite import CompositeTriggerAdapter
 from care_assistant.triggers.sensor import SensorTriggerAdapter
@@ -29,6 +32,7 @@ from care_assistant.triggers.wakeword import WakeWordTriggerAdapter
 from care_assistant.voice.base import VoiceSessionAdapter
 from care_assistant.voice.mock import MockVoiceSessionAdapter
 from care_assistant.voice.pipecat_gemini import PipecatGeminiLiveAdapter
+from care_assistant.web.server import LocalWebBridgeServer
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -71,6 +75,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Hands-free live demo mode: start only on wakeword/trigger, auto-return after conversation ends.",
     )
+    parser.add_argument(
+        "--web",
+        action="store_true",
+        help="Enable the localhost web bridge serving the caregiver dashboard and patient tablet view.",
+    )
     return parser
 
 
@@ -82,10 +91,21 @@ def _configure_logging(level_name: str) -> None:
     )
 
 
-def _create_display(settings: Settings) -> DisplayAdapter:
+def _create_display(
+    settings: Settings,
+    *,
+    bridge_state: WebBridgeState | None = None,
+) -> DisplayAdapter:
+    adapters: list[DisplayAdapter] = []
     if settings.features.enable_display_adapter:
-        return TerminalDisplayAdapter()
-    return NoOpDisplayAdapter()
+        adapters.append(TerminalDisplayAdapter())
+    if bridge_state is not None:
+        adapters.append(WebDisplayAdapter(bridge_state))
+    if not adapters:
+        return NoOpDisplayAdapter()
+    if len(adapters) == 1:
+        return adapters[0]
+    return CompositeDisplayAdapter(adapters)
 
 
 def _create_trigger(settings: Settings, *, dry_run: bool) -> TriggerAdapter:
@@ -128,12 +148,14 @@ def _create_orchestrator(
     dry_run: bool,
     greet: bool = False,
     debug_frames: bool = False,
+    bridge_state: WebBridgeState | None = None,
+    memory_store: SQLiteMemoryStore | None = None,
 ) -> SessionOrchestrator:
-    display = _create_display(settings)
+    display = _create_display(settings, bridge_state=bridge_state)
     trigger = _create_trigger(settings, dry_run=dry_run)
 
-    memory: SQLiteMemoryStore | None = None
-    if settings.features.enable_memory:
+    memory: SQLiteMemoryStore | None = memory_store
+    if memory is None and settings.features.enable_memory:
         memory = SQLiteMemoryStore(settings.sqlite_db_path)
         memory.initialize()
 
@@ -196,6 +218,9 @@ def _create_orchestrator(
                 else None
             )
             orchestrator.set_assessment_scoring(protocols, rubric_analyzer)
+
+    if settings.features.enable_web_search:
+        tools.extend(build_web_lookup_tools())
 
     if settings.demo_mode or settings.features.enable_wakeword:
         async def _end_conversation(args: dict) -> dict:  # type: ignore[type-arg]
@@ -298,6 +323,19 @@ def run_check(settings: Settings) -> int:
     if settings.demo_mode:
         print(f"Demo mode enabled (idle_timeout={settings.demo_idle_timeout_s:.0f}s).")
 
+    if settings.features.enable_web_dashboard:
+        print(
+            f"Web dashboard enabled (http://{settings.web_host}:{settings.web_port}, "
+            f"static_dir={settings.web_static_dir})."
+        )
+    else:
+        print("Web dashboard disabled.")
+
+    if settings.features.enable_web_search:
+        print("Web lookup tools enabled (weather + concise topic summaries).")
+    else:
+        print("Web lookup tools disabled.")
+
     return 0
 
 
@@ -314,6 +352,11 @@ def main(argv: list[str] | None = None) -> int:
             settings,
             demo_mode=True,
             features=replace(settings.features, enable_wakeword=True),
+        )
+    if args.web:
+        settings = replace(
+            settings,
+            features=replace(settings.features, enable_web_dashboard=True),
         )
 
     _configure_logging(settings.log_level)
@@ -340,16 +383,41 @@ def main(argv: list[str] | None = None) -> int:
             "(type 'end' to return to standby, 'quit' to exit)."
         )
 
+    memory_store: SQLiteMemoryStore | None = None
+    if settings.features.enable_memory:
+        memory_store = SQLiteMemoryStore(settings.sqlite_db_path)
+        memory_store.initialize()
+
+    bridge_state: WebBridgeState | None = None
+    web_server: LocalWebBridgeServer | None = None
+    if settings.features.enable_web_dashboard:
+        bridge_state = WebBridgeState(app_name=settings.app_name)
+        web_server = LocalWebBridgeServer(
+            host=settings.web_host,
+            port=settings.web_port,
+            bridge_state=bridge_state,
+            store=memory_store,
+            static_dir=settings.web_static_dir,
+        )
+        web_server.start()
+        print(f"Caregiver dashboard: {web_server.url}")
+        print(f"Patient tablet view: {web_server.url}/?view=tablet&kiosk=1")
+
     orchestrator = _create_orchestrator(
         settings,
         dry_run=args.dry_run,
         greet=args.greet,
         debug_frames=args.debug_frames,
+        bridge_state=bridge_state,
+        memory_store=memory_store,
     )
     try:
         asyncio.run(orchestrator.run(auto_start=(args.auto_start and not args.demo)))
     except KeyboardInterrupt:
         print("\nInterrupted; exiting cleanly.")
+    finally:
+        if web_server is not None:
+            web_server.stop()
     return 0
 
 

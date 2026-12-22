@@ -14,8 +14,8 @@
 | **Phase 2** | Local SQLite memory, synthetic seed data, async live tool calls | Code Complete (live tool test pending) | Agent B (built here) |
 | **Phase 3** | Optional post-session async reasoning hook (e.g., Claude Haiku 5.5) | Code Complete (live check pending) | Agent B (built here) |
 | **Phase 4** | Raspberry Pi 4B (`aarch64`) portability + real sensor trigger adapter | Code Complete (Pi hardware validation pending) | Agent B + Agent A |
-| **Phase 4A** | Optional offline wakeword trigger (`WakeWordTriggerAdapter`) | Code Complete (live wakeword test pending) | Agent A / Agent B |
-| **Phase 5** | Decoupled read-only caregiver dashboard | Pending | Agent B (UI/Design) |
+| **Phase 4A** | Optional offline wakeword trigger (`WakeWordTriggerAdapter`) | Working on Arch Linux (demo mode confirmed) | Agent A / Agent B |
+| **Phase 5** | Decoupled caregiver dashboard, localhost patient tablet screen & web lookup tools | Code Complete | Agent B (UI/Design) |
 
 ---
 
@@ -228,13 +228,13 @@ Task checklist:
 - [ ] Benchmark CPU usage & false-trigger rate on Arch Linux and Raspberry Pi 4B (`aarch64`) using synthetic room noise
 - [x] Add unit tests verifying mic release order (`pause` before voice `start`, `resume` after voice `stop`) and cooldown debouncing (`tests/test_phase4.py`)
 
-### Phase 5 — Decoupled Caregiver Dashboard, Localhost Patient Screen & Web Hook
-- [ ] Lightweight localhost HTTP/WebSocket bridge serving:
-  - **Patient Client Screen** (e.g., old Android tablet browser over LAN `http://<lan-ip>:<port>`) implemented as a `WebDisplayAdapter` behind `DisplayAdapter` showing large calm status cues, live captions, and optional visual prompts during structured activities.
-  - **Caregiver Dashboard** reading directly from `SQLITE_DB_PATH` (WAL mode): session summaries, transcript viewer, `memory_candidates` review queue (Approve & Promote / Add Empathetic Context / Reject), and longitudinal `assessment_scores` trend charts.
-- [ ] Optional web search / weather / news lookup tool behind `ENABLE_WEB_SEARCH` (`care_assistant/tools/base.py`)
-- [ ] Confirm voice engine runs normally whether dashboard/tablet browser is connected or offline
-- [x] CLI interim review tool (`scripts/review_data.py`) to inspect summaries, review/promote/contextualize candidates, and view longitudinal assessment scores before the web UI is built
+### Phase 5 — Decoupled Caregiver Dashboard, Localhost Patient Screen & Web Hook (Code Complete)
+- [x] Lightweight stdlib HTTP/SSE bridge (`care_assistant/web/server.py`, `scripts/run_web.py`) serving:
+  - **Patient Client Screen** (`?view=tablet&kiosk=1` for an old Android tablet browser over LAN `http://<lan-ip>:8765`) implemented via `WebDisplayAdapter` + `CompositeDisplayAdapter` showing large calm status cues, clock, live captions, and optional visual prompts.
+  - **Caregiver Dashboard** (`src/`) reading/reviewing directly via `SQLITE_DB_PATH` (WAL mode) with transparent offline preview data when run standalone: overview, session summaries, transcript viewer, `memory_candidates` review queue (Approve & Promote / Save Context Note / Reject), verified `patient_facts` manager, and longitudinal `assessment_scores` SVG trend chart.
+- [x] Optional keyless web weather & concise topic summary tools behind `ENABLE_WEB_SEARCH` (`care_assistant/tools/web_lookup.py`)
+- [x] Voice engine runs normally whether dashboard/tablet browser is connected or offline
+- [x] CLI interim review tool (`scripts/review_data.py`) to inspect summaries, review/promote/contextualize candidates, and view longitudinal assessment scores
 
 ---
 

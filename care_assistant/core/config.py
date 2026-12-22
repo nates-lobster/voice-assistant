@@ -29,6 +29,7 @@ class FeatureFlags:
     enable_sensor_trigger: bool = False
     enable_wakeword: bool = False
     enable_assessments: bool = False
+    enable_web_dashboard: bool = False
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,9 @@ class Settings:
     post_session_provider: str = ""
     post_session_model: str = ""
     post_session_api_key: str = ""
+    web_host: str = "127.0.0.1"
+    web_port: int = 8765
+    web_static_dir: Path = Path("dist")
     log_level: str = "INFO"
     environment: str = "dev"
 
@@ -114,6 +118,9 @@ class Settings:
             "demo_idle_timeout_s": self.demo_idle_timeout_s,
             "sensor_type": self.sensor_type or "(disabled)",
             "wakeword_model": self.wakeword_model if self.features.enable_wakeword else "(disabled)",
+            "web_bridge": f"http://{self.web_host}:{self.web_port}"
+            if self.features.enable_web_dashboard
+            else "(disabled)",
             "features": {
                 "enable_memory": self.features.enable_memory,
                 "enable_triggers": self.features.enable_triggers,
@@ -124,6 +131,7 @@ class Settings:
                 "enable_sensor_trigger": self.features.enable_sensor_trigger,
                 "enable_wakeword": self.features.enable_wakeword,
                 "enable_assessments": self.features.enable_assessments,
+                "enable_web_dashboard": self.features.enable_web_dashboard,
             },
         }
 
@@ -257,6 +265,9 @@ def load_settings(
         enable_assessments=_parse_bool(
             source.get("ENABLE_ASSESSMENTS"), default=False, key="ENABLE_ASSESSMENTS"
         ),
+        enable_web_dashboard=_parse_bool(
+            source.get("ENABLE_WEB_DASHBOARD"), default=False, key="ENABLE_WEB_DASHBOARD"
+        ),
     )
 
     vad_start = (source.get("VAD_START_SENSITIVITY", "").strip() or "LOW").upper()
@@ -338,6 +349,10 @@ def load_settings(
     if demo_idle_timeout_s < 0:
         raise ConfigError("DEMO_IDLE_TIMEOUT_S must be >= 0.")
 
+    web_port = _parse_int(source.get("WEB_PORT"), default=8765, key="WEB_PORT")
+    if not (1 <= web_port <= 65535):
+        raise ConfigError("WEB_PORT must be between 1 and 65535.")
+
     return Settings(
         app_name=app_name,
         gemini_api_key=resolved_api_key,
@@ -385,6 +400,9 @@ def load_settings(
         post_session_provider=source.get("POST_SESSION_PROVIDER", "").strip(),
         post_session_model=source.get("POST_SESSION_MODEL", "").strip(),
         post_session_api_key=source.get("POST_SESSION_API_KEY", "").strip(),
+        web_host=source.get("WEB_HOST", "").strip() or "127.0.0.1",
+        web_port=web_port,
+        web_static_dir=Path(source.get("WEB_STATIC_DIR", "").strip() or "dist"),
         log_level=(source.get("LOG_LEVEL", "").strip() or "INFO").upper(),
         environment=source.get("ENVIRONMENT", "").strip() or "dev",
     )
