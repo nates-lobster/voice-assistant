@@ -27,6 +27,9 @@ export type KioskScene =
   | 'idle'
   | 'active'
   | 'choices'
+  | 'timer'
+  | 'web_card'
+  | 'search_results'
   | 'assessment_neutral'
   | 'incoming_call'
   | 'in_call';
@@ -34,6 +37,30 @@ export type KioskScene =
 export interface ChoiceOption {
   id: string;
   label: string;
+  subtitle?: string;
+}
+
+export interface SearchResultItem {
+  title: string;
+  snippet?: string;
+  source?: string;
+  url?: string;
+}
+
+export interface TimerPayload {
+  label: string;
+  duration_s: number;
+  remaining_s?: number;
+  ends_at?: string;
+}
+
+export interface WebCardPayload {
+  title: string;
+  source?: string;
+  url?: string;
+  summary?: string;
+  body?: string;
+  results?: SearchResultItem[];
 }
 
 export interface ScenePayload {
@@ -43,6 +70,8 @@ export interface ScenePayload {
   caller?: string;
   options?: ChoiceOption[];
   phase_id?: string;
+  timer?: TimerPayload;
+  web_card?: WebCardPayload;
 }
 
 export interface LiveSnapshot {

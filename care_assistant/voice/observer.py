@@ -159,6 +159,7 @@ class TranscriptAndAudioTracker:
         speech_rms_threshold: float = 350.0,
         response_warn_s: float = 8.0,
         debug_frames: bool = False,
+        provider_label: str = "voice model",
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.session_id = session_id
@@ -169,6 +170,7 @@ class TranscriptAndAudioTracker:
         self.speech_rms_threshold = speech_rms_threshold
         self.response_warn_s = response_warn_s
         self.debug_frames = debug_frames
+        self.provider_label = provider_label.strip() or "voice model"
         self._clock = clock
 
         self.input_audio_chunks = 0
@@ -269,8 +271,8 @@ class TranscriptAndAudioTracker:
         ):
             self._reported_no_response = True
             await self._emit_notice(
-                f"Still waiting after {self.response_warn_s:.0f}s with 0 output chunks from Gemini Live. "
-                "Try running with `--greet` and/or `--debug-frames` to verify whether Gemini responds at all."
+                f"Still waiting after {self.response_warn_s:.0f}s with 0 output chunks from {self.provider_label}. "
+                "Try running with `--greet` and/or `--debug-frames` to check the response path."
             )
 
     async def record_output_audio(
@@ -365,7 +367,7 @@ class TranscriptAndAudioTracker:
                     )
         if text and audio_in_turn == 0:
             await self._emit_notice(
-                "Model sent text with 0 audio chunks in this turn — check Gemini Live audio modality/model config."
+                f"Model sent text with 0 audio chunks in this turn — check {self.provider_label} audio/TTS configuration."
             )
         if return_to_listening and self.current_state in {
             SessionState.RESPONDING,

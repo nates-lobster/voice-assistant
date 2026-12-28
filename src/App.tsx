@@ -20,6 +20,7 @@ import type {
   MemoryCandidate,
   OverviewPayload,
   PatientFact,
+  ScenePayload,
   SessionDetail,
   SessionRecord,
   SessionState,
@@ -279,13 +280,19 @@ export default function App() {
     });
   };
 
-  const handleSimulateState = (nextState: SessionState, nextScene?: KioskScene, message?: string) => {
+  const handleSimulateState = (
+    nextState: SessionState,
+    nextScene?: KioskScene,
+    message?: string,
+    customPayload?: ScenePayload
+  ) => {
     setLive((prev) => {
       const resolvedScene: KioskScene =
         nextScene ?? (nextState === 'idle' || nextState === 'ended' ? 'idle' : 'active');
       const weather = prev.scene_payload?.weather ?? 'Portland · 61°F · H:67° L:50°';
-      const nextPayload =
-        resolvedScene === 'choices'
+      const nextPayload = customPayload
+        ? { weather, ...customPayload }
+        : resolvedScene === 'choices'
           ? {
               weather,
               prompt: 'Would you like to try a short word game?',
@@ -295,7 +302,7 @@ export default function App() {
               ],
             }
           : resolvedScene === 'assessment_neutral'
-            ? { weather, label: 'Listening — take your time' }
+            ? { weather, label: 'Take your time' }
             : { weather };
       return {
         ...prev,
@@ -319,14 +326,28 @@ export default function App() {
       return;
     }
     if (payload.type === 'start_session') {
-      handleSimulateState('connecting', 'active', 'Waking up…');
-      window.setTimeout(() => handleSimulateState('listening', 'active', ''), 950);
+      handleSimulateState('connecting', 'active', '');
+      window.setTimeout(() => handleSimulateState('listening', 'active', ''), 2200);
     } else if (payload.type === 'pause_audio') {
       handleSimulateState(payload.paused ? 'paused' : 'listening', 'active', '');
     } else if (payload.type === 'end_session') {
       handleSimulateState('idle', 'idle', '');
     } else if (payload.type === 'choice_selected') {
-      handleSimulateState('responding', 'active', '');
+      setLive((prev) => ({
+        ...prev,
+        state: 'responding',
+        scene: 'active',
+        recent_turns: [
+          ...prev.recent_turns.slice(-17),
+          {
+            session_id: prev.session_id ?? 'demo',
+            role: 'user',
+            text: payload.label || payload.id || 'Selected an option',
+            timestamp: new Date().toISOString(),
+          },
+        ],
+        updated_at: new Date().toISOString(),
+      }));
     }
   };
 

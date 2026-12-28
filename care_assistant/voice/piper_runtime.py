@@ -298,18 +298,51 @@ class FillerAudioBank:
         return cls(clips)
 
 
+def _apply_piper_voice_pacing(
+    voice_obj: Any,
+    *,
+    length_scale: float | None = None,
+    sentence_silence: float | None = None,
+) -> None:
+    """Apply optional pacing defaults directly on a loaded `PiperVoice.config`."""
+    config = getattr(voice_obj, "config", None)
+    if config is None:
+        return
+    if length_scale is not None and length_scale > 0 and hasattr(config, "length_scale"):
+        try:
+            config.length_scale = float(length_scale)
+        except Exception:
+            pass
+    if (
+        sentence_silence is not None
+        and sentence_silence >= 0
+        and hasattr(config, "sentence_silence")
+    ):
+        try:
+            config.sentence_silence = float(sentence_silence)
+        except Exception:
+            pass
+
+
 def attach_cached_voice_and_lock(
     tts_service: Any,
     *,
     voice: str,
     model_dir: Path | None,
     registry: PiperVoiceRegistry,
+    length_scale: float | None = None,
+    sentence_silence: float | None = None,
 ) -> Any:
     """Attach a cached `PiperVoice` (if present) and serialize `run_tts` with one lock."""
     cached_voice = registry.get_cached_voice(voice, model_dir)
     if cached_voice is None:
         cached_voice = registry.load_voice(voice, model_dir=model_dir, use_cuda=False)
     if cached_voice is not None:
+        _apply_piper_voice_pacing(
+            cached_voice,
+            length_scale=length_scale,
+            sentence_silence=sentence_silence,
+        )
         for attr in ("_voice", "_piper_voice"):
             if hasattr(tts_service, attr):
                 setattr(tts_service, attr, cached_voice)
@@ -326,6 +359,11 @@ def attach_cached_voice_and_lock(
                 for attr in ("_voice", "_piper_voice"):
                     loaded = getattr(tts_service, attr, None)
                     if loaded is not None:
+                        _apply_piper_voice_pacing(
+                            loaded,
+                            length_scale=length_scale,
+                            sentence_silence=sentence_silence,
+                        )
                         registry.remember_voice(voice, loaded, model_dir=model_dir)
                         break
                 yield frame
@@ -353,11 +391,14 @@ def build_piper_tts_service(
     sample_rate: int = DEFAULT_PIPER_SAMPLE_RATE,
     model_dir: str | Path | None = None,
     registry: PiperVoiceRegistry | None = None,
+    length_scale: float | None = None,
+    sentence_silence: float | None = None,
 ) -> Any:
     """Construct `PiperTTSService` tuned for CPU-only Pi 4B operation.
 
     - Defaults to `en_US-ryan-medium` (~63 MB ONNX, 22,050 Hz).
     - Keeps `TextAggregationMode.SENTENCE` (sentence-by-sentence synthesis).
+    - Supports `length_scale` (>1.0 slows pace for calmer tone) and `sentence_silence`.
     - Runs CPU-only (`use_cuda=False`).
     - Reuses any resident `.onnx` model from `registry` and serializes `run_tts`.
     """
@@ -379,15 +420,33 @@ def build_piper_tts_service(
     settings_cls = getattr(service_cls, "Settings", None)
     settings_obj: Any | None = None
     if settings_cls is not None:
-        try:
-            settings_obj = settings_cls(voice=resolved_voice)
-        except Exception as exc:
-            logger.debug(
-                "Piper Settings construction failed (%s); falling back to legacy kwargs.",
-                exc,
+        settings_candidates: list[dict[str, Any]] = []
+        full_fields: dict[str, Any] = {"voice": resolved_voice}
+        if length_scale is not None:
+            full_fields["length_scale"] = float(length_scale)
+        if sentence_silence is not None:
+            full_fields["sentence_silence"] = float(sentence_silence)
+        settings_candidates.append(full_fields)
+        if "sentence_silence" in full_fields:
+            settings_candidates.append(
+                {k: v for k, v in full_fields.items() if k != "sentence_silence"}
             )
+        if "length_scale" in full_fields:
+            settings_candidates.append({"voice": resolved_voice})
+
+        for fields in settings_candidates:
+            try:
+                settings_obj = settings_cls(**fields)
+                break
+            except Exception as exc:
+                logger.debug(
+                    "Piper Settings construction failed (keys=%s, err=%s); retrying.",
+                    sorted(fields.keys()),
+                    exc,
+                )
 
     tts: Any | None = None
+    used_kwargs: dict[str, Any] | None = None
     attempt_kwargs: list[dict[str, Any]] = []
     if settings_obj is not None:
         attempt_kwargs.append({**base_kwargs, "settings": settings_obj})
@@ -411,6 +470,7 @@ def build_piper_tts_service(
     for kwargs in attempt_kwargs:
         try:
             tts = service_cls(**kwargs)
+            used_kwargs = kwargs
             break
         except TypeError as exc:
             last_type_error = exc
@@ -419,9 +479,17 @@ def build_piper_tts_service(
     if tts is None:
         raise last_type_error or RuntimeError("Failed to construct PiperTTSService")
 
+    if sentence_mode is not None and used_kwargs is not None and "text_aggregation_mode" not in used_kwargs:
+        logger.warning(
+            "PiperTTSService did not accept text_aggregation_mode=SENTENCE; "
+            "verify your Pipecat version defaults to sentence aggregation for consistent prosody."
+        )
+
     return attach_cached_voice_and_lock(
         tts,
         voice=resolved_voice,
         model_dir=resolved_dir,
         registry=active_registry,
+        length_scale=length_scale,
+        sentence_silence=sentence_silence,
     )

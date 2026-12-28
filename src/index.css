@@ -41,8 +41,20 @@
   animation: calm-breathe 3.6s ease-in-out infinite;
 }
 
+.transcript-fade-mask {
+  mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.45) 14%, black 34%, black 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.45) 14%, black 34%, black 100%);
+}
+
+.stage-ease {
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-calm-breathe {
     animation: none;
+  }
+  .stage-ease {
+    transition-duration: 1ms !important;
   }
 }

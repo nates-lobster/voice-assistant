@@ -32,8 +32,20 @@ export const PREVIEW_LIVE: LiveSnapshot = {
       text: 'That sounds peaceful. Did you get to watch them while having your morning tea?',
       timestamp: '2026-12-21T16:42:14Z',
     },
+    {
+      session_id: 'demo-20261221',
+      role: 'user',
+      text: 'Yes, I sat right by the sunroom window with chamomile tea.',
+      timestamp: '2026-12-21T16:42:22Z',
+    },
+    {
+      session_id: 'demo-20261221',
+      role: 'assistant',
+      text: 'What a warm way to start the morning. Would you like to hear a bit about Portland robins or just relax and chat?',
+      timestamp: '2026-12-21T16:42:27Z',
+    },
   ],
-  updated_at: '2026-12-21T16:42:14Z',
+  updated_at: '2026-12-21T16:42:27Z',
 };
 
 export const PREVIEW_FACTS: PatientFact[] = [

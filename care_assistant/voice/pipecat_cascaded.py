@@ -64,8 +64,8 @@ DEFAULT_GROQ_LLM_MODEL = "openai/gpt-oss-20b"
 CASCADED_RESPONSE_STYLE_INSTRUCTION = (
     "## Voice Response Pacing\n\n"
     "- Keep replies short and conversational: 1 to 2 sentences maximum.\n"
-    "- Start every reply with a brief 2 to 4 word opener sentence or clause "
-    "(for example, \"Sure thing.\" or \"I hear you.\") so spoken playback begins immediately."
+    "- Write complete, natural sentences with clear punctuation and avoid tiny clipped "
+    "one- or two-word filler fragments so spoken pace and tone stay calm and consistent."
 )
 
 
@@ -142,6 +142,7 @@ class PipecatCascadedAdapter:
             on_status=_guarded_status if self.on_status is not None else None,
             silence_timeout_ms=self.settings.silence_timeout_ms,
             debug_frames=self.debug_frames,
+            provider_label=f"{self.settings.cascade_llm_provider} segmented pipeline",
         )
 
         if self.on_status is not None:
@@ -1176,6 +1177,8 @@ def _build_tts_service(
             sample_rate=sample_rate,
             model_dir=settings.piper_model_dir or None,
             registry=piper_registry or get_default_piper_registry(),
+            length_scale=settings.piper_length_scale,
+            sentence_silence=settings.piper_sentence_silence,
         )
     if provider == "kokoro":
         service_cls = _load_service_class(

@@ -257,6 +257,8 @@ class GroqPiperCascadedTests(unittest.TestCase):
         self.assertEqual(settings.cascade_llm_reasoning_effort, "low")
         self.assertEqual(settings.tts_provider, "piper")
         self.assertEqual(settings.vad_stop_secs, 0.25)
+        self.assertEqual(settings.piper_length_scale, 1.15)
+        self.assertEqual(settings.piper_sentence_silence, 0.25)
         self.assertFalse(settings.enable_filler_audio)
         self.assertEqual(settings.filler_phrases, ("Got it.", "One sec.", "Let me check."))
 
@@ -576,7 +578,7 @@ class GroqPiperCascadedTests(unittest.TestCase):
         twice = append_cascaded_response_style(once)
         self.assertEqual(once, twice)
         self.assertIn("1 to 2 sentences maximum", once)
-        self.assertIn("2 to 4 word opener", once)
+        self.assertIn("complete, natural sentences", once)
         # Ensure base Gemini Live persona.md was not altered.
         persona_text = Path("prompts/persona.md").read_text(encoding="utf-8")
         self.assertNotIn("Voice Response Pacing", persona_text)

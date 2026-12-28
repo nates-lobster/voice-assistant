@@ -186,23 +186,28 @@ export function JellyMascot({
     active: false,
   });
 
+  const wakeStartedRef = useRef<boolean>(false);
+
   useEffect(() => {
     if (prevStateRef.current !== state) {
-      const wasSleeping = prevStateRef.current === 'idle';
-      if (wasSleeping && state !== 'idle') {
-        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 9.5, hop: 0.62 });
+      const wasSleeping = prevStateRef.current === 'idle' || prevStateRef.current === 'ended';
+      if (wasSleeping && state !== 'idle' && state !== 'ended') {
+        // Trigger slow organic wake-up sequence instead of a sudden jump.
+        wakeStartedRef.current = true;
+        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 3.2, hop: 0.14 });
       } else if (state === 'hearing') {
-        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 6.5, hop: 0.38 });
+        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 5.8, hop: 0.34 });
       } else if (state === 'connecting') {
-        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 8, hop: 0.5 });
+        wakeStartedRef.current = true;
+        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 3.4, hop: 0.18 });
       } else if (state === 'processing') {
-        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 4.5, hop: 0.24 });
+        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 4.0, hop: 0.2 });
       } else if (state === 'responding') {
-        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 5, hop: 0.26 });
+        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 4.6, hop: 0.22 });
       } else if (state === 'paused' || state === 'idle') {
-        impulseQueueRef.current.push({ angle: Math.PI / 2, force: -5.5, hop: 0 });
+        impulseQueueRef.current.push({ angle: Math.PI / 2, force: -4.2, hop: 0 });
       } else {
-        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 4, hop: 0.16 });
+        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 3.5, hop: 0.14 });
       }
       prevStateRef.current = state;
     }
@@ -277,11 +282,13 @@ export function JellyMascot({
     let rafId = 0;
     let lastTime = performance.now();
     let elapsed = 0;
+    let wakeProgress = stateRef.current === 'idle' ? 0 : 1;
+    let wakeRipple = 0;
 
-    const baseR = size * 0.31;
+    const baseR = size * 0.34;
     const cx0 = size / 2;
-    const floorY = size * 0.84;
-    const gravity = size * 5.6;
+    const floorY = size * 0.85;
+    const gravity = size * 5.2;
 
     const renderFrame = (now: number) => {
       const dt = Math.min(0.045, Math.max(0.001, (now - lastTime) / 1000));
@@ -307,16 +314,36 @@ export function JellyMascot({
 
       const activeVariant = variantOverrideRef.current ?? autoVariant;
 
-      // Decoupled color layer updates independently of animation state.
+      if (wakeStartedRef.current) {
+        wakeStartedRef.current = false;
+        wakeProgress = 0;
+        wakeRipple = 1;
+      }
+      if (activeState === 'idle') {
+        wakeProgress = Math.max(0, wakeProgress - dt * 1.4);
+      } else if (activeState === 'connecting') {
+        wakeProgress = Math.min(1, wakeProgress + dt / 2.2);
+      } else {
+        wakeProgress = Math.min(1, wakeProgress + dt / 1.4);
+      }
+      if (wakeRipple > 0) wakeRipple = Math.max(0, wakeRipple - dt * 0.55);
+
+      // Slow organic color shift keeps avatar identity cohesive across states.
       const targetPal = resolveMascotPalette(activeState, colorThemeRef.current);
-      const colorSpeed = reducedMotion ? 1 : Math.min(1, dt * 5.0);
+      const colorSpeed = reducedMotion ? 1 : Math.min(1, dt * 1.15);
       curLight = lerpRgb(curLight, targetPal.bodyLight, colorSpeed);
       curMid = lerpRgb(curMid, targetPal.bodyMid, colorSpeed);
       curDeep = lerpRgb(curDeep, targetPal.bodyDeep, colorSpeed);
       curGlow = lerpRgb(curGlow, targetPal.glow, colorSpeed);
 
       // Sample continuous target pose and ease smoothly (zero cuts between any two states).
-      const targetPose = sampleStatePose(activeState, activeVariant, elapsed, reducedMotion);
+      const targetPose = sampleStatePose(
+        activeState,
+        activeVariant,
+        elapsed,
+        reducedMotion,
+        wakeProgress
+      );
       easePoseToward(pose, targetPose, dt, reducedMotion);
 
       // Apply queued hop/poke/state impulses smoothly.
@@ -348,9 +375,9 @@ export function JellyMascot({
         } else if (activeState === 'processing' && liftY <= 1 && Math.abs(liftVy) < size * 0.05) {
           liftVy = size * (0.18 + Math.random() * 0.06);
           nextEnergeticHopAt = elapsed + 2.0 + Math.random() * 0.8;
-        } else if (activeState === 'connecting' && liftY <= 1 && Math.abs(liftVy) < size * 0.05) {
-          liftVy = size * 0.36;
-          nextEnergeticHopAt = elapsed + 1.35;
+        } else if (activeState === 'connecting' && wakeProgress > 0.78 && liftY <= 1 && Math.abs(liftVy) < size * 0.05) {
+          liftVy = size * 0.24;
+          nextEnergeticHopAt = elapsed + 1.9;
         } else if (activeState === 'hearing' && liftY <= 1 && Math.abs(liftVy) < size * 0.05) {
           liftVy = size * 0.28;
           nextEnergeticHopAt = elapsed + 1.8;
@@ -482,15 +509,44 @@ export function JellyMascot({
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, size, size);
 
-      // Ambient halo colored by the decoupled palette.
+      // Ambient halo colored by the unified ocean-teal identity palette.
+      const haloBoost =
+        activeState === 'idle' ? 0.14 : activeState === 'responding' || activeState === 'hearing' ? 0.34 : 0.26;
       const haloGrad = ctx.createRadialGradient(cx, cy, baseR * 0.35, cx, cy, baseR * 1.56);
-      haloGrad.addColorStop(0, rgbStr(curGlow, activeState === 'idle' ? 0.14 : 0.3));
-      haloGrad.addColorStop(0.58, rgbStr(curGlow, activeState === 'idle' ? 0.04 : 0.11));
+      haloGrad.addColorStop(0, rgbStr(curGlow, haloBoost));
+      haloGrad.addColorStop(0.58, rgbStr(curGlow, haloBoost * 0.36));
       haloGrad.addColorStop(1, rgbStr(curGlow, 0));
       ctx.fillStyle = haloGrad;
       ctx.beginPath();
       ctx.arc(cx, cy, baseR * 1.56, 0, Math.PI * 2);
       ctx.fill();
+
+      // Gentle expanding aura rings convey waking, hearing, and speaking without text labels.
+      if (!reducedMotion && (wakeRipple > 0.02 || activeState === 'hearing' || activeState === 'responding')) {
+        if (wakeRipple > 0.02) {
+          const rProg = 1 - wakeRipple;
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(cx, cy, baseR * (0.98 + rProg * 0.56), 0, Math.PI * 2);
+          ctx.strokeStyle = rgbStr(curLight, wakeRipple * 0.42);
+          ctx.lineWidth = 2.5;
+          ctx.stroke();
+          ctx.restore();
+        }
+        if (activeState === 'hearing' || activeState === 'responding') {
+          const rate = activeState === 'responding' ? 1.15 : 0.72;
+          for (let k = 0; k < 2; k++) {
+            const p = ((elapsed * rate + k * 0.5) % 1 + 1) % 1;
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(cx, cy, baseR * (1.02 + p * 0.44), 0, Math.PI * 2);
+            ctx.strokeStyle = rgbStr(curLight, Math.sin(p * Math.PI) * 0.22);
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+      }
 
       // Ground contact shadow shrinking smoothly with height.
       const shadowScale = Math.max(0.38, 1 - liftY / (size * 0.85));

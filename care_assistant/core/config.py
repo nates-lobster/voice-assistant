@@ -66,6 +66,8 @@ class Settings:
     tts_api_key: str = ""
     tts_voice: str = ""
     piper_model_dir: str = ""
+    piper_length_scale: float = 1.15
+    piper_sentence_silence: float = 0.25
     enable_filler_audio: bool = False
     filler_phrases: tuple[str, ...] = _DEFAULT_FILLER_PHRASES
     turn_detection_mode: str = "silence"
@@ -214,6 +216,10 @@ class Settings:
             )
         if self.vad_stop_secs <= 0:
             errors.append("VAD_STOP_SECS must be > 0.")
+        if self.piper_length_scale <= 0:
+            errors.append("PIPER_LENGTH_SCALE must be > 0.")
+        if self.piper_sentence_silence < 0:
+            errors.append("PIPER_SENTENCE_SILENCE must be >= 0.")
         return errors
 
     def redacted_summary(self) -> dict[str, object]:
@@ -235,6 +241,8 @@ class Settings:
             "tts_provider": self.tts_provider or "(unset)",
             "tts_voice": self.tts_voice or "(provider default)",
             "piper_model_dir": self.piper_model_dir or "(default cache)",
+            "piper_length_scale": self.piper_length_scale,
+            "piper_sentence_silence": self.piper_sentence_silence,
             "enable_filler_audio": self.enable_filler_audio,
             "turn_detection_mode": self.turn_detection_mode,
             "vad_stop_secs": self.vad_stop_secs,
@@ -588,6 +596,22 @@ def load_settings(
     if vad_stop_secs <= 0:
         raise ConfigError("VAD_STOP_SECS must be > 0.")
 
+    piper_length_scale = _parse_float(
+        source.get("PIPER_LENGTH_SCALE"),
+        default=1.15,
+        key="PIPER_LENGTH_SCALE",
+    )
+    if piper_length_scale <= 0:
+        raise ConfigError("PIPER_LENGTH_SCALE must be > 0.")
+
+    piper_sentence_silence = _parse_float(
+        source.get("PIPER_SENTENCE_SILENCE"),
+        default=0.25,
+        key="PIPER_SENTENCE_SILENCE",
+    )
+    if piper_sentence_silence < 0:
+        raise ConfigError("PIPER_SENTENCE_SILENCE must be >= 0.")
+
     raw_filler_phrases = source.get("FILLER_PHRASES", "").strip()
     if raw_filler_phrases:
         parsed_fillers = tuple(
@@ -651,6 +675,8 @@ def load_settings(
         tts_api_key=source.get("TTS_API_KEY", "").strip(),
         tts_voice=source.get("TTS_VOICE", "").strip(),
         piper_model_dir=source.get("PIPER_MODEL_DIR", "").strip(),
+        piper_length_scale=piper_length_scale,
+        piper_sentence_silence=piper_sentence_silence,
         enable_filler_audio=_parse_bool(
             source.get("ENABLE_FILLER_AUDIO"),
             default=False,

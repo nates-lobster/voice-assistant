@@ -87,50 +87,91 @@ export const MASCOT_COLOR_THEMES: Record<Exclude<MascotColorTheme, 'auto'>, Masc
   },
 };
 
+/**
+ * Unified identity palette: the companion stays the same calm ocean-teal character
+ * across every state, shifting only subtly in brightness, warmth, and glow intensity
+ * instead of jumping between unrelated colors.
+ */
 export const MASCOT_STATE_PALETTES: Record<SessionState, MascotPalette> = {
   idle: {
     id: 'idle',
-    label: 'Sleep Slate',
-    bodyLight: [120, 138, 164],
-    bodyMid: [58, 74, 96],
-    bodyDeep: [30, 41, 59],
-    glow: [100, 116, 139],
-    feature: 'rgba(226, 232, 240, 0.8)',
-    ambientGlow: 'rgba(100, 116, 139, 0.14)',
+    label: 'Restful Ocean',
+    bodyLight: [108, 152, 184],
+    bodyMid: [44, 86, 122],
+    bodyDeep: [18, 40, 68],
+    glow: [68, 122, 168],
+    feature: 'rgba(226, 240, 250, 0.82)',
+    ambientGlow: 'rgba(56, 114, 162, 0.14)',
   },
   connecting: {
     id: 'connecting',
-    label: 'Sky',
-    bodyLight: [125, 211, 252],
-    bodyMid: [14, 165, 233],
-    bodyDeep: [12, 74, 110],
-    glow: [56, 189, 248],
-    feature: 'rgba(248, 250, 252, 0.98)',
-    ambientGlow: 'rgba(56, 189, 248, 0.20)',
+    label: 'Waking Ocean',
+    bodyLight: [138, 198, 224],
+    bodyMid: [46, 128, 178],
+    bodyDeep: [18, 56, 98],
+    glow: [82, 174, 218],
+    feature: 'rgba(244, 250, 255, 0.96)',
+    ambientGlow: 'rgba(72, 166, 214, 0.22)',
   },
-  listening: MASCOT_COLOR_THEMES.sage,
+  listening: {
+    id: 'listening',
+    label: 'Calm Ocean',
+    bodyLight: [128, 212, 224],
+    bodyMid: [34, 146, 178],
+    bodyDeep: [14, 68, 98],
+    glow: [64, 188, 212],
+    feature: 'rgba(248, 253, 255, 0.98)',
+    ambientGlow: 'rgba(58, 182, 206, 0.22)',
+  },
   hearing: {
     id: 'hearing',
-    label: 'Teal',
-    bodyLight: [94, 234, 212],
-    bodyMid: [20, 184, 166],
-    bodyDeep: [17, 94, 89],
-    glow: [45, 212, 191],
-    feature: 'rgba(255, 255, 255, 0.98)',
-    ambientGlow: 'rgba(45, 212, 191, 0.22)',
+    label: 'Bright Aqua',
+    bodyLight: [148, 232, 234],
+    bodyMid: [38, 168, 188],
+    bodyDeep: [14, 78, 102],
+    glow: [78, 214, 224],
+    feature: 'rgba(255, 255, 255, 0.99)',
+    ambientGlow: 'rgba(72, 206, 218, 0.26)',
   },
-  processing: MASCOT_COLOR_THEMES.amber,
-  responding: MASCOT_COLOR_THEMES.ocean,
-  paused: MASCOT_COLOR_THEMES.slate,
+  processing: {
+    id: 'processing',
+    label: 'Thoughtful Indigo',
+    bodyLight: [152, 202, 240],
+    bodyMid: [54, 124, 196],
+    bodyDeep: [24, 52, 114],
+    glow: [96, 162, 232],
+    feature: 'rgba(246, 250, 255, 0.98)',
+    ambientGlow: 'rgba(88, 152, 224, 0.24)',
+  },
+  responding: {
+    id: 'responding',
+    label: 'Luminous Ocean',
+    bodyLight: [140, 226, 238],
+    bodyMid: [32, 162, 198],
+    bodyDeep: [14, 70, 112],
+    glow: [74, 206, 232],
+    feature: 'rgba(255, 255, 255, 0.99)',
+    ambientGlow: 'rgba(68, 198, 226, 0.26)',
+  },
+  paused: {
+    id: 'paused',
+    label: 'Quiet Ocean',
+    bodyLight: [118, 158, 182],
+    bodyMid: [48, 92, 122],
+    bodyDeep: [20, 44, 68],
+    glow: [74, 124, 158],
+    feature: 'rgba(226, 240, 248, 0.88)',
+    ambientGlow: 'rgba(68, 118, 154, 0.14)',
+  },
   ended: {
     id: 'ended',
-    label: 'Seafoam Slate',
-    bodyLight: [148, 197, 204],
-    bodyMid: [51, 92, 103],
-    bodyDeep: [23, 37, 54],
-    glow: [100, 149, 163],
-    feature: 'rgba(241, 245, 249, 0.94)',
-    ambientGlow: 'rgba(100, 149, 163, 0.16)',
+    label: 'Dusk Ocean',
+    bodyLight: [122, 174, 196],
+    bodyMid: [42, 102, 134],
+    bodyDeep: [18, 48, 74],
+    glow: [72, 140, 172],
+    feature: 'rgba(238, 246, 252, 0.94)',
+    ambientGlow: 'rgba(68, 132, 166, 0.16)',
   },
 };
 
@@ -269,11 +310,17 @@ export function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const u = Math.max(0, Math.min(1, (x - edge0) / Math.max(0.0001, edge1 - edge0)));
+  return u * u * (3 - 2 * u);
+}
+
 export function sampleStatePose(
   state: SessionState,
   variantIndex: number,
   t: number,
-  reducedMotion: boolean
+  reducedMotion: boolean,
+  wakeProgress = 1
 ): MascotPose {
   const variants = ANIMATION_VARIANTS[state] ?? ANIMATION_VARIANTS.idle;
   const v = variants[Math.abs(variantIndex) % variants.length];
@@ -319,29 +366,45 @@ export function sampleStatePose(
   }
 
   if (state === 'connecting') {
-    const bounce = s(4.2);
-    p.scaleX = 0.96 + bounce * 0.045;
-    p.scaleY = 1.05 - bounce * 0.045;
-    p.flatBottom = 0.2;
-    p.eyeWL = 0.24;
-    p.eyeWR = 0.24;
-    p.eyeHL = 0.36;
-    p.eyeHR = 0.36;
-    p.mouthW = 0.15;
-    p.mouthH = 0.1;
-    p.mouthFill = 0.55;
-    p.mouthCurve = 0.65;
-    p.wobbleAmp = 0.015;
-    p.wobbleFreq = 4.6;
-    p.sparkAlpha = reducedMotion ? 0 : 0.75;
+    // Choreographed slow wake-up sequence (0 -> 1 over ~2.2s) to gracefully fill latency.
+    const w = reducedMotion ? 1 : Math.max(0, Math.min(1, wakeProgress));
+    const stir = smoothstep(0.0, 0.35, w);
+    const stretch = Math.sin(smoothstep(0.2, 0.72, w) * Math.PI);
+    const openEyes = smoothstep(0.38, 0.86, w);
+    const flutter = w > 0.18 && w < 0.48 ? Math.max(0, Math.sin((w - 0.18) * 18)) * 0.28 : 0;
+    const yawn = Math.sin(smoothstep(0.28, 0.62, w) * Math.PI);
+    const settleBob = w >= 0.85 ? s(2.6) * 0.03 : 0;
 
-    if (v.id === 'stretch_pop') {
-      p.scaleX = 0.92;
-      p.scaleY = 1.12;
-      p.eyeWL = 0.28;
-      p.eyeWR = 0.28;
-      p.eyeHL = 0.3;
-      p.eyeHR = 0.3;
+    p.scaleX = lerp(1.25, 1.0, stir) - stretch * 0.12 - settleBob;
+    p.scaleY = lerp(0.67, 1.0, stir) + stretch * 0.16 + settleBob;
+    p.flatBottom = lerp(0.96, 0.26, stir);
+    p.leanX = Math.sin(w * Math.PI * 2) * 0.035 * (1 - w * 0.5);
+
+    const eyeOpen = Math.max(0, Math.min(1, openEyes + flutter * (1 - openEyes)));
+    p.eyeWL = lerp(0.27, 0.21, openEyes);
+    p.eyeWR = lerp(0.27, 0.21, openEyes);
+    p.eyeHL = lerp(0.06, 0.36, openEyes);
+    p.eyeHR = lerp(0.06, 0.36, openEyes);
+    p.eyeCurveL = lerp(0.92, 0, openEyes);
+    p.eyeCurveR = lerp(0.92, 0, openEyes);
+    p.eyeOpenL = eyeOpen;
+    p.eyeOpenR = Math.max(0, eyeOpen - flutter * 0.18);
+    p.faceY = lerp(-0.02, -0.08, stir) - stretch * 0.04;
+
+    p.mouthW = lerp(0.08, 0.18, openEyes) + yawn * 0.04;
+    p.mouthH = 0.045 + yawn * 0.11;
+    p.mouthFill = yawn > 0.25 ? lerp(0.2, 0.95, yawn) : lerp(0.85, 0, openEyes);
+    p.mouthCurve = lerp(0.1, 0.65, openEyes);
+    p.mouthY = lerp(0.22, 0.28, stir);
+
+    p.wobbleAmp = lerp(0.005, 0.012, stir) + stretch * 0.006;
+    p.wobbleFreq = lerp(1.2, 3.0, stir);
+    p.sleepZAlpha = reducedMotion ? 0 : Math.max(0, 1 - w * 2.5);
+    p.sparkAlpha = reducedMotion ? 0 : smoothstep(0.55, 0.95, w) * 0.55;
+
+    if (v.id === 'stretch_pop' && w > 0.75) {
+      p.scaleX = 0.96;
+      p.scaleY = 1.08 + s(3.2) * 0.03;
     }
     return p;
   }
