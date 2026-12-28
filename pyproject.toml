@@ -16,7 +16,7 @@ voice = [
     "pipecat-ai[google,local]>=0.0.60",
 ]
 
-# Optional cascaded voice pipeline (Phase 4E: Silero VAD + STT + LLM + streaming TTS).
+# Optional segmented voice pipeline (Phase 4E: Silero VAD + STT + LLM + streaming TTS).
 # Default local/cloud combo; swap provider extras below as needed.
 cascaded = [
     "pipecat-ai[silero,deepgram,cartesia]>=0.0.60",
@@ -29,6 +29,11 @@ cascaded-openai = [
 ]
 cascaded-local = [
     "pipecat-ai[silero,whisper,piper]>=0.0.60",
+]
+# Low-cost Pi 4B segmented voice stack (local Silero VAD + Groq STT/LLM + local Piper TTS).
+segmented-groq = [
+    "pipecat-ai[groq,silero,piper,local]>=0.0.60",
+    "piper-tts>=1.2.0",
 ]
 
 # Future optional post-session async analyzer (strictly outside live loop).

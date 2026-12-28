@@ -20,10 +20,10 @@
 | **Phase 4D** | Touch-to-activate from patient kiosk screen | Code Complete (browser preview pending) | Agent B |
 | **Phase 4E** | Optional cascaded STT → LLM → TTS adapter (`VOICE_PIPELINE_MODE=cascaded`) | Code Complete (live provider benchmark pending) | Agent B |
 | **Phase 5A** | Localhost/LAN web kiosk bridge (`WebDisplayAdapter` + `CompositeDisplayAdapter`) | Code Complete (live preview pending) | Agent B |
-| **Phase 5B** | `sync_outbox` worker, HTTPS sync hub (auth/RBAC) & remote React caregiver dashboard | Planned | Agent B (UI/Design) + Agent A |
-| **Phase 5C** | Optional web/weather tool (`ENABLE_WEB_SEARCH`) feeding kiosk idle screen | Planned | Agent A |
-| **Phase 5D** | Live `present_screen_choices` tool & CVLT recognition Yes/No cards | Planned | Agent A / Agent B |
-| **Phase 6** | Caregiver–patient voice/video calling (hooks reserved; media stack undecided) | Future Goal | TBD |
+| **Phase 5B** | `sync_outbox` worker, HTTPS sync hub (auth/RBAC) & remote React caregiver dashboard | Backend & Hub Code Complete (remote dashboard/TLS deploy pending) | Agent B |
+| **Phase 5C** | Optional web/weather tool (`ENABLE_WEB_SEARCH`) feeding kiosk idle screen | Code Complete (live weather check pending) | Agent B |
+| **Phase 5D** | Live `present_screen_choices` tool & CVLT recognition Yes/No cards | Code Complete (live voice test pending) | Agent B |
+| **Phase 6** | Caregiver–patient voice/video calling (hooks reserved; media stack undecided) | Protocol Hooks Reserved | Agent B |
 
 ---
 
@@ -310,17 +310,20 @@ Why add it as an option:
   - *Cloud convenience:* **Deepgram** (STT + built-in endpointing/utterance detection on one WebSocket) — optional, NOT mandatory.
 
 #### Implementation Checklist
-- [x] Add `.env` keys (all optional, default keeps `gemini_live`):
-  - `VOICE_PIPELINE_MODE="gemini_live"` (`gemini_live | cascaded`)
-  - `STT_PROVIDER=""` (`deepgram | assemblyai | faster_whisper`) + `STT_API_KEY=""` + `STT_MODEL=""`
-  - `CASCADE_LLM_PROVIDER=""` (`gemini | anthropic | openai_compat`) + `CASCADE_LLM_MODEL=""` + `CASCADE_LLM_API_KEY=""` + optional `CASCADE_LLM_BASE_URL=""`
-  - `TTS_PROVIDER=""` (`cartesia | deepgram | elevenlabs | piper | kokoro`) + `TTS_API_KEY=""` + `TTS_VOICE=""`
-  - `TURN_DETECTION_MODE="silence"` (`silence | smart_turn`)
-- [x] Add optional `pyproject.toml` extras (`cascaded`, `cascaded-anthropic`, `cascaded-openai`, `cascaded-local`) so core stays light on Pi 4B
+- [x] Add `.env` keys (all optional, default keeps `unified`):
+  - `VOICE_PIPELINE_MODE="unified"` (`unified | segmented`)
+  - `GROQ_API_KEY=""` (shared fallback for `STT_PROVIDER=groq` and `CASCADE_LLM_PROVIDER=groq`)
+  - `STT_PROVIDER=""` (`deepgram | assemblyai | faster_whisper | groq`) + `STT_API_KEY=""` + `STT_MODEL=""` *(Groq default: `whisper-large-v3-turbo`)*
+  - `CASCADE_LLM_PROVIDER=""` (`gemini | anthropic | openai_compat | groq`) + `CASCADE_LLM_MODEL=""` + `CASCADE_LLM_API_KEY=""` + `CASCADE_LLM_REASONING_EFFORT="low"` + optional `CASCADE_LLM_BASE_URL=""` *(Groq default: `openai/gpt-oss-20b`, configurable to `openai/gpt-oss-120b`)*
+  - `TTS_PROVIDER=""` (`cartesia | deepgram | elevenlabs | piper | kokoro`) + `TTS_API_KEY=""` + `TTS_VOICE=""` + `PIPER_MODEL_DIR=""` *(Piper default: `en_US-ryan-medium`, 22,050 Hz, `TextAggregationMode.SENTENCE`, resident `.onnx` cache + single synthesis lock)*
+  - `ENABLE_FILLER_AUDIO=false` + `FILLER_PHRASES="Got it.|One sec.|Let me check."` *(optional pre-rendered filler WAVs on `UserStoppedSpeaking`)*
+  - `TURN_DETECTION_MODE="silence"` (`silence | smart_turn`) + `VAD_STOP_SECS=0.25`
+- [x] Add optional `pyproject.toml` extras (`cascaded`, `cascaded-anthropic`, `cascaded-openai`, `cascaded-local`, `segmented-groq`) so core stays light on Pi 4B
 - [x] Implement `care_assistant/voice/pipecat_cascaded.py` (`PipecatCascadedAdapter`) conforming to `VoiceSessionAdapter`:
-  - `transport.input()` (Silero VAD + Smart Turn or silence endpointing) → `STT` → `user_aggregator` → `LLM` → `TTS` → `output_observer` → `transport.output()` → `assistant_aggregator`
+  - `transport.input()` → `pause_gate` → `[VADProcessor (single Silero pass, stop_secs=0.25)]` → `STT` → `user_aggregator` → `LLM` → `TTS` → `[filler_processor]` → `output_observer` → `transport.output()` → `assistant_aggregator`
   - Reuse `TranscriptAndAudioTracker`, `HalfDuplexAudioGate`, `wait_for_speech_end()`, and existing `LiveToolSpec` registration
-  - Verified wired: `transport.input() → pause_gate → STT → user_aggregator → LLM → TTS → output_observer → transport.output() → assistant_aggregator`
+  - Verified wired: `transport.input() → pause_gate → [VADProcessor] → STT → user_aggregator → LLM → TTS → [filler_processor] → output_observer → transport.output() → assistant_aggregator`
+- [x] Add `care_assistant/voice/piper_runtime.py`: resident `.onnx` `PiperVoiceRegistry`, single `espeak-ng` serialization lock, CPU-only `build_piper_tts_service`, and round-robin `FillerAudioBank`
 - [x] Add `speak_timed_sequence(words: Sequence[str], gap_s: float = 1.0)` optional helper on `VoiceSessionAdapter` for standardized CVLT list reading (bypasses LLM during word presentation)
 - [x] Route `VOICE_PIPELINE_MODE` in `core/entrypoint.py` and print active pipeline mode in `--check`
 - [ ] Benchmark TTFA & CPU usage on Arch Linux and Raspberry Pi 4B (`aarch64`)
@@ -329,35 +332,34 @@ Why add it as an option:
 
 ### Phase 5 — Localhost/LAN Kiosk Screen, Optional HTTPS Sync Hub & Remote Caregiver Dashboard
 - [x] **Phase 5A:** Lightweight localhost/LAN HTTP + SSE kiosk bridge (`care_assistant/display/web.py`, `WebDisplayAdapter`) + `CompositeDisplayAdapter`:
-  - `IDLE`: high-contrast clock, date, optional weather slot — zero visual clutter
-  - Active session: calm state-driven breathing orb synced to `SessionState` + live captions
-  - Interactive touch + voice choices (`choices` scene + `POST /api/action` callback)
+  - `IDLE`: high-contrast clock, date, optional weather slot, and flatter breathing sleeping jelly mascot (tap the mascot directly to talk)
+  - Active session: smoothly damped gravity-affected jelly orb mascot with soft floor squash/bounce, continuous morphing eyes (pill/round/crescent/curved arcs) with wide pseudo-3D look-around and double-blinks, talking mouth, thinking gaze/dots, energy sparks, and tap-to-squish (synthesized hmm sounds removed; custom audio planned later)
+  - Unified continuous pose rig & variants (`src/lib/mascotRig.ts`) with a single persistent canvas across `idle ↔ active` for seamless zero-cut transitions between any two states
+  - Decoupled color theme layer (`auto`, `ocean`, `sage`, `amber`, `lavender`, `coral`, `slate`) so any animation can render in any palette without modifying motion math
+  - Contextual tool-call cues (`get_tool_status_cue` in `core/entrypoint.py`) show phrases like `"Let me look that up for you…"` or `"Let me check the weather for you…"` while tools run
+  - Cohesive dark-glass buttons for `choices`, `Pause`/`Resume`, `End`, and call scenes; preview state/variant/color/tool-cue buttons are tucked inside a collapsible `Test preview` drawer (hidden on the real kiosk)
+  - Responsive layout scales the mascot up to dominate smaller portrait screens
   - `assessment_neutral`: distraction-free screen during recall phases (never displays target words)
   - Reserved `incoming_call` / `in_call` scenes for Phase 6+
-- [ ] **Phase 5B — Sync Outbox & Remote Hub:**
-  - [ ] Schema v5 in `SQLiteMemoryStore`: `sync_outbox`, `sync_state`
-  - [ ] `.env` keys: `ENABLE_SYNC=false`, `SYNC_SERVER_URL=""`, `SYNC_DEVICE_ID=""`, `SYNC_DEVICE_TOKEN=""`, `SYNC_INTERVAL_S=60`
-  - [ ] `care_assistant/sync/worker.py`: async background worker (strictly outside live loop) pushing outbox batches over HTTPS with retry/backoff and pulling approved `patient_facts`, `memory_candidates` caregiver notes, and `schedule_rules`
-  - [ ] Separate hub server (`hub/` or external repo on owner's domain): caregiver auth (login/session/JWT), `devices`, `caregiver_device_access` RBAC, `POST /api/sync/push`, `GET /api/sync/pull`, TLS via Caddy/Nginx
-  - [ ] Remote **Caregiver Dashboard** (React 19 / Vite / Tailwind v4 — build from starter `src/` template):
-    - Fleet overview (device online/last-seen, current state, next scheduled job)
-    - Session summaries & transcript viewer
-    - `memory_candidates` review queue (Approve & Promote / Add Empathetic Context / Reject)
-    - Longitudinal `assessment_scores` trend charts (Trial 1–5 learning curve, retention %, intrusions)
-    - `schedule_rules` editor + view of `interaction_preferences` adaptive timing rationale
-    - Reserved "Call Patient" button slot (Phase 6)
-- [ ] **Phase 5C — Optional Web / Weather Widget:**
-  - [ ] Implement weather/search provider behind `care_assistant/tools/base.py` gated by `ENABLE_WEB_SEARCH=false`
-  - [ ] Periodically push weather summary into kiosk `idle` scene (`scene_payload.weather`)
-- [ ] **Phase 5D — Interactive Screen Tools:**
-  - [ ] Add live tool `present_screen_choices(prompt, options)` switching kiosk to `choices` scene and waiting on/handling tap or voice reply
-  - [ ] Automatically switch kiosk to `assessment_neutral` during `display_policy == "neutral_only"` phases and optional `yes_no_card` during CVLT `recognition` phase
+  - **Sync Rule:** Keep `src/components/TabletScreen.tsx` + `src/components/JellyMascot.tsx` + `src/lib/mascotRig.ts` and `care_assistant/display/web.py`'s `_default_kiosk_html` visually and functionally synced (`dist/` is served directly when built).
+- [x] **Phase 5B — Sync Outbox & Remote Hub (device + hub backend complete; remote dashboard/TLS deploy pending):**
+  - [x] Schema v5 in `SQLiteMemoryStore`: `sync_outbox`, `sync_state` (plus `enqueue_sync_event`, `list_pending_sync_events`, `ack_sync_events`, `get_sync_state`, `update_sync_state`, `apply_remote_sync_pull`)
+  - [x] `.env` keys: `ENABLE_SYNC=false`, `SYNC_SERVER_URL=""`, `SYNC_DEVICE_ID=""`, `SYNC_DEVICE_TOKEN=""`, `SYNC_INTERVAL_S=60`
+  - [x] `care_assistant/sync/worker.py`: async background worker (strictly outside live loop) pushing outbox batches over HTTPS with retry/backoff and pulling approved `patient_facts`, `memory_candidates` caregiver notes, and `schedule_rules`
+  - [x] Separate minimal stdlib hub server (`hub/store.py`, `hub/server.py`, `hub/README.md`): caregiver auth (`scrypt` + HMAC-signed expiring tokens), `devices`, `caregiver_device_access` RBAC, `POST /api/sync/push`, `GET /api/sync/pull`, `POST /api/devices/<id>/updates`, TLS proxy notes
+  - [ ] Deploy TLS reverse proxy and wire remote React caregiver dashboard (`src/` already contains local bridge dashboard prototype) to the hub API + fleet overview/scheduler editor
+- [x] **Phase 5C — Optional Web / Weather Widget:**
+  - [x] Keyless weather & topic lookup provider in `care_assistant/tools/web_lookup.py` gated by `ENABLE_WEB_SEARCH=false`
+  - [x] `format_weather_summary()` + `on_weather_update` callback pushing into kiosk `idle` scene (`WebDisplayAdapter.set_weather`)
+- [x] **Phase 5D — Interactive Screen Tools:**
+  - [x] Live tools `present_screen_choices(prompt, options, wait_timeout_s)` and `clear_screen_scene` in `care_assistant/display/tools.py`
+  - [x] Automatic kiosk scene switching via `on_phase_display` in `build_assessment_tools` (`assessment_neutral` for `neutral_only`, Yes/No `choices` card for `yes_no_card`, returning to `active` on pause/finish)
 - [ ] Confirm voice engine runs normally whether kiosk browser or sync hub is connected or offline
 - [x] CLI interim review tool (`scripts/review_data.py`) to inspect summaries, review/promote/contextualize candidates, and view longitudinal assessment scores before the web UI is built
 
 ### Phase 6 — Caregiver–Patient Voice / Video Calling (Future Goal — Hooks Only)
-- [ ] Reserve `CallAdapter` Protocol in `care_assistant/comms/base.py` and `SessionOrchestrator` (reusing `pause_trigger()` + `voice.stop()` + scheduler mute so human calls own mic/speaker/screen cleanly)
-- [ ] Reserve `call.offer`, `call.answer`, `call.ice`, `call.end`, `call.decline` message types in sync/kiosk protocol envelope
+- [x] Reserve `CallAdapter` Protocol, `CALL_SIGNAL_TYPES`, `CallSignalEnvelope`, and `NoOpCallAdapter` in `care_assistant/comms/base.py`
+- [x] Reserve `call.offer`, `call.answer`, `call.ice`, `call.end`, `call.decline` message types in `CALL_SIGNAL_TYPES`
 - [ ] Reserve `INCOMING_CALL` / `IN_CALL` scene route in React kiosk UI (answer/decline buttons + video element)
 - [ ] Decide media transport later (self-hosted WebRTC + coturn vs. managed SDK like LiveKit/Daily) and validate Pi 4B camera + hardware AEC speakerphone
 

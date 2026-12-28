@@ -23,7 +23,7 @@ from care_assistant.voice.pipecat_gemini import PipecatGeminiLiveAdapter
 from care_assistant.voice.timed_sequence import run_timed_word_sequence
 
 _CASCADED_ENV = {
-    "VOICE_PIPELINE_MODE": "cascaded",
+    "VOICE_PIPELINE_MODE": "segmented",
     "STT_PROVIDER": "deepgram",
     "STT_API_KEY": "stt-secret",
     "STT_MODEL": "nova-3",
@@ -287,13 +287,13 @@ def _fake_mods() -> dict[str, object]:
 class Phase4ECascadedTests(unittest.TestCase):
     def test_default_pipeline_mode_remains_gemini_live(self) -> None:
         settings = load_settings(environ={})
-        self.assertEqual(settings.voice_pipeline_mode, "gemini_live")
+        self.assertEqual(settings.voice_pipeline_mode, "unified")
         self.assertEqual(settings.turn_detection_mode, "silence")
         self.assertEqual(settings.stt_provider, "")
 
     def test_cascaded_env_parsing_and_redacted_summary(self) -> None:
         settings = load_settings(environ=dict(_CASCADED_ENV))
-        self.assertEqual(settings.voice_pipeline_mode, "cascaded")
+        self.assertEqual(settings.voice_pipeline_mode, "segmented")
         self.assertEqual(settings.stt_provider, "deepgram")
         self.assertEqual(settings.stt_api_key, "stt-secret")
         self.assertEqual(settings.stt_model, "nova-3")
@@ -306,7 +306,7 @@ class Phase4ECascadedTests(unittest.TestCase):
         self.assertEqual(settings.turn_detection_mode, "smart_turn")
 
         summary = settings.redacted_summary()
-        self.assertEqual(summary["voice_pipeline_mode"], "cascaded")
+        self.assertEqual(summary["voice_pipeline_mode"], "segmented")
         self.assertEqual(summary["turn_detection_mode"], "smart_turn")
         self.assertEqual(
             summary["cascade_keys_configured"],
@@ -329,7 +329,7 @@ class Phase4ECascadedTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             load_settings(environ={"TURN_DETECTION_MODE": "bogus"})
         with self.assertRaises(ConfigError):
-            load_settings(environ={"VOICE_PIPELINE_MODE": "cascaded"})
+            load_settings(environ={"VOICE_PIPELINE_MODE": "segmented"})
 
         cloud_env = dict(_CASCADED_ENV)
         cloud_env.update({"STT_API_KEY": "", "CASCADE_LLM_API_KEY": "", "TTS_API_KEY": ""})
@@ -343,7 +343,7 @@ class Phase4ECascadedTests(unittest.TestCase):
 
         local_settings = load_settings(
             environ={
-                "VOICE_PIPELINE_MODE": "cascaded",
+                "VOICE_PIPELINE_MODE": "segmented",
                 "STT_PROVIDER": "faster_whisper",
                 "CASCADE_LLM_PROVIDER": "openai_compat",
                 "CASCADE_LLM_BASE_URL": "http://127.0.0.1:11434/v1",
@@ -354,7 +354,7 @@ class Phase4ECascadedTests(unittest.TestCase):
 
         gemini_fallback_settings = load_settings(
             environ={
-                "VOICE_PIPELINE_MODE": "cascaded",
+                "VOICE_PIPELINE_MODE": "segmented",
                 "STT_PROVIDER": "deepgram",
                 "STT_API_KEY": "stt-key",
                 "CASCADE_LLM_PROVIDER": "gemini",
@@ -368,7 +368,7 @@ class Phase4ECascadedTests(unittest.TestCase):
     def test_entrypoint_routes_cascaded_mode_and_check_prints_mode(self) -> None:
         settings = load_settings(
             environ={
-                "VOICE_PIPELINE_MODE": "cascaded",
+                "VOICE_PIPELINE_MODE": "segmented",
                 "STT_PROVIDER": "faster_whisper",
                 "CASCADE_LLM_PROVIDER": "openai_compat",
                 "CASCADE_LLM_BASE_URL": "http://127.0.0.1:11434/v1",
@@ -393,7 +393,7 @@ class Phase4ECascadedTests(unittest.TestCase):
         with contextlib.redirect_stdout(buffer):
             self.assertEqual(run_check(settings), 0)
         output = buffer.getvalue()
-        self.assertIn("Voice pipeline mode: cascaded", output)
+        self.assertIn("Voice pipeline mode: segmented", output)
         self.assertIn("stt=faster_whisper, llm=openai_compat, tts=piper", output)
 
     def test_timed_sequence_runner_exact_gaps_and_abort(self) -> None:
@@ -471,7 +471,7 @@ class Phase4ECascadedTests(unittest.TestCase):
     def test_user_aggregator_params_silence_and_smart_turn(self) -> None:
         base_settings = load_settings(
             environ={
-                "VOICE_PIPELINE_MODE": "cascaded",
+                "VOICE_PIPELINE_MODE": "segmented",
                 "STT_PROVIDER": "faster_whisper",
                 "CASCADE_LLM_PROVIDER": "openai_compat",
                 "CASCADE_LLM_BASE_URL": "http://127.0.0.1:11434/v1",
@@ -499,7 +499,7 @@ class Phase4ECascadedTests(unittest.TestCase):
 
         smart_settings = load_settings(
             environ={
-                "VOICE_PIPELINE_MODE": "cascaded",
+                "VOICE_PIPELINE_MODE": "segmented",
                 "STT_PROVIDER": "faster_whisper",
                 "CASCADE_LLM_PROVIDER": "openai_compat",
                 "CASCADE_LLM_BASE_URL": "http://127.0.0.1:11434/v1",
@@ -542,7 +542,7 @@ class Phase4ECascadedTests(unittest.TestCase):
             _FakeAggregatorPair.created_pairs.clear()
             settings = load_settings(
                 environ={
-                    "VOICE_PIPELINE_MODE": "cascaded",
+                    "VOICE_PIPELINE_MODE": "segmented",
                     "STT_PROVIDER": "faster_whisper",
                     "CASCADE_LLM_PROVIDER": "openai_compat",
                     "CASCADE_LLM_BASE_URL": "http://127.0.0.1:11434/v1",

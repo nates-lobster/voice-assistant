@@ -13,6 +13,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import queue
+import threading
 from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -23,6 +25,148 @@ from care_assistant.core.events import SessionState, TranscriptTurn, utc_now_iso
 logger = logging.getLogger(__name__)
 
 ClientActionCallback = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+class WebBridgeState:
+    """Thread-safe live snapshot and SSE fan-out hub for `LocalWebBridgeServer`."""
+
+    def __init__(self, *, app_name: str = "care-assistant", max_turns: int = 40) -> None:
+        self.app_name = app_name
+        self._lock = threading.Lock()
+        self._state: SessionState = SessionState.IDLE
+        self._message: str = ""
+        self._session_id: str | None = None
+        self._notice: str = ""
+        self._scene: str = "idle"
+        self._scene_payload: dict[str, Any] = {}
+        self._visual_prompt: dict[str, Any] | None = None
+        self._recent_turns: deque[dict[str, Any]] = deque(maxlen=max(1, max_turns))
+        self._updated_at: str = utc_now_iso()
+        self._subscribers: set[queue.Queue[str]] = set()
+
+    def subscribe(self) -> queue.Queue[str]:
+        sub: queue.Queue[str] = queue.Queue(maxsize=64)
+        with self._lock:
+            self._subscribers.add(sub)
+        return sub
+
+    def unsubscribe(self, sub: queue.Queue[str]) -> None:
+        with self._lock:
+            self._subscribers.discard(sub)
+
+    def _emit_locked(self, event_name: str, payload: dict[str, Any]) -> None:
+        chunk = f"event: {event_name}\ndata: {json.dumps(payload)}\n\n"
+        for sub in list(self._subscribers):
+            try:
+                sub.put_nowait(chunk)
+            except queue.Full:
+                pass
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "app_name": self.app_name,
+                "state": self._state.value,
+                "message": self._message,
+                "session_id": self._session_id,
+                "notice": self._notice,
+                "scene": self._scene,
+                "scene_payload": dict(self._scene_payload),
+                "visual_prompt": dict(self._visual_prompt) if self._visual_prompt is not None else None,
+                "recent_turns": list(self._recent_turns),
+                "updated_at": self._updated_at,
+            }
+
+    def update_status(
+        self,
+        state: SessionState,
+        message: str = "",
+        *,
+        session_id: str | None = None,
+    ) -> None:
+        with self._lock:
+            self._state = state
+            self._message = message
+            if session_id is not None:
+                self._session_id = session_id
+            if state in {SessionState.IDLE, SessionState.ENDED} and self._scene == "active":
+                self._scene = "idle"
+                self._scene_payload = {}
+            elif state not in {SessionState.IDLE, SessionState.ENDED} and self._scene == "idle":
+                self._scene = "active"
+            self._updated_at = utc_now_iso()
+            self._emit_locked(
+                "status",
+                {
+                    "state": self._state.value,
+                    "message": self._message,
+                    "session_id": self._session_id,
+                    "updated_at": self._updated_at,
+                },
+            )
+
+    def append_turn(self, turn: TranscriptTurn) -> None:
+        entry = {
+            "session_id": turn.session_id,
+            "role": turn.role,
+            "text": turn.text,
+            "timestamp": turn.timestamp,
+        }
+        with self._lock:
+            self._session_id = turn.session_id
+            self._recent_turns.append(entry)
+            self._updated_at = utc_now_iso()
+            self._emit_locked("transcript", entry)
+
+    def set_notice(self, message: str) -> None:
+        with self._lock:
+            self._notice = message
+            self._updated_at = utc_now_iso()
+            self._emit_locked(
+                "notice",
+                {
+                    "message": self._notice,
+                    "updated_at": self._updated_at,
+                },
+            )
+
+    def set_scene(self, scene: str, payload: dict[str, Any] | None = None) -> None:
+        with self._lock:
+            self._scene = scene
+            self._scene_payload = dict(payload or {})
+            self._updated_at = utc_now_iso()
+            self._emit_locked(
+                "scene",
+                {
+                    "scene": self._scene,
+                    "scene_payload": dict(self._scene_payload),
+                    "updated_at": self._updated_at,
+                },
+            )
+
+    def set_visual_prompt(self, visual_prompt: dict[str, Any] | None) -> None:
+        with self._lock:
+            self._visual_prompt = dict(visual_prompt) if visual_prompt is not None else None
+            self._updated_at = utc_now_iso()
+            self._emit_locked(
+                "visual_prompt",
+                {
+                    "visual_prompt": dict(self._visual_prompt) if self._visual_prompt is not None else None,
+                    "updated_at": self._updated_at,
+                },
+            )
+
+    def notify_data_updated(self, scope: str = "all") -> None:
+        with self._lock:
+            self._updated_at = utc_now_iso()
+            self._emit_locked(
+                "data_updated",
+                {
+                    "scope": scope,
+                    "updated_at": self._updated_at,
+                },
+            )
+
 
 _RESERVED_SCENES = frozenset(
     {
@@ -38,260 +182,857 @@ _RESERVED_SCENES = frozenset(
 
 def _default_kiosk_html(app_name: str) -> str:
     safe_name = app_name.replace("<", "&lt;").replace(">", "&gt;")
-    return f"""<!doctype html>
+    template = r"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{safe_name}</title>
+  <title>__APP_NAME__</title>
   <style>
-    :root {{
-      --bg: #0f172a;
-      --card: #1e293b;
+    :root {
+      --bg: #0b1120;
+      --glass: rgba(30, 41, 59, 0.65);
+      --glass-border: rgba(255, 255, 255, 0.12);
+      --glass-hover: rgba(51, 65, 85, 0.78);
       --text: #f8fafc;
       --muted: #94a3b8;
-      --accent: #38bdf8;
-      --listen: #34d399;
-      --think: #fbbf24;
-      --speak: #60a5fa;
-    }}
-    * {{ box-sizing: border-box; }}
-    body {{
+      --glow: rgba(100, 116, 139, 0.14);
+    }
+    * { box-sizing: border-box; }
+    body {
       margin: 0;
       min-height: 100vh;
       display: flex;
       flex-direction: column;
       align-items: center;
-      justify-content: center;
-      background: var(--bg);
+      justify-content: space-between;
+      background-color: var(--bg);
+      background-image: radial-gradient(circle at 50% 48%, var(--glow), transparent 58%);
       color: var(--text);
       font-family: system-ui, -apple-system, sans-serif;
-      padding: 2rem;
+      padding: 1.25rem 1rem;
       text-align: center;
-    }}
-    .clock {{ font-size: clamp(3.5rem, 11vw, 7.5rem); font-weight: 600; letter-spacing: 0.02em; }}
-    .date {{ font-size: clamp(1.3rem, 3vw, 2rem); color: var(--muted); margin-top: 0.25rem; }}
-    .orb {{
-      width: 180px;
-      height: 180px;
-      border-radius: 50%;
-      margin: 2rem auto 1.25rem;
-      background: radial-gradient(circle at 35% 35%, #e0f2fe, var(--accent));
-      box-shadow: 0 0 60px rgba(56, 189, 248, 0.35);
-      transition: transform 0.5s ease, background 0.5s ease, box-shadow 0.5s ease;
-    }}
-    .orb.listening {{ background: radial-gradient(circle at 35% 35%, #d1fae5, var(--listen)); animation: breathe 3s ease-in-out infinite; }}
-    .orb.hearing {{ background: radial-gradient(circle at 35% 35%, #d1fae5, var(--listen)); transform: scale(1.08); }}
-    .orb.processing {{ background: radial-gradient(circle at 35% 35%, #fef3c7, var(--think)); animation: breathe 1.6s ease-in-out infinite; }}
-    .orb.responding {{ background: radial-gradient(circle at 35% 35%, #dbeafe, var(--speak)); animation: pulse 1.1s ease-in-out infinite; }}
-    .orb.paused {{ opacity: 0.45; }}
-    @keyframes breathe {{ 0%, 100% {{ transform: scale(0.96); }} 50% {{ transform: scale(1.05); }} }}
-    @keyframes pulse {{ 0%, 100% {{ transform: scale(0.98); }} 50% {{ transform: scale(1.12); }} }}
-    .status {{ font-size: clamp(1.4rem, 3.2vw, 2.2rem); font-weight: 500; }}
-    .caption {{
-      margin-top: 1.5rem;
-      max-width: 720px;
-      padding: 1rem 1.5rem;
-      border-radius: 1rem;
-      background: var(--card);
-      font-size: clamp(1.2rem, 2.6vw, 1.7rem);
-      line-height: 1.45;
-      color: var(--text);
-    }}
-    .choices {{
+      overflow-x: hidden;
+      transition: background-image 0.5s ease;
+    }
+    .view {
+      width: 100%;
+      max-width: 780px;
+      margin: auto 0;
       display: flex;
-      flex-wrap: wrap;
-      gap: 1rem;
+      flex-direction: column;
+      align-items: center;
       justify-content: center;
-      margin-top: 2rem;
-      max-width: 760px;
-    }}
-    .choice-btn {{
-      min-width: 180px;
-      padding: 1.25rem 2rem;
-      font-size: 1.4rem;
+    }
+    .clock {
+      font-size: clamp(2.75rem, 11vw, 6.25rem);
       font-weight: 600;
-      border: 2px solid var(--accent);
-      border-radius: 1rem;
-      background: var(--card);
-      color: var(--text);
+      letter-spacing: 0.015em;
+      line-height: 1.02;
+      font-variant-numeric: tabular-nums;
+      color: rgba(248, 250, 252, 0.95);
+    }
+    .date {
+      font-size: clamp(1rem, 3vw, 1.5rem);
+      color: var(--muted);
+      margin-top: 0.35rem;
+    }
+    .weather {
+      margin-top: 0.35rem;
+      color: rgba(148, 163, 184, 0.9);
+      font-size: 0.95rem;
+    }
+    .mascot {
+      display: block;
+      margin: 0.75rem auto 0.25rem;
+      border-radius: 9999px;
       cursor: pointer;
-    }}
-    .choice-btn:active {{ transform: scale(0.97); }}
-    .tap-btn {{
-      margin-top: 2.5rem;
-      min-width: 280px;
-      min-height: 110px;
-      padding: 1.5rem 2.5rem;
-      font-size: clamp(1.8rem, 4vw, 2.6rem);
-      font-weight: 600;
-      border: 2px solid var(--accent);
-      border-radius: 1.5rem;
-      background: var(--card);
-      color: var(--text);
-      cursor: pointer;
-      box-shadow: 0 0 40px rgba(56, 189, 248, 0.18);
-    }}
-    .tap-btn:active {{ transform: scale(0.98); }}
-    .controls {{
-      display: flex;
-      flex-wrap: wrap;
-      gap: 1rem;
-      justify-content: center;
-      margin-top: 1.75rem;
-    }}
-    .control-btn {{
-      min-width: 110px;
-      padding: 0.85rem 1.5rem;
-      font-size: 1.1rem;
+      touch-action: none;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+      outline: none;
+    }
+    .mascot:focus-visible { outline: 2px solid rgba(125, 211, 252, 0.75); outline-offset: 4px; }
+    .tap-hint {
+      margin-top: 0.25rem;
+      padding: 0.35rem 0.75rem;
+      border: 0;
+      background: transparent;
+      color: rgba(148, 163, 184, 0.85);
+      font-size: 0.82rem;
       font-weight: 500;
-      border: 1px solid var(--muted);
-      border-radius: 0.9rem;
-      background: var(--card);
-      color: var(--text);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
       cursor: pointer;
-      opacity: 0.85;
-    }}
-    .control-btn:active {{ transform: scale(0.97); }}
-    .muted-note {{ margin-top: 1rem; color: var(--muted); font-size: 1rem; }}
-    .hidden {{ display: none !important; }}
+    }
+    .tap-hint:hover { color: #e2e8f0; }
+    .status {
+      margin-top: 0.25rem;
+      font-size: clamp(1.25rem, 3.4vw, 2rem);
+      font-weight: 500;
+      color: rgba(248, 250, 252, 0.95);
+    }
+    .caption {
+      margin-top: 1rem;
+      max-width: 640px;
+      width: 100%;
+      padding: 0.9rem 1.35rem;
+      border-radius: 1rem;
+      background: rgba(15, 23, 42, 0.6);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      backdrop-filter: blur(12px);
+      font-size: clamp(1.02rem, 2.4vw, 1.35rem);
+      line-height: 1.5;
+      color: #e2e8f0;
+    }
+    .choices {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      justify-content: center;
+      margin-top: 1.35rem;
+      width: 100%;
+      max-width: 660px;
+    }
+    .glass-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      border-radius: 1rem;
+      border: 1px solid var(--glass-border);
+      background: var(--glass);
+      color: #f1f5f9;
+      backdrop-filter: blur(12px);
+      box-shadow: 0 8px 28px rgba(2, 6, 23, 0.32);
+      cursor: pointer;
+      transition: transform 0.14s ease, background 0.15s ease, border-color 0.15s ease;
+    }
+    .glass-btn:hover { background: var(--glass-hover); border-color: rgba(255, 255, 255, 0.25); }
+    .glass-btn:active { transform: scale(0.96); }
+    .choice-btn {
+      flex: 1 1 150px;
+      max-width: 260px;
+      min-height: 58px;
+      padding: 0.9rem 1.5rem;
+      font-size: 1.15rem;
+      font-weight: 500;
+    }
+    .choice-btn:hover { border-color: rgba(110, 231, 183, 0.45); }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      justify-content: center;
+      margin-top: 1.5rem;
+    }
+    .control-btn {
+      min-width: 120px;
+      min-height: 48px;
+      padding: 0.65rem 1.25rem;
+      font-size: 0.98rem;
+      font-weight: 500;
+    }
+    .muted-note { margin-top: 0.75rem; color: var(--muted); font-size: 0.9rem; }
+    .hidden { display: none !important; }
+    @media (min-width: 640px) { body { padding: 1.75rem 2rem; } }
   </style>
 </head>
 <body>
-  <div id="idle-view">
-    <div id="clock" class="clock">--:--</div>
-    <div id="date" class="date"></div>
-    <div id="weather" class="muted-note"></div>
-    <button id="tap-to-talk" class="tap-btn" type="button">Tap to Talk</button>
-  </div>
-  <div id="active-view" class="hidden">
-    <div id="orb" class="orb"></div>
-    <div id="status" class="status">Listening...</div>
-    <div id="caption" class="caption hidden"></div>
-    <div id="choices" class="choices hidden"></div>
-    <div id="controls" class="controls hidden">
-      <button id="pause-btn" class="control-btn" type="button">Pause</button>
-      <button id="end-btn" class="control-btn" type="button">End</button>
+  <div class="view">
+    <div id="idle-header">
+      <div id="clock" class="clock">--:--</div>
+      <div id="date" class="date"></div>
+      <div id="weather" class="weather hidden"></div>
+    </div>
+    <canvas id="mascot" class="mascot" tabindex="0" role="button" aria-label="Tap to Talk"></canvas>
+    <button id="tap-to-talk" class="tap-hint" type="button">Tap to Talk</button>
+    <div id="active-body" class="hidden" style="width:100%;display:flex;flex-direction:column;align-items:center;">
+      <div id="status" class="status">Listening…</div>
+      <div id="caption" class="caption hidden"></div>
+      <div id="choices" class="choices hidden"></div>
+      <div id="controls" class="controls hidden">
+        <button id="pause-btn" class="glass-btn control-btn" type="button">Pause</button>
+        <button id="end-btn" class="glass-btn control-btn" type="button">End</button>
+      </div>
     </div>
   </div>
   <div id="notice" class="muted-note hidden"></div>
   <script>
     const el = (id) => document.getElementById(id);
-    function tickClock() {{
+
+    function tickClock() {
       const now = new Date();
-      el('clock').textContent = now.toLocaleTimeString([], {{ hour: 'numeric', minute: '2-digit' }});
-      el('date').textContent = now.toLocaleDateString([], {{ weekday: 'long', month: 'long', day: 'numeric' }});
-    }}
-    tickClock(); setInterval(tickClock, 15000);
+      el('clock').textContent = now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      el('date').textContent = now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' });
+    }
+    tickClock();
+    setInterval(tickClock, 15000);
 
-    let lastState = 'idle';
-    el('tap-to-talk').onclick = () => sendAction({{ type: 'start_session' }});
-    el('pause-btn').onclick = () => sendAction({{ type: 'pause_audio', paused: lastState !== 'paused' }});
-    el('end-btn').onclick = () => sendAction({{ type: 'end_session' }});
+    // Decoupled color layer: any animation/state can render in any theme without modifying motion math.
+    const COLOR_THEMES = {
+      ocean: { bodyLight: [147, 197, 253], bodyMid: [59, 130, 246], bodyDeep: [30, 58, 138], glow: [96, 165, 250], feature: 'rgba(255, 255, 255, 0.98)', ambientGlow: 'rgba(96, 165, 250, 0.22)' },
+      sage: { bodyLight: [110, 231, 183], bodyMid: [16, 185, 129], bodyDeep: [6, 78, 59], glow: [52, 211, 153], feature: 'rgba(248, 250, 252, 0.96)', ambientGlow: 'rgba(52, 211, 153, 0.19)' },
+      amber: { bodyLight: [253, 230, 138], bodyMid: [245, 158, 11], bodyDeep: [120, 53, 15], glow: [251, 191, 36], feature: 'rgba(255, 251, 235, 0.98)', ambientGlow: 'rgba(251, 191, 36, 0.20)' },
+      lavender: { bodyLight: [216, 180, 254], bodyMid: [139, 92, 246], bodyDeep: [76, 29, 149], glow: [167, 139, 250], feature: 'rgba(250, 245, 255, 0.98)', ambientGlow: 'rgba(167, 139, 250, 0.22)' },
+      coral: { bodyLight: [253, 186, 166], bodyMid: [244, 114, 102], bodyDeep: [136, 40, 52], glow: [251, 146, 134], feature: 'rgba(255, 247, 245, 0.98)', ambientGlow: 'rgba(251, 146, 134, 0.22)' },
+      slate: { bodyLight: [148, 163, 184], bodyMid: [71, 85, 105], bodyDeep: [30, 41, 59], glow: [100, 116, 139], feature: 'rgba(226, 232, 240, 0.88)', ambientGlow: 'rgba(100, 116, 139, 0.14)' },
+    };
 
-    async function sendAction(payload) {{
-      try {{
-        await fetch('/api/action', {{
-          method: 'POST',
-          headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify(payload),
-        }});
-      }} catch (err) {{
-        console.warn('Action failed', err);
-      }}
-    }}
+    const STATE_PALETTES = {
+      idle: { bodyLight: [120, 138, 164], bodyMid: [58, 74, 96], bodyDeep: [30, 41, 59], glow: [100, 116, 139], feature: 'rgba(226, 232, 240, 0.8)', ambientGlow: 'rgba(100, 116, 139, 0.14)' },
+      connecting: { bodyLight: [125, 211, 252], bodyMid: [14, 165, 233], bodyDeep: [12, 74, 110], glow: [56, 189, 248], feature: 'rgba(248, 250, 252, 0.98)', ambientGlow: 'rgba(56, 189, 248, 0.20)' },
+      listening: COLOR_THEMES.sage,
+      hearing: { bodyLight: [94, 234, 212], bodyMid: [20, 184, 166], bodyDeep: [17, 94, 89], glow: [45, 212, 191], feature: 'rgba(255, 255, 255, 0.98)', ambientGlow: 'rgba(45, 212, 191, 0.22)' },
+      processing: COLOR_THEMES.amber,
+      responding: COLOR_THEMES.ocean,
+      paused: COLOR_THEMES.slate,
+      ended: { bodyLight: [148, 197, 204], bodyMid: [51, 92, 103], bodyDeep: [23, 37, 54], glow: [100, 149, 163], feature: 'rgba(241, 245, 249, 0.94)', ambientGlow: 'rgba(100, 149, 163, 0.16)' },
+    };
 
-    function render(s) {{
+    function resolvePalette(state, colorTheme) {
+      if (colorTheme && typeof colorTheme === 'object') return colorTheme;
+      if (colorTheme && colorTheme !== 'auto' && COLOR_THEMES[colorTheme]) return COLOR_THEMES[colorTheme];
+      return STATE_PALETTES[state] || STATE_PALETTES.idle;
+    }
+
+    const ANIMATION_VARIANTS = {
+      idle: [
+        { id: 'deep_breath', durationS: 9 },
+        { id: 'dream_twitch', durationS: 7 },
+        { id: 'cozy_sigh', durationS: 8 },
+      ],
+      connecting: [
+        { id: 'wake_leap', durationS: 4.5 },
+        { id: 'stretch_pop', durationS: 4.5 },
+      ],
+      listening: [
+        { id: 'attentive_bob', durationS: 7 },
+        { id: 'curious_look', durationS: 6.5 },
+        { id: 'eager_lean', durationS: 6 },
+      ],
+      hearing: [
+        { id: 'perk_up', durationS: 4.5 },
+        { id: 'round_wonder', durationS: 4.5 },
+        { id: 'happy_nod', durationS: 4.5 },
+      ],
+      processing: [
+        { id: 'sky_ponder', durationS: 6 },
+        { id: 'side_scan', durationS: 5.5 },
+        { id: 'idea_bounce', durationS: 5 },
+      ],
+      responding: [
+        { id: 'lively_chat', durationS: 6.5 },
+        { id: 'warm_story', durationS: 7 },
+        { id: 'excited_hop', durationS: 5.5 },
+      ],
+      paused: [
+        { id: 'resting_settle', durationS: 8 },
+        { id: 'sleepy_droop', durationS: 7 },
+      ],
+      ended: [
+        { id: 'warm_crescent', durationS: 6 },
+        { id: 'cozy_bow', durationS: 6 },
+      ],
+    };
+
+    function createBasePose() {
+      return {
+        scaleX: 1.0, scaleY: 1.0, flatBottom: 0.36, leanX: 0,
+        eyeWL: 0.175, eyeHL: 0.34, eyeWR: 0.175, eyeHR: 0.34,
+        eyeCurveL: 0, eyeCurveR: 0, eyeOpenL: 1, eyeOpenR: 1,
+        eyeTiltL: 0, eyeTiltR: 0, eyeSpread: 0.36, faceY: -0.07,
+        mouthW: 0.17, mouthH: 0.06, mouthCurve: 0.45, mouthFill: 0,
+        mouthX: 0, mouthY: 0.29, mouthTilt: 0,
+        wobbleAmp: 0.008, wobbleFreq: 2.2,
+        sleepZAlpha: 0, thinkDotsAlpha: 0, sparkAlpha: 0,
+      };
+    }
+
+    const lerp = (a, b, t) => a + (b - a) * t;
+    const lerpRgb = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+    const rgbStr = (c, a = 1) => `rgba(${Math.round(c[0])}, ${Math.round(c[1])}, ${Math.round(c[2])}, ${a})`;
+
+    function sampleStatePose(state, variantIndex, t, reducedMotion) {
+      const variants = ANIMATION_VARIANTS[state] || ANIMATION_VARIANTS.idle;
+      const v = variants[Math.abs(variantIndex) % variants.length];
+      const p = createBasePose();
+      const s = (freq, phase = 0) => (reducedMotion ? 0 : Math.sin(t * freq + phase));
+      const c = (freq, phase = 0) => (reducedMotion ? 1 : Math.cos(t * freq + phase));
+
+      if (state === 'idle') {
+        const br = s(1.18);
+        p.scaleX = 1.25 - br * 0.055; p.scaleY = 0.67 + br * 0.075; p.flatBottom = 0.96;
+        p.eyeWL = 0.27; p.eyeWR = 0.27; p.eyeHL = 0.04; p.eyeHR = 0.04;
+        p.eyeCurveL = 0.95; p.eyeCurveR = 0.95; p.eyeOpenL = 0; p.eyeOpenR = 0;
+        p.faceY = -0.02; p.mouthW = 0.065 + (br + 1) * 0.018; p.mouthH = 0.042 + (br + 1) * 0.02;
+        p.mouthFill = 1; p.mouthCurve = 0; p.mouthY = 0.22;
+        p.wobbleAmp = 0.005; p.wobbleFreq = 1.1; p.sleepZAlpha = reducedMotion ? 0 : 1;
+        if (v.id === 'dream_twitch') {
+          const twitch = Math.max(0, s(3.8, 0.7)) * Math.max(0, s(0.65));
+          p.leanX = twitch * 0.07; p.eyeCurveL = 0.95 - twitch * 0.45; p.mouthCurve = twitch * 0.45;
+        } else if (v.id === 'cozy_sigh') {
+          const sigh = s(0.85);
+          p.scaleX = 1.28 - sigh * 0.08; p.scaleY = 0.64 + sigh * 0.1; p.mouthH = 0.055 + Math.max(0, sigh) * 0.045;
+        }
+        return p;
+      }
+      if (state === 'connecting') {
+        const bounce = s(4.2);
+        p.scaleX = 0.96 + bounce * 0.045; p.scaleY = 1.05 - bounce * 0.045; p.flatBottom = 0.2;
+        p.eyeWL = 0.24; p.eyeWR = 0.24; p.eyeHL = 0.36; p.eyeHR = 0.36;
+        p.mouthW = 0.15; p.mouthH = 0.1; p.mouthFill = 0.55; p.mouthCurve = 0.65;
+        p.wobbleAmp = 0.015; p.wobbleFreq = 4.6; p.sparkAlpha = reducedMotion ? 0 : 0.75;
+        if (v.id === 'stretch_pop') { p.scaleX = 0.92; p.scaleY = 1.12; p.eyeWL = 0.28; p.eyeWR = 0.28; p.eyeHL = 0.3; p.eyeHR = 0.3; }
+        return p;
+      }
+      if (state === 'listening') {
+        const br = s(2.1);
+        p.scaleX = 1.02 - br * 0.03; p.scaleY = 0.98 + br * 0.038; p.flatBottom = 0.32;
+        p.eyeWL = 0.19; p.eyeWR = 0.19; p.eyeHL = 0.35; p.eyeHR = 0.35;
+        p.mouthW = 0.18; p.mouthCurve = 0.55; p.mouthFill = 0; p.wobbleAmp = 0.009; p.wobbleFreq = 2.4;
+        if (v.id === 'curious_look') {
+          const tilt = s(1.4) * 0.09;
+          p.leanX = tilt; p.eyeTiltL = tilt * 0.8; p.eyeTiltR = tilt * 0.8;
+          p.eyeWL = 0.23; p.eyeWR = 0.2; p.eyeHL = 0.32; p.eyeHR = 0.37;
+        } else if (v.id === 'eager_lean') {
+          p.scaleX = 1.05; p.scaleY = 0.97 + br * 0.04;
+          p.eyeWL = 0.24; p.eyeWR = 0.24; p.eyeHL = 0.32; p.eyeHR = 0.32; p.mouthCurve = 0.78;
+        }
+        return p;
+      }
+      if (state === 'hearing') {
+        const perk = s(5.0);
+        p.scaleX = 1.03 - perk * 0.035; p.scaleY = 0.98 + perk * 0.045; p.flatBottom = 0.22;
+        p.eyeWL = 0.28; p.eyeWR = 0.28; p.eyeHL = 0.34; p.eyeHR = 0.34;
+        p.eyeTiltL = -0.06; p.eyeTiltR = 0.06;
+        p.mouthW = 0.22; p.mouthCurve = 0.92; p.mouthFill = 0;
+        p.wobbleAmp = 0.014; p.wobbleFreq = 4.9; p.sparkAlpha = reducedMotion ? 0 : 0.6;
+        if (v.id === 'round_wonder') {
+          p.eyeWL = 0.32; p.eyeWR = 0.32; p.eyeHL = 0.32; p.eyeHR = 0.32;
+          p.mouthW = 0.11; p.mouthH = 0.11; p.mouthFill = 0.9; p.mouthCurve = 0.2;
+        } else if (v.id === 'happy_nod') {
+          p.leanX = s(2.8) * 0.065; p.eyeCurveL = -0.22; p.eyeCurveR = -0.22;
+        }
+        return p;
+      }
+      if (state === 'processing') {
+        const tp = s(3.2);
+        p.scaleX = 1.03 + tp * 0.05; p.scaleY = 0.97 - tp * 0.045; p.flatBottom = 0.28;
+        p.eyeWL = 0.21; p.eyeWR = 0.25; p.eyeHL = 0.24; p.eyeHR = 0.36;
+        p.eyeTiltL = 0.14; p.eyeTiltR = -0.06;
+        p.mouthW = 0.13; p.mouthH = 0.058; p.mouthFill = 0.85; p.mouthX = s(1.1) * 0.08; p.mouthTilt = -0.1;
+        p.wobbleAmp = 0.017; p.wobbleFreq = 3.5; p.thinkDotsAlpha = reducedMotion ? 0 : 1;
+        if (v.id === 'side_scan') {
+          p.leanX = s(2.0) * 0.095; p.eyeWL = 0.23; p.eyeWR = 0.23; p.eyeHL = 0.25; p.eyeHR = 0.25;
+        } else if (v.id === 'idea_bounce') {
+          const pop = Math.max(0, c(3.6));
+          p.eyeWL = 0.26 + pop * 0.05; p.eyeWR = 0.26 + pop * 0.05;
+          p.eyeHL = 0.28 + pop * 0.04; p.eyeHR = 0.28 + pop * 0.04; p.sparkAlpha = pop * 0.85;
+        }
+        return p;
+      }
+      if (state === 'responding') {
+        const syllA = Math.max(0, Math.sin(t * 10.6)), syllB = Math.max(0, Math.sin(t * 6.1 + 1.1));
+        const env = 0.48 + 0.52 * Math.sin(t * 2.6);
+        const talk = reducedMotion ? 0.55 : Math.min(1, (syllA * 0.7 + syllB * 0.52) * env);
+        p.scaleX = 0.96 - talk * 0.045; p.scaleY = 1.04 + talk * 0.07; p.flatBottom = 0.16; p.leanX = s(2.3) * 0.06;
+        p.eyeWL = 0.22 + (1 - talk) * 0.04; p.eyeWR = 0.22 + (1 - talk) * 0.04;
+        p.eyeHL = 0.32 - talk * 0.05; p.eyeHR = 0.32 - talk * 0.05;
+        p.mouthW = 0.18 + talk * 0.15; p.mouthH = 0.06 + talk * 0.16; p.mouthFill = 1; p.mouthCurve = 0.35; p.mouthY = 0.28;
+        p.wobbleAmp = 0.016; p.wobbleFreq = 7.4;
+        if (v.id === 'warm_story') { p.eyeCurveL = -0.2; p.eyeCurveR = -0.2; p.leanX = s(1.6) * 0.075; }
+        else if (v.id === 'excited_hop') {
+          p.eyeWL = 0.29; p.eyeWR = 0.29; p.eyeHL = 0.3; p.eyeHR = 0.3;
+          p.sparkAlpha = reducedMotion ? 0 : 0.45 + talk * 0.45;
+        }
+        return p;
+      }
+      if (state === 'paused') {
+        const br = s(1.3);
+        p.scaleX = 1.12 - br * 0.025; p.scaleY = 0.82 + br * 0.03; p.flatBottom = 0.72;
+        p.eyeWL = 0.2; p.eyeWR = 0.2; p.eyeHL = 0.13; p.eyeHR = 0.13;
+        p.eyeCurveL = 0.22; p.eyeCurveR = 0.22;
+        p.mouthW = 0.14; p.mouthH = 0.042; p.mouthFill = 0.8; p.mouthCurve = 0;
+        p.wobbleAmp = 0.004; p.wobbleFreq = 1.2;
+        if (v.id === 'sleepy_droop') {
+          p.eyeCurveL = 0.55; p.eyeCurveR = 0.55; p.eyeOpenL = 0.45; p.eyeOpenR = 0.45; p.flatBottom = 0.82;
+        }
+        return p;
+      }
+      const sway = s(1.8);
+      p.scaleX = 1.06 - sway * 0.025; p.scaleY = 0.93 + sway * 0.03; p.flatBottom = 0.46; p.leanX = sway * 0.06;
+      p.eyeWL = 0.26; p.eyeWR = 0.26; p.eyeHL = 0.05; p.eyeHR = 0.05;
+      p.eyeCurveL = -0.95; p.eyeCurveR = -0.95; p.eyeOpenL = 0; p.eyeOpenR = 0;
+      p.mouthW = 0.2; p.mouthCurve = 0.85; p.mouthFill = 0; p.sparkAlpha = reducedMotion ? 0 : 0.45;
+      if (v.id === 'cozy_bow') { p.scaleX = 1.12; p.scaleY = 0.87; p.faceY = 0.02; }
+      return p;
+    }
+
+    function easePoseToward(cur, tgt, dt, reducedMotion) {
+      const slow = reducedMotion ? 1 : Math.min(1, dt * 4.8);
+      const med = reducedMotion ? 1 : Math.min(1, dt * 7.0);
+      const fast = reducedMotion ? 1 : Math.min(1, dt * 13.0);
+      cur.scaleX = lerp(cur.scaleX, tgt.scaleX, slow); cur.scaleY = lerp(cur.scaleY, tgt.scaleY, slow);
+      cur.flatBottom = lerp(cur.flatBottom, tgt.flatBottom, slow); cur.leanX = lerp(cur.leanX, tgt.leanX, med);
+      cur.eyeWL = lerp(cur.eyeWL, tgt.eyeWL, med); cur.eyeHL = lerp(cur.eyeHL, tgt.eyeHL, med);
+      cur.eyeWR = lerp(cur.eyeWR, tgt.eyeWR, med); cur.eyeHR = lerp(cur.eyeHR, tgt.eyeHR, med);
+      cur.eyeCurveL = lerp(cur.eyeCurveL, tgt.eyeCurveL, med); cur.eyeCurveR = lerp(cur.eyeCurveR, tgt.eyeCurveR, med);
+      cur.eyeOpenL = lerp(cur.eyeOpenL, tgt.eyeOpenL, fast); cur.eyeOpenR = lerp(cur.eyeOpenR, tgt.eyeOpenR, fast);
+      cur.eyeTiltL = lerp(cur.eyeTiltL, tgt.eyeTiltL, med); cur.eyeTiltR = lerp(cur.eyeTiltR, tgt.eyeTiltR, med);
+      cur.eyeSpread = lerp(cur.eyeSpread, tgt.eyeSpread, med); cur.faceY = lerp(cur.faceY, tgt.faceY, med);
+      cur.mouthW = lerp(cur.mouthW, tgt.mouthW, fast); cur.mouthH = lerp(cur.mouthH, tgt.mouthH, fast);
+      cur.mouthCurve = lerp(cur.mouthCurve, tgt.mouthCurve, med); cur.mouthFill = lerp(cur.mouthFill, tgt.mouthFill, fast);
+      cur.mouthX = lerp(cur.mouthX, tgt.mouthX, med); cur.mouthY = lerp(cur.mouthY, tgt.mouthY, med); cur.mouthTilt = lerp(cur.mouthTilt, tgt.mouthTilt, med);
+      cur.wobbleAmp = lerp(cur.wobbleAmp, tgt.wobbleAmp, slow); cur.wobbleFreq = lerp(cur.wobbleFreq, tgt.wobbleFreq, slow);
+      cur.sleepZAlpha = lerp(cur.sleepZAlpha, tgt.sleepZAlpha, slow);
+      cur.thinkDotsAlpha = lerp(cur.thinkDotsAlpha, tgt.thinkDotsAlpha, slow);
+      cur.sparkAlpha = lerp(cur.sparkAlpha, tgt.sparkAlpha, slow);
+    }
+
+    function drawMorphEye(ctx, x, y, w, h, curve, open, tilt) {
+      ctx.save(); ctx.translate(x, y); if (tilt) ctx.rotate(tilt);
+      const co = Math.max(0, Math.min(1, open)), halfW = Math.max(2, w / 2), halfH = Math.max(2, h / 2);
+      const arcW = Math.max(0, Math.min(1, 1 - co)), fillW = Math.max(0, Math.min(1, co * 1.15));
+      if (fillW > 0.04) {
+        const effH = Math.max(w * 0.16, h * co), rx = halfW, ry = Math.max(1.5, effH / 2), r = Math.min(rx, ry);
+        ctx.globalAlpha *= Math.min(1, fillW);
+        ctx.beginPath();
+        ctx.moveTo(-rx + r, -ry); ctx.lineTo(rx - r, -ry);
+        ctx.quadraticCurveTo(rx, -ry, rx, -ry + r); ctx.lineTo(rx, ry - r);
+        ctx.quadraticCurveTo(rx, ry, rx - r, ry); ctx.lineTo(-rx + r, ry);
+        ctx.quadraticCurveTo(-rx, ry, -rx, ry - r); ctx.lineTo(-rx, -ry + r);
+        ctx.quadraticCurveTo(-rx, -ry, -rx + r, -ry);
+        ctx.closePath(); ctx.fill();
+      }
+      if (arcW > 0.04) {
+        const strokeW = Math.max(3, Math.min(halfW * 0.62, halfH * 0.65 + 4)), bow = curve * halfW * 0.72;
+        ctx.globalAlpha = 1; ctx.lineWidth = strokeW; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(-halfW, -bow * 0.25); ctx.quadraticCurveTo(0, bow * 0.95, halfW, -bow * 0.25); ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function drawMorphMouth(ctx, x, y, w, h, curve, fillAmt, tilt) {
+      ctx.save(); ctx.translate(x, y); if (tilt) ctx.rotate(tilt);
+      const halfW = Math.max(2, w / 2), f = Math.max(0, Math.min(1, fillAmt));
+      if (f > 0.08) {
+        const effH = Math.max(2, h * f), rx = halfW, ry = effH / 2, r = Math.min(rx, ry);
+        ctx.save(); ctx.globalAlpha *= f;
+        ctx.beginPath();
+        ctx.moveTo(-rx + r, -ry); ctx.lineTo(rx - r, -ry);
+        ctx.quadraticCurveTo(rx, -ry, rx, -ry + r); ctx.lineTo(rx, ry - r);
+        ctx.quadraticCurveTo(rx, ry, rx - r, ry); ctx.lineTo(-rx + r, ry);
+        ctx.quadraticCurveTo(-rx, ry, -rx, ry - r); ctx.lineTo(-rx, -ry + r);
+        ctx.quadraticCurveTo(-rx, -ry, -rx + r, -ry);
+        ctx.closePath(); ctx.fill(); ctx.restore();
+      }
+      if (1 - f > 0.08) {
+        ctx.save(); ctx.globalAlpha *= (1 - f); ctx.lineWidth = Math.max(2.6, w * 0.19); ctx.lineCap = 'round';
+        const bow = curve * halfW * 0.65;
+        ctx.beginPath(); ctx.moveTo(-halfW, -bow * 0.2); ctx.quadraticCurveTo(0, bow, halfW, -bow * 0.2); ctx.stroke(); ctx.restore();
+      }
+      ctx.restore();
+    }
+
+    function computeSize(isIdle) {
+      const vw = window.innerWidth, vh = window.innerHeight;
+      if (vw < 640) return Math.round(Math.max(228, Math.min(vw * 0.78, vh * (isIdle ? 0.44 : 0.48), isIdle ? 320 : 344)));
+      return Math.round(Math.max(264, Math.min(vw * 0.38, vh * 0.44, isIdle ? 320 : 344)));
+    }
+
+    function createJellyMascot(canvas, initialState, onTap) {
+      const ctx = canvas.getContext('2d');
+      const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      let state = initialState || 'idle';
+      let scene = state === 'idle' ? 'idle' : 'active';
+      let colorTheme = 'auto';
+      let prevState = state;
+      let size = computeSize(state === 'idle' && scene === 'idle');
+
+      const applySize = () => {
+        size = computeSize(scene === 'idle' && (state === 'idle' || state === 'ended'));
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.round(size * dpr);
+        canvas.height = Math.round(size * dpr);
+        canvas.style.width = size + 'px';
+        canvas.style.height = size + 'px';
+      };
+      applySize();
+      window.addEventListener('resize', applySize);
+
+      const N = 28;
+      const disp = new Float32Array(N);
+      const vel = new Float32Array(N);
+      const impulses = [];
+      const ptr = { x: 0, y: 0, active: false };
+
+      const initPal = resolvePalette(state, colorTheme);
+      let curLight = initPal.bodyLight.slice(), curMid = initPal.bodyMid.slice(), curDeep = initPal.bodyDeep.slice(), curGlow = initPal.glow.slice();
+      const pose = createBasePose();
+      Object.assign(pose, sampleStatePose(state, 0, 0, reducedMotion));
+
+      let gazeX = 0, gazeY = 0, targetGazeX = 0, targetGazeY = 0, nextGazeAt = 0.8;
+      let blinkAmount = 0, blinkTimer = 0, nextBlinkAt = 2.0, doubleBlinkPending = false;
+      let autoVariant = 0, nextVariantAt = 6.0, lastObservedState = state;
+      let liftY = 0, liftVy = 0, impactSquash = 0, impactVel = 0, swayX = 0, swayVx = 0, nextHopAt = 0.85;
+      let lastTime = performance.now(), elapsed = 0;
+
+      const zParticles = [{ phase: 0.0, drift: 0 }, { phase: 0.34, drift: 1.4 }, { phase: 0.67, drift: 2.8 }];
+      const sparkParticles = [{ angle: -2.2, phase: 0.0 }, { angle: -1.57, phase: 0.33 }, { angle: -0.95, phase: 0.66 }];
+
+      canvas.addEventListener('pointermove', (e) => {
+        const rect = canvas.getBoundingClientRect();
+        ptr.x = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
+        ptr.y = ((e.clientY - rect.top) / rect.height - 0.5) * 2;
+        ptr.active = true;
+      });
+      canvas.addEventListener('pointerleave', () => { ptr.active = false; });
+      const triggerTap = (dx, dy) => {
+        impulses.push({ angle: Math.atan2(dy, dx), force: -12, hop: state === 'idle' ? 0.65 : 0.45 });
+        if (onTap) onTap();
+      };
+      canvas.addEventListener('pointerdown', (e) => {
+        const rect = canvas.getBoundingClientRect();
+        triggerTap(e.clientX - (rect.left + rect.width / 2), e.clientY - (rect.top + rect.height / 2));
+      });
+      canvas.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); triggerTap(0, -1); }
+      });
+
+      function frame(now) {
+        const dt = Math.min(0.045, Math.max(0.001, (now - lastTime) / 1000));
+        lastTime = now;
+        if (!reducedMotion) elapsed += dt;
+
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const baseR = size * 0.31, cx0 = size / 2, floorY = size * 0.84, gravity = size * 5.6;
+        const isNeutral = scene === 'assessment_neutral';
+
+        if (state !== lastObservedState) {
+          autoVariant = 0;
+          const list = ANIMATION_VARIANTS[state] || ANIMATION_VARIANTS.idle;
+          nextVariantAt = elapsed + list[0].durationS;
+          nextHopAt = elapsed + 1.25;
+          lastObservedState = state;
+        } else if (elapsed >= nextVariantAt) {
+          const list = ANIMATION_VARIANTS[state] || ANIMATION_VARIANTS.idle;
+          autoVariant = (autoVariant + 1) % list.length;
+          nextVariantAt = elapsed + list[autoVariant].durationS;
+        }
+
+        const targetPal = resolvePalette(state, colorTheme);
+        const cSpeed = reducedMotion ? 1 : Math.min(1, dt * 5.0);
+        curLight = lerpRgb(curLight, targetPal.bodyLight, cSpeed);
+        curMid = lerpRgb(curMid, targetPal.bodyMid, cSpeed);
+        curDeep = lerpRgb(curDeep, targetPal.bodyDeep, cSpeed);
+        curGlow = lerpRgb(curGlow, targetPal.glow, cSpeed);
+
+        const targetPose = sampleStatePose(state, autoVariant, elapsed, reducedMotion);
+        easePoseToward(pose, targetPose, dt, reducedMotion);
+
+        while (impulses.length) {
+          const imp = impulses.shift();
+          if (!reducedMotion && imp.hop > 0) { liftVy = Math.max(liftVy, size * 0.88 * imp.hop); impactSquash -= 0.08 * imp.hop; }
+          if (!reducedMotion && imp.sideKick) swayVx += size * imp.sideKick * 1.1;
+          for (let i = 0; i < N; i++) {
+            const theta = (i / N) * Math.PI * 2, diff = Math.cos(theta - imp.angle);
+            vel[i] += diff > -0.2 ? diff * imp.force * 1.1 : -Math.abs(diff) * imp.force * 0.35;
+          }
+        }
+
+        if (!reducedMotion && !isNeutral && elapsed >= nextHopAt) {
+          if (state === 'responding' && liftY <= 1 && Math.abs(liftVy) < size * 0.05) { liftVy = size * (0.28 + Math.random() * 0.1); nextHopAt = elapsed + 0.95 + Math.random() * 0.4; }
+          else if (state === 'processing' && liftY <= 1 && Math.abs(liftVy) < size * 0.05) { liftVy = size * (0.18 + Math.random() * 0.06); nextHopAt = elapsed + 2.0 + Math.random() * 0.8; }
+          else if (state === 'connecting' && liftY <= 1 && Math.abs(liftVy) < size * 0.05) { liftVy = size * 0.36; nextHopAt = elapsed + 1.35; }
+          else if (state === 'hearing' && liftY <= 1 && Math.abs(liftVy) < size * 0.05) { liftVy = size * 0.28; nextHopAt = elapsed + 1.8; }
+          else if (state === 'listening' && liftY <= 1 && Math.abs(liftVy) < size * 0.05) { liftVy = size * 0.12; nextHopAt = elapsed + 3.4 + Math.random() * 1.4; }
+          else nextHopAt = elapsed + 0.6;
+        }
+
+        if (!reducedMotion) {
+          liftVy -= gravity * dt; liftY += liftVy * dt;
+          if (liftY < 0) {
+            const impactSpeed = Math.abs(liftVy); liftY = 0;
+            if (impactSpeed > size * 0.34) {
+              const s = Math.min(0.8, impactSpeed / (size * 1.7));
+              impactVel += s * 4.2;
+              for (let i = 0; i < N; i++) {
+                const t = (i / N) * Math.PI * 2;
+                vel[i] += (Math.abs(Math.cos(t)) * 14 - Math.max(0, Math.sin(t)) * 10) * s;
+              }
+              liftVy = impactSpeed * 0.18;
+            } else liftVy = 0;
+          }
+          impactVel += (-105 * impactSquash - 14.5 * impactVel) * dt;
+          impactSquash = Math.max(-0.16, Math.min(0.2, impactSquash + impactVel * dt));
+
+          const swayTarget = gazeX * size * 0.022;
+          swayVx += (-65 * (swayX - swayTarget) - 12.5 * swayVx) * dt;
+          swayX += swayVx * dt;
+
+          for (let i = 0; i < N; i++) {
+            const theta = (i / N) * Math.PI * 2;
+            const wave = Math.sin(elapsed * pose.wobbleFreq + theta * 2) * (size * pose.wobbleAmp * 0.8) +
+              Math.cos(elapsed * (pose.wobbleFreq * 0.68) - theta * 3) * (size * pose.wobbleAmp * 0.45);
+            const prev = disp[(i - 1 + N) % N], next = disp[(i + 1) % N];
+            vel[i] += (-92 * (disp[i] - wave) + 48 * (prev + next - 2 * disp[i]) - 9.8 * vel[i]) * dt;
+          }
+          for (let i = 0; i < N; i++) disp[i] += vel[i] * dt;
+        } else { liftY = 0; liftVy = 0; impactSquash = 0; swayX = 0; disp.fill(0); }
+
+        if (state === 'idle') { targetGazeX = 0; targetGazeY = 0.24; }
+        else if (state === 'paused') { targetGazeX = Math.sin(elapsed * 0.45) * 0.16; targetGazeY = 0.22; }
+        else if (isNeutral) { targetGazeX = Math.sin(elapsed * 0.5) * 0.16; targetGazeY = 0; }
+        else if (ptr.active) { targetGazeX = Math.max(-1, Math.min(1, ptr.x)); targetGazeY = Math.max(-0.9, Math.min(0.9, ptr.y)); }
+        else if (state === 'processing') {
+          if (elapsed >= nextGazeAt) {
+            targetGazeX = (Math.random() > 0.5 ? 1 : -1) * (0.55 + Math.random() * 0.42);
+            targetGazeY = -0.58 + Math.random() * 0.35; nextGazeAt = elapsed + 0.62 + Math.random() * 0.72;
+          }
+        } else if (elapsed >= nextGazeAt) {
+          targetGazeX = (Math.random() * 2 - 1) * 0.92; targetGazeY = (Math.random() * 2 - 1) * 0.52;
+          nextGazeAt = elapsed + 0.95 + Math.random() * 1.45;
+        }
+
+        const gEase = reducedMotion ? 1 : Math.min(1, dt * 8.2);
+        gazeX = lerp(gazeX, targetGazeX, gEase); gazeY = lerp(gazeY, targetGazeY, gEase);
+
+        if (!reducedMotion && state !== 'idle' && state !== 'ended') {
+          if (blinkTimer > 0) {
+            blinkTimer = Math.max(0, blinkTimer - dt); blinkAmount = Math.sin((blinkTimer / 0.15) * Math.PI);
+            if (blinkTimer === 0 && doubleBlinkPending) { doubleBlinkPending = false; blinkTimer = 0.14; }
+          } else {
+            blinkAmount = 0;
+            if (elapsed >= nextBlinkAt) { blinkTimer = 0.15; doubleBlinkPending = Math.random() < 0.24; nextBlinkAt = elapsed + 1.85 + Math.random() * 2.4; }
+          }
+        } else blinkAmount = 0;
+
+        const airStretch = reducedMotion ? 0 : Math.max(-0.16, Math.min(0.16, Math.abs(liftVy) / (size * 4.8)));
+        const effSx = pose.scaleX + impactSquash * 0.88 - airStretch * 0.45;
+        const effSy = Math.max(0.54, pose.scaleY - impactSquash * 0.74 + airStretch * 0.65);
+        const groundedFlat = pose.flatBottom * Math.max(0, 1 - liftY / (baseR * 0.85));
+        const cx = cx0 + swayX;
+        const cy = floorY - liftY - baseR * effSy * (1 - groundedFlat * 0.14);
+
+        ctx.save(); ctx.scale(dpr, dpr); ctx.clearRect(0, 0, size, size);
+
+        const halo = ctx.createRadialGradient(cx, cy, baseR * 0.35, cx, cy, baseR * 1.56);
+        halo.addColorStop(0, rgbStr(curGlow, state === 'idle' ? 0.14 : 0.3));
+        halo.addColorStop(0.58, rgbStr(curGlow, state === 'idle' ? 0.04 : 0.11));
+        halo.addColorStop(1, rgbStr(curGlow, 0));
+        ctx.fillStyle = halo; ctx.beginPath(); ctx.arc(cx, cy, baseR * 1.56, 0, Math.PI * 2); ctx.fill();
+
+        const sc = Math.max(0.38, 1 - liftY / (size * 0.85)), sa = Math.max(0.14, 0.5 - liftY / (size * 0.75));
+        const sGrad = ctx.createRadialGradient(cx, floorY + 2, 2, cx, floorY + 2, baseR * effSx * 0.94 * sc);
+        sGrad.addColorStop(0, `rgba(2, 6, 23, ${sa.toFixed(3)})`); sGrad.addColorStop(1, 'rgba(2, 6, 23, 0)');
+        ctx.fillStyle = sGrad; ctx.beginPath(); ctx.ellipse(cx, floorY + 2, baseR * effSx * 0.94 * sc, baseR * 0.13 * sc, 0, 0, Math.PI * 2); ctx.fill();
+
+        const pts = [];
+        for (let i = 0; i < N; i++) {
+          const theta = (i / N) * Math.PI * 2, sinT = Math.sin(theta), cosT = Math.cos(theta), r = baseR + disp[i];
+          const lowerSag = sinT > 0 ? sinT * groundedFlat : 0;
+          const upperLean = sinT < 0 ? -sinT * (pose.leanX + gazeX * 0.045) * baseR * 0.9 : 0;
+          const x = cx + cosT * r * effSx * (1 + lowerSag * 0.18) + upperLean;
+          let y = cy + sinT * r * effSy;
+          if (sinT > 0 && groundedFlat > 0.01) {
+            const cf = floorY - liftY;
+            y = lerp(y, Math.min(y, cf), Math.pow(sinT, 1.45) * groundedFlat * 0.88);
+            if (y > cf) y = cf;
+          }
+          pts.push({ x, y });
+        }
+        const blobPath = () => {
+          ctx.beginPath(); const last = pts[N - 1], first = pts[0];
+          ctx.moveTo((last.x + first.x) / 2, (last.y + first.y) / 2);
+          for (let i = 0; i < N; i++) { const c = pts[i], n = pts[(i + 1) % N]; ctx.quadraticCurveTo(c.x, c.y, (c.x + n.x) / 2, (c.y + n.y) / 2); }
+          ctx.closePath();
+        };
+
+        blobPath();
+        const bGrad = ctx.createRadialGradient(cx - baseR * 0.28 * effSx, cy - baseR * 0.34 * effSy, baseR * 0.06, cx + baseR * 0.08, cy + baseR * 0.18, baseR * Math.max(effSx, effSy) * 1.2);
+        bGrad.addColorStop(0, rgbStr(curLight, 0.96)); bGrad.addColorStop(0.54, rgbStr(curMid, 0.93)); bGrad.addColorStop(1, rgbStr(curDeep, 0.97));
+        ctx.fillStyle = bGrad; ctx.fill();
+
+        ctx.save(); blobPath(); ctx.clip();
+        ctx.beginPath(); ctx.ellipse(cx - baseR * 0.34 * effSx, cy - baseR * 0.42 * effSy, baseR * 0.28 * effSx, baseR * 0.12 * effSy, -0.52, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.26)'; ctx.fill();
+        ctx.beginPath(); ctx.arc(cx - baseR * 0.09 * effSx, cy - baseR * 0.54 * effSy, baseR * 0.045, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.24)'; ctx.fill();
+
+        const caustic = ctx.createRadialGradient(cx, floorY - liftY - baseR * 0.06, baseR * 0.08, cx, floorY - liftY - baseR * 0.18, baseR * 0.85 * effSx);
+        caustic.addColorStop(0, rgbStr(curLight, 0.32)); caustic.addColorStop(1, rgbStr(curLight, 0));
+        ctx.fillStyle = caustic; ctx.fillRect(cx - baseR * 1.4, cy - baseR * 0.2, baseR * 2.8, baseR * 1.6);
+
+        // Pseudo-3D wide look-around with far-eye foreshortening.
+        const faceCx = cx + gazeX * baseR * 0.38 + pose.leanX * baseR * 0.3;
+        const faceCy = cy + pose.faceY * baseR * effSy + gazeY * baseR * 0.23;
+        const spacing = baseR * pose.eyeSpread * Math.min(1.14, effSx) * (1 - Math.abs(gazeX) * 0.12);
+        const perspL = 1 - Math.max(0, -gazeX) * 0.22;
+        const perspR = 1 - Math.max(0, gazeX) * 0.22;
+        const blinkFactor = 1 - blinkAmount * 0.92;
+        ctx.fillStyle = targetPal.feature; ctx.strokeStyle = targetPal.feature; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+
+        drawMorphEye(ctx, faceCx - spacing, faceCy, baseR * pose.eyeWL * perspL, baseR * pose.eyeHL, pose.eyeCurveL, pose.eyeOpenL * blinkFactor, pose.eyeTiltL + gazeX * 0.08);
+        drawMorphEye(ctx, faceCx + spacing, faceCy, baseR * pose.eyeWR * perspR, baseR * pose.eyeHR, pose.eyeCurveR, pose.eyeOpenR * blinkFactor, pose.eyeTiltR + gazeX * 0.08);
+        drawMorphMouth(ctx, faceCx + pose.mouthX * baseR, faceCy + pose.mouthY * baseR * effSy, baseR * pose.mouthW, baseR * pose.mouthH, pose.mouthCurve, pose.mouthFill, pose.mouthTilt);
+        ctx.restore();
+
+        blobPath(); ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)'; ctx.lineWidth = 1.5; ctx.stroke();
+
+        if (pose.sleepZAlpha > 0.03 && !reducedMotion) {
+          ctx.save(); ctx.font = `600 ${Math.round(baseR * 0.23)}px system-ui, -apple-system, sans-serif`;
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          zParticles.forEach((p) => {
+            const prog = ((elapsed * 0.27 + p.phase) % 1 + 1) % 1, alpha = Math.sin(prog * Math.PI) * 0.58 * pose.sleepZAlpha;
+            const zx = cx + baseR * 0.72 + Math.sin(prog * Math.PI * 2 + p.drift) * 6 + prog * 18;
+            const zy = cy - baseR * 0.42 - prog * baseR * 0.78, zs = 0.72 + prog * 0.46;
+            ctx.save(); ctx.translate(zx, zy); ctx.scale(zs, zs);
+            ctx.fillStyle = `rgba(226, 232, 240, ${alpha.toFixed(3)})`; ctx.fillText('z', 0, 0); ctx.restore();
+          });
+          ctx.restore();
+        }
+        if (pose.thinkDotsAlpha > 0.03 && !reducedMotion) {
+          const dx0 = cx + baseR * 0.62, dy0 = cy - baseR * 0.78;
+          for (let i = 0; i < 3; i++) {
+            const w = Math.sin(elapsed * 4.6 - i * 0.85), r = baseR * (0.042 + i * 0.015), a = (0.35 + (w * 0.5 + 0.5) * 0.5) * pose.thinkDotsAlpha;
+            ctx.fillStyle = rgbStr(curLight, a);
+            ctx.beginPath(); ctx.arc(dx0 + i * baseR * 0.14, dy0 - i * baseR * 0.11 + w * 3.5, r, 0, Math.PI * 2); ctx.fill();
+          }
+        }
+        if (pose.sparkAlpha > 0.04 && !reducedMotion) {
+          sparkParticles.forEach((sp) => {
+            const prog = ((elapsed * 0.85 + sp.phase) % 1 + 1) % 1, dist = baseR * (1.05 + prog * 0.36);
+            const alpha = Math.sin(prog * Math.PI) * 0.62 * pose.sparkAlpha;
+            ctx.fillStyle = rgbStr(curLight, alpha);
+            ctx.beginPath(); ctx.arc(cx + Math.cos(sp.angle) * dist, cy + Math.sin(sp.angle) * dist, baseR * (0.038 * (1 - prog * 0.5)), 0, Math.PI * 2); ctx.fill();
+          });
+        }
+        ctx.restore();
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+
+      return {
+        setState(nextState, nextScene, nextColorTheme) {
+          if (nextState !== prevState) {
+            const wasSleep = prevState === 'idle';
+            if (wasSleep && nextState !== 'idle') impulses.push({ angle: -Math.PI / 2, force: 9.5, hop: 0.62 });
+            else if (nextState === 'hearing') impulses.push({ angle: -Math.PI / 2, force: 6.5, hop: 0.38 });
+            else if (nextState === 'connecting') impulses.push({ angle: -Math.PI / 2, force: 8, hop: 0.5 });
+            else if (nextState === 'processing') impulses.push({ angle: -Math.PI / 2, force: 4.5, hop: 0.24 });
+            else if (nextState === 'responding') impulses.push({ angle: -Math.PI / 2, force: 5, hop: 0.26 });
+            else if (nextState === 'paused' || nextState === 'idle') impulses.push({ angle: Math.PI / 2, force: -5.5, hop: 0 });
+            else impulses.push({ angle: -Math.PI / 2, force: 4, hop: 0.16 });
+            prevState = nextState;
+            canvas.setAttribute('aria-label', nextState === 'idle' ? 'Tap to Talk' : nextState === 'paused' ? 'Tap mascot to resume' : 'Companion mascot, ' + nextState);
+          }
+          const sceneChanged = scene !== (nextScene || 'active');
+          state = nextState;
+          scene = nextScene || 'active';
+          if (nextColorTheme) colorTheme = nextColorTheme;
+          if (sceneChanged) applySize();
+        },
+      };
+    }
+
+    let lastState = 'idle', lastScene = 'idle', lastMsg = '';
+    const startTap = () => { sendAction({ type: 'start_session' }); };
+    const mascot = createJellyMascot(el('mascot'), 'idle', () => {
+      const isIdleNow = lastScene === 'idle' && (lastState === 'idle' || lastState === 'ended');
+      if (isIdleNow) { startTap(); return; }
+      if (lastState === 'paused') { sendAction({ type: 'pause_audio', paused: false }); }
+    });
+
+    el('tap-to-talk').onclick = startTap;
+    el('pause-btn').onclick = () => { sendAction({ type: 'pause_audio', paused: lastState !== 'paused' }); };
+    el('end-btn').onclick = () => { sendAction({ type: 'end_session' }); };
+
+    async function sendAction(payload) {
+      try {
+        await fetch('/api/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      } catch (err) { console.warn('Action failed', err); }
+    }
+
+    function render(s) {
       lastState = s.state || 'idle';
-      const isIdle = (s.scene === 'idle') && (s.state === 'idle' || s.state === 'ended');
-      el('idle-view').classList.toggle('hidden', !isIdle);
-      el('active-view').classList.toggle('hidden', isIdle);
+      lastScene = s.scene || 'idle';
+      lastMsg = s.status_message || '';
+      const isIdle = (lastScene === 'idle') && (lastState === 'idle' || lastState === 'ended');
+      const visualState = isIdle ? 'idle' : lastState;
+      const pal = resolvePalette(visualState, 'auto');
+      document.documentElement.style.setProperty('--glow', pal.ambientGlow);
 
-      const orb = el('orb');
-      orb.className = 'orb ' + (s.state || '');
-      const statusLabels = {{
-        connecting: 'Starting up...',
-        listening: 'Listening...',
-        hearing: 'Hearing you...',
-        processing: 'Thinking...',
-        responding: 'Speaking...',
-        paused: 'Paused',
-        ended: 'See you soon',
-      }};
-      if (s.scene === 'assessment_neutral') {{
-        el('status').textContent = (s.scene_payload && s.scene_payload.label) || 'Listening — take your time';
-      }} else if (s.scene === 'incoming_call') {{
-        el('status').textContent = 'Incoming call from ' + ((s.scene_payload && s.scene_payload.caller) || 'Caregiver');
-      }} else if (s.scene === 'in_call') {{
-        el('status').textContent = 'In call with ' + ((s.scene_payload && s.scene_payload.caller) || 'Caregiver');
-      }} else {{
-        el('status').textContent = s.status_message || statusLabels[s.state] || 'Ready';
-      }}
+      el('idle-header').classList.toggle('hidden', !isIdle);
+      el('tap-to-talk').classList.toggle('hidden', !isIdle);
+      el('active-body').classList.toggle('hidden', isIdle);
+
+      mascot.setState(visualState, isIdle ? 'idle' : lastScene);
+
+      const statusLabels = {
+        connecting: 'Waking up…', listening: 'Listening…', hearing: 'Hearing you…',
+        processing: 'Hmm, thinking…', responding: 'Speaking…', paused: 'Paused', ended: 'See you soon',
+      };
+      if (lastScene === 'assessment_neutral') el('status').textContent = (s.scene_payload && s.scene_payload.label) || 'Listening — take your time';
+      else if (lastScene === 'incoming_call') el('status').textContent = 'Incoming call from ' + ((s.scene_payload && s.scene_payload.caller) || 'Caregiver');
+      else if (lastScene === 'in_call') el('status').textContent = 'In call with ' + ((s.scene_payload && s.scene_payload.caller) || 'Caregiver');
+      else if (lastScene === 'choices' && s.scene_payload && s.scene_payload.prompt) el('status').textContent = s.scene_payload.prompt;
+      else el('status').textContent = lastMsg || statusLabels[lastState] || 'Ready';
 
       const cap = el('caption');
       const last = (s.recent_turns && s.recent_turns.length) ? s.recent_turns[s.recent_turns.length - 1] : null;
-      if (last && s.scene !== 'assessment_neutral') {{
-        cap.textContent = last.text;
-        cap.classList.remove('hidden');
-      }} else {{
-        cap.classList.add('hidden');
-      }}
+      if (last && lastScene !== 'assessment_neutral' && lastState !== 'processing') {
+        cap.textContent = last.text; cap.classList.remove('hidden');
+      } else cap.classList.add('hidden');
 
       const choicesEl = el('choices');
       choicesEl.innerHTML = '';
-      const opts = (s.scene === 'choices' && s.scene_payload && Array.isArray(s.scene_payload.options))
-        ? s.scene_payload.options : [];
-      if (opts.length) {{
+      const opts = (lastScene === 'choices' && s.scene_payload && Array.isArray(s.scene_payload.options)) ? s.scene_payload.options : [];
+      if (opts.length) {
         choicesEl.classList.remove('hidden');
-        opts.forEach((opt) => {{
+        opts.forEach((opt) => {
           const b = document.createElement('button');
-          b.className = 'choice-btn';
+          b.className = 'glass-btn choice-btn';
           b.textContent = opt.label || opt.id;
-          b.onclick = () => sendAction({{ type: 'choice_selected', id: opt.id, label: opt.label }});
+          b.onclick = () => { sendAction({ type: 'choice_selected', id: opt.id, label: opt.label }); };
           choicesEl.appendChild(b);
-        }});
-      }} else {{
-        choicesEl.classList.add('hidden');
-      }}
+        });
+      } else choicesEl.classList.add('hidden');
 
-      const controls = el('controls');
-      const hideControls = isIdle
-        || s.scene === 'assessment_neutral'
-        || s.scene === 'incoming_call'
-        || s.scene === 'in_call';
-      controls.classList.toggle('hidden', hideControls);
-      el('pause-btn').textContent = (s.state === 'paused') ? 'Resume' : 'Pause';
+      const hideControls = isIdle || lastScene === 'assessment_neutral' || lastScene === 'incoming_call' || lastScene === 'in_call';
+      el('controls').classList.toggle('hidden', hideControls);
+      el('pause-btn').textContent = (lastState === 'paused') ? 'Resume' : 'Pause';
 
       const notice = el('notice');
-      if (s.notice) {{
-        notice.textContent = s.notice;
-        notice.classList.remove('hidden');
-      }} else {{
-        notice.classList.add('hidden');
-      }}
+      if (s.notice) { notice.textContent = s.notice; notice.classList.remove('hidden'); }
+      else notice.classList.add('hidden');
 
       const weather = el('weather');
-      if (s.scene_payload && s.scene_payload.weather) {{
-        weather.textContent = s.scene_payload.weather;
-      }}
-    }}
+      if (s.scene_payload && s.scene_payload.weather) { weather.textContent = s.scene_payload.weather; weather.classList.remove('hidden'); }
+      else weather.classList.add('hidden');
+    }
 
-    fetch('/api/state').then((r) => r.json()).then(render).catch(() => {{}});
+    fetch('/api/state').then((r) => r.json()).then(render).catch(() => {});
     const es = new EventSource('/events');
-    es.onmessage = (e) => {{
-      try {{ render(JSON.parse(e.data)); }} catch {{}}
-    }};
+    es.onmessage = (e) => { try { render(JSON.parse(e.data)); } catch {} };
   </script>
 </body>
 </html>
 """
+    return template.replace("__APP_NAME__", safe_name)
+
 
 
 class WebDisplayAdapter:
-    """Async HTTP + SSE kiosk display server conforming to `DisplayAdapter`."""
+    """Async HTTP + SSE kiosk display server conforming to `DisplayAdapter`.
+
+    May run standalone (serving its own HTTP + SSE kiosk server on `host:port`) or
+    bound to a `WebBridgeState` (forwarding updates to `LocalWebBridgeServer`).
+    """
 
     def __init__(
         self,
+        bridge_state: WebBridgeState | None = None,
         *,
         host: str = "127.0.0.1",
         port: int = 8765,
@@ -300,9 +1041,10 @@ class WebDisplayAdapter:
         on_client_action: ClientActionCallback | None = None,
         max_recent_turns: int = 6,
     ) -> None:
+        self.bridge_state = bridge_state
         self.host = host
         self.port = int(port)
-        self.app_name = app_name
+        self.app_name = bridge_state.app_name if bridge_state is not None else app_name
         self.static_dir = static_dir
         self.on_client_action = on_client_action
 
@@ -310,6 +1052,7 @@ class WebDisplayAdapter:
         self._status_message: str = ""
         self._scene: str = "idle"
         self._scene_payload: dict[str, Any] = {}
+        self._weather: str = ""
         self._notice: str = ""
         self._recent_turns: deque[dict[str, Any]] = deque(maxlen=max(1, max_recent_turns))
 
@@ -322,18 +1065,23 @@ class WebDisplayAdapter:
         return self._bound_port
 
     def snapshot(self) -> dict[str, Any]:
+        payload = dict(self._scene_payload)
+        if self._weather and "weather" not in payload:
+            payload["weather"] = self._weather
         return {
             "app_name": self.app_name,
             "state": self._state.value,
             "status_message": self._status_message,
             "scene": self._scene,
-            "scene_payload": dict(self._scene_payload),
+            "scene_payload": payload,
             "notice": self._notice,
             "recent_turns": list(self._recent_turns),
             "updated_at": utc_now_iso(),
         }
 
     async def start(self) -> None:
+        if self.bridge_state is not None:
+            return
         if self._server is not None:
             return
         self._server = await asyncio.start_server(
@@ -364,6 +1112,8 @@ class WebDisplayAdapter:
             self._scene_payload = {}
         elif state not in {SessionState.IDLE, SessionState.ENDED} and self._scene == "idle":
             self._scene = "active"
+        if self.bridge_state is not None:
+            self.bridge_state.update_status(state, message)
         await self._broadcast()
 
     async def show_transcript(self, turn: TranscriptTurn) -> None:
@@ -374,10 +1124,14 @@ class WebDisplayAdapter:
                 "timestamp": turn.timestamp,
             }
         )
+        if self.bridge_state is not None:
+            self.bridge_state.append_turn(turn)
         await self._broadcast()
 
     async def show_notice(self, message: str) -> None:
         self._notice = message
+        if self.bridge_state is not None:
+            self.bridge_state.set_notice(message)
         await self._broadcast()
 
     async def show_scene(self, scene: str, payload: dict[str, Any] | None = None) -> None:
@@ -387,6 +1141,17 @@ class WebDisplayAdapter:
             clean = "active"
         self._scene = clean
         self._scene_payload = dict(payload or {})
+        if self.bridge_state is not None:
+            self.bridge_state.set_scene(clean, self._scene_payload)
+        await self._broadcast()
+
+    async def set_weather(self, weather_summary: str) -> None:
+        """Update ambient weather string displayed on the idle kiosk screen."""
+        self._weather = weather_summary.strip()
+        if self.bridge_state is not None:
+            merged = dict(self._scene_payload)
+            merged["weather"] = self._weather
+            self.bridge_state.set_scene(self._scene, merged)
         await self._broadcast()
 
     async def _broadcast(self) -> None:

@@ -20,7 +20,7 @@ import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from care_assistant.display.web import WebBridgeState
@@ -124,6 +124,7 @@ def _make_handler(
     bridge_state: WebBridgeState,
     store: SQLiteMemoryStore | None,
     static_dir: Path | None,
+    on_client_action: Callable[[dict[str, Any]], Any] | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     class _BridgeHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -354,6 +355,16 @@ def _make_handler(
                     self._send_json(HTTPStatus.OK, {"ok": True, "visual_prompt": prompt})
                     return
 
+                if path == "/api/action":
+                    body = self._read_json_body()
+                    if body is None:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body."})
+                        return
+                    if on_client_action is not None:
+                        on_client_action(body)
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                    return
+
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found."})
             except Exception as exc:
                 logger.exception("Web bridge POST %s failed", path)
@@ -420,12 +431,14 @@ class LocalWebBridgeServer:
         bridge_state: WebBridgeState,
         store: SQLiteMemoryStore | None = None,
         static_dir: Path | None = Path("dist"),
+        on_client_action: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.bridge_state = bridge_state
         self.store = store
         self.static_dir = static_dir
+        self.on_client_action = on_client_action
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -442,6 +455,7 @@ class LocalWebBridgeServer:
             bridge_state=self.bridge_state,
             store=self.store,
             static_dir=self.static_dir,
+            on_client_action=self.on_client_action,
         )
         server = ThreadingHTTPServer((self.host, self.port), handler_cls)
         server.daemon_threads = True

@@ -12,7 +12,7 @@ Design principle:
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -40,10 +40,42 @@ def build_assessment_tools(
     get_active_session_id: Callable[[], str | None],
     get_session_turns: Callable[[], list[TranscriptTurn]],
     on_delay_scheduled: Callable[[str, str, str], str | None] | None = None,
+    on_phase_display: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
 ) -> tuple[LiveToolSpec, ...]:
     """Build administration-only live tools backed by loaded JSON protocols and SQLite."""
 
     active_runs: dict[str, dict[str, Any]] = {}
+
+    async def _emit_phase_display(phase: Any) -> None:
+        if on_phase_display is None:
+            return
+        policy = str(getattr(phase, "display_policy", "neutral_only")).strip().lower()
+        phase_id = str(getattr(phase, "phase_id", ""))
+        if policy == "yes_no_card":
+            await on_phase_display(
+                "choices",
+                {
+                    "prompt": "Was that word on the first list?",
+                    "options": [
+                        {"id": "yes", "label": "Yes"},
+                        {"id": "no", "label": "No"},
+                    ],
+                    "phase_id": phase_id,
+                },
+            )
+        else:
+            # Default distraction-free recall screen (never displays target words).
+            await on_phase_display(
+                "assessment_neutral",
+                {
+                    "label": "Listening — take your time",
+                    "phase_id": phase_id,
+                },
+            )
+
+    async def _clear_phase_display() -> None:
+        if on_phase_display is not None:
+            await on_phase_display("active", {})
 
     def _close_open_phase(meta: dict[str, Any], notes: str = "") -> None:
         turns = get_session_turns()
@@ -127,6 +159,7 @@ def build_assessment_tools(
                 phase_log=initial_phase_log,
                 status="in_progress",
             )
+            await _emit_phase_display(protocol.phases[0])
             return {
                 "started": True,
                 "run_id": run_id,
@@ -196,6 +229,7 @@ def build_assessment_tools(
                 adherence_notes=phase_notes,
             )
             active_runs.pop(run_id, None)
+            await _clear_phase_display()
             scheduled_job_id: str | None = None
             if on_delay_scheduled is not None:
                 scheduled_job_id = on_delay_scheduled(run_id, protocol.protocol_id, resume_iso)
@@ -233,6 +267,7 @@ def build_assessment_tools(
             status="in_progress",
             exchange_transcript=meta["accumulated_turns"],
         )
+        await _emit_phase_display(next_phase)
         return {
             "advanced": True,
             "paused_for_delay": False,
@@ -293,6 +328,7 @@ def build_assessment_tools(
             phase_log=phase_log,
             status="in_progress",
         )
+        await _emit_phase_display(phase)
         return {
             "resumed": True,
             "run_id": run_id,
@@ -333,6 +369,7 @@ def build_assessment_tools(
                 adherence_notes=adherence_notes,
             )
 
+        await _clear_phase_display()
         return {
             "saved": True,
             "run_id": run_id,

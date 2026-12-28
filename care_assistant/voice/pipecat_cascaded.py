@@ -1,7 +1,7 @@
-"""Optional cascaded STT -> LLM -> TTS Pipecat adapter (Phase 4E).
+"""Optional segmented STT -> LLM -> TTS Pipecat adapter (Phase 4E).
 
-Selected only when `VOICE_PIPELINE_MODE=cascaded`; Gemini Live remains the
-default single-stream speech-to-speech mode. All provider and Pipecat imports
+Selected only when `VOICE_PIPELINE_MODE=segmented`; unified speech-to-speech
+(Gemini Live) remains the default mode. All provider and Pipecat imports
 are deferred to `start()` so config checks, unit tests, and hardware-free
 environments run without optional voice extras installed.
 
@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 from care_assistant.core.config import Settings
@@ -44,9 +46,37 @@ from care_assistant.voice.pipecat_gemini import (
     _optional_frame_types,
     _register_tool_handlers,
 )
+from care_assistant.voice.piper_runtime import (
+    DEFAULT_PIPER_VOICE,
+    FillerAudioBank,
+    PiperVoiceRegistry,
+    build_piper_tts_service,
+    get_default_piper_registry,
+)
 from care_assistant.voice.timed_sequence import run_timed_word_sequence
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_GROQ_STT_MODEL = "whisper-large-v3-turbo"
+DEFAULT_GROQ_LLM_MODEL = "openai/gpt-oss-20b"
+
+# Applied strictly inside cascaded mode so Gemini Live prompts remain untouched.
+CASCADED_RESPONSE_STYLE_INSTRUCTION = (
+    "## Voice Response Pacing\n\n"
+    "- Keep replies short and conversational: 1 to 2 sentences maximum.\n"
+    "- Start every reply with a brief 2 to 4 word opener sentence or clause "
+    "(for example, \"Sure thing.\" or \"I hear you.\") so spoken playback begins immediately."
+)
+
+
+def append_cascaded_response_style(system_prompt: str) -> str:
+    """Append concise sentence-opener pacing guidance for cascaded TTS pipelines."""
+    base = system_prompt.strip()
+    if CASCADED_RESPONSE_STYLE_INSTRUCTION in base:
+        return base
+    if not base:
+        return CASCADED_RESPONSE_STYLE_INSTRUCTION
+    return f"{base}\n\n---\n\n{CASCADED_RESPONSE_STYLE_INSTRUCTION}"
 
 
 class PipecatCascadedAdapter:
@@ -60,12 +90,16 @@ class PipecatCascadedAdapter:
         on_notice: NoticeCallback | None = None,
         on_status: StatusCallback | None = None,
         debug_frames: bool = False,
+        piper_registry: PiperVoiceRegistry | None = None,
+        filler_bank: FillerAudioBank | None = None,
     ) -> None:
         self.settings = settings
         self.on_transcript = on_transcript
         self.on_notice = on_notice
         self.on_status = on_status
         self.debug_frames = debug_frames
+        self._piper_registry = piper_registry or get_default_piper_registry()
+        self._filler_bank: FillerAudioBank | None = filler_bank
         self._paused = False
         self._timed_sequence_active = False
         self._stopping = False
@@ -113,7 +147,7 @@ class PipecatCascadedAdapter:
         if self.on_status is not None:
             await self.on_status(
                 SessionState.CONNECTING,
-                f"Connecting cascaded pipeline ({self.settings.stt_provider} -> "
+                f"Connecting segmented pipeline ({self.settings.stt_provider} -> "
                 f"{self.settings.cascade_llm_provider} -> {self.settings.tts_provider})...",
             )
 
@@ -153,29 +187,72 @@ class PipecatCascadedAdapter:
             )
         )
 
+        # Pre-load resident Piper ONNX voice & optional filler clips once off the event loop.
+        if self.settings.tts_provider == "piper":
+            await self._warmup_piper_assets()
+
         stt = _build_stt_service(self.settings)
         llm = _build_llm_service(self.settings)
-        tts = _build_tts_service(self.settings)
+        tts = _build_tts_service(self.settings, piper_registry=self._piper_registry)
         self._stt = stt
         self._llm = llm
         self._tts = tts
         _register_tool_handlers(llm, tools)
 
+        vad_analyzer = _build_silero_vad_analyzer(mods, self.settings)
+        vad_processor_cls = mods.get("VADProcessor")
+        vad_processor: Any | None = None
+        attach_vad_to_aggregator = True
+        if vad_analyzer is not None and vad_processor_cls is not None:
+            try:
+                vad_processor = vad_processor_cls(vad_analyzer=vad_analyzer)
+                attach_vad_to_aggregator = False
+            except TypeError:
+                vad_processor = None
+                attach_vad_to_aggregator = True
+
+        effective_prompt = (
+            append_cascaded_response_style(system_prompt)
+            if self.settings.cascade_llm_provider == "groq"
+            else system_prompt
+        )
         user_agg, assistant_agg, _context = _build_cascaded_aggregators(
             mods,
             llm=llm,
-            system_prompt=system_prompt,
+            system_prompt=effective_prompt,
             tools=tools,
             settings=self.settings,
+            vad_analyzer=vad_analyzer if attach_vad_to_aggregator else None,
         )
         _register_aggregator_transcript_handlers(user_agg, assistant_agg, self._tracker)
 
+        filler_processor: Any | None = None
+        if (
+            self.settings.enable_filler_audio
+            and self._filler_bank is not None
+            and self._filler_bank.is_ready
+        ):
+            filler_processor = _build_filler_processor(
+                mods,
+                filler_bank=self._filler_bank,
+                tracker=self._tracker,
+                is_suppressed=lambda: (
+                    self._paused or self._timed_sequence_active or self._stopping
+                ),
+            )
+
         transport_input = transport.input()
         transport_output = transport.output()
-        stages: list[Any] = [transport_input, pause_gate, stt]
+        stages: list[Any] = [transport_input, pause_gate]
+        if vad_processor is not None:
+            stages.append(vad_processor)
+        stages.append(stt)
         if user_agg is not None:
             stages.append(user_agg)
-        stages.extend([llm, tts, output_observer, transport_output])
+        stages.extend([llm, tts])
+        if filler_processor is not None:
+            stages.append(filler_processor)
+        stages.extend([output_observer, transport_output])
         if assistant_agg is not None:
             stages.append(assistant_agg)
 
@@ -195,19 +272,53 @@ class PipecatCascadedAdapter:
         self._task = task
         self._runner_task = asyncio.create_task(runner.run(task))
         logger.info(
-            "Started cascaded voice session %s (stt=%s, llm=%s, tts=%s, "
-            "turn_detection=%s, in=%dHz, out=%dHz, silence=%dms, barge_in=%s, debug_frames=%s)",
+            "Started segmented voice session %s (stt=%s, llm=%s, tts=%s, "
+            "turn_detection=%s, vad_stop=%.2fs, vad_processor=%s, filler=%s, "
+            "in=%dHz, out=%dHz, silence=%dms, barge_in=%s, debug_frames=%s)",
             session_id,
             self.settings.stt_provider,
             self.settings.cascade_llm_provider,
             self.settings.tts_provider,
             self.settings.turn_detection_mode,
+            self.settings.vad_stop_secs,
+            vad_processor is not None,
+            filler_processor is not None,
             self.settings.audio_input_sample_rate,
             self.settings.audio_output_sample_rate,
             self.settings.silence_timeout_ms,
             self.settings.allow_barge_in,
             self.debug_frames,
         )
+
+    async def _warmup_piper_assets(self) -> None:
+        """Load the resident Piper ONNX voice and optional filler WAV bank once."""
+        voice = self.settings.tts_voice.strip() or DEFAULT_PIPER_VOICE
+        model_dir = Path(self.settings.piper_model_dir) if self.settings.piper_model_dir else None
+        try:
+            voice_obj = await asyncio.to_thread(
+                self._piper_registry.load_voice,
+                voice,
+                model_dir=model_dir,
+                use_cuda=False,
+            )
+        except Exception as exc:
+            logger.warning("Could not pre-load Piper voice '%s': %s", voice, exc)
+            return
+
+        if (
+            voice_obj is not None
+            and self.settings.enable_filler_audio
+            and (self._filler_bank is None or not self._filler_bank.is_ready)
+        ):
+            try:
+                self._filler_bank = await asyncio.to_thread(
+                    FillerAudioBank.prerender,
+                    self.settings.filler_phrases,
+                    voice_obj=voice_obj,
+                    registry=self._piper_registry,
+                )
+            except Exception as exc:
+                logger.warning("Could not pre-render Piper filler clips: %s", exc)
 
     async def set_paused(self, paused: bool) -> None:
         """Gate incoming microphone audio frames without tearing down the session."""
@@ -261,7 +372,7 @@ class PipecatCascadedAdapter:
             try:
                 await task.cancel()
             except Exception:
-                logger.exception("Error while cancelling cascaded Pipecat task")
+                logger.exception("Error while cancelling segmented Pipecat task")
 
         if runner_task is not None and not runner_task.done():
             try:
@@ -307,7 +418,7 @@ class PipecatCascadedAdapter:
         mods = self._mods or {}
         tts_speak_cls = mods.get("TTSSpeakFrame")
         if tts is None or tracker is None or session_id is None or tts_speak_cls is None:
-            logger.warning("speak_timed_sequence called without an active cascaded voice session")
+            logger.warning("speak_timed_sequence called without an active segmented voice session")
             return
 
         self._timed_sequence_active = True
@@ -524,14 +635,29 @@ def _import_cascaded_pipecat() -> dict[str, Any]:
     except ImportError:
         logger.debug("Local Smart Turn classes not available in this Pipecat version")
 
+    vad_processor_cls: Any | None = None
+    try:
+        from pipecat.processors.audio.vad_processor import VADProcessor
+
+        vad_processor_cls = VADProcessor
+    except ImportError:
+        logger.debug("VADProcessor not available in this Pipecat version")
+
     return {
         "FrameProcessor": FrameProcessor,
         "InputAudioRawFrame": frames_mod.InputAudioRawFrame,
+        "OutputAudioRawFrame": getattr(frames_mod, "OutputAudioRawFrame", None),
         "OutputAudioFrameTypes": _optional_frame_types(
             frames_mod, ("OutputAudioRawFrame", "TTSAudioRawFrame")
         ),
         "TranscriptionFrameTypes": _optional_frame_types(
             frames_mod, ("TranscriptionFrame",)
+        ),
+        "UserStartedSpeakingFrameTypes": _optional_frame_types(
+            frames_mod, ("VADUserStartedSpeakingFrame", "UserStartedSpeakingFrame")
+        ),
+        "UserStoppedSpeakingFrameTypes": _optional_frame_types(
+            frames_mod, ("VADUserStoppedSpeakingFrame", "UserStoppedSpeakingFrame")
         ),
         "AssistantTextFrameTypes": _optional_frame_types(
             frames_mod, ("TTSTextFrame", "LLMTextFrame", "TextFrame")
@@ -549,6 +675,7 @@ def _import_cascaded_pipecat() -> dict[str, Any]:
         "LLMUserAggregatorParams": LLMUserAggregatorParams,
         "SileroVADAnalyzer": SileroVADAnalyzer,
         "VADParams": VADParams,
+        "VADProcessor": vad_processor_cls,
         "UserTurnStrategies": user_turn_strategies_cls,
         "VADUserTurnStartStrategy": vad_user_start_cls,
         "TranscriptionUserTurnStartStrategy": transcription_user_start_cls,
@@ -564,30 +691,48 @@ def _import_cascaded_pipecat() -> dict[str, Any]:
     }
 
 
-def _build_user_aggregator_params(mods: dict[str, Any], settings: Settings) -> Any:
-    """Configure Silero VAD plus silence-timeout or local Smart Turn endpointing."""
+def _build_silero_vad_analyzer(mods: dict[str, Any], settings: Settings) -> Any | None:
+    """Create a local Silero VAD analyzer using `settings.vad_stop_secs`."""
     confidence = 0.7 if settings.vad_start_sensitivity.upper() == "LOW" else 0.5
     vad_params_cls = mods.get("VADParams")
     vad_params: Any | None = None
     if vad_params_cls is not None:
         try:
-            vad_params = vad_params_cls(confidence=confidence, stop_secs=0.2)
+            vad_params = vad_params_cls(
+                confidence=confidence,
+                stop_secs=settings.vad_stop_secs,
+            )
         except TypeError:
             vad_params = None
 
     vad_analyzer_cls = mods.get("SileroVADAnalyzer")
-    vad_analyzer: Any | None = None
-    if vad_analyzer_cls is not None:
+    if vad_analyzer_cls is None:
+        return None
+    try:
+        return vad_analyzer_cls(
+            sample_rate=settings.audio_input_sample_rate,
+            params=vad_params,
+        )
+    except TypeError:
         try:
-            vad_analyzer = vad_analyzer_cls(
-                sample_rate=settings.audio_input_sample_rate,
-                params=vad_params,
-            )
+            return vad_analyzer_cls(sample_rate=settings.audio_input_sample_rate)
         except TypeError:
-            try:
-                vad_analyzer = vad_analyzer_cls(sample_rate=settings.audio_input_sample_rate)
-            except TypeError:
-                vad_analyzer = vad_analyzer_cls()
+            return vad_analyzer_cls()
+
+
+def _build_user_aggregator_params(
+    mods: dict[str, Any],
+    settings: Settings,
+    *,
+    vad_analyzer: Any | None = None,
+    include_vad: bool = True,
+) -> Any:
+    """Configure optional Silero VAD plus silence-timeout or local Smart Turn endpointing."""
+    resolved_vad = (
+        (vad_analyzer if vad_analyzer is not None else _build_silero_vad_analyzer(mods, settings))
+        if include_vad
+        else None
+    )
 
     strategies: Any | None = None
     strategies_cls = mods.get("UserTurnStrategies")
@@ -637,22 +782,79 @@ def _build_user_aggregator_params(mods: dict[str, Any], settings: Settings) -> A
         return None
 
     kwargs: dict[str, Any] = {}
-    if vad_analyzer is not None:
-        kwargs["vad_analyzer"] = vad_analyzer
+    if resolved_vad is not None:
+        kwargs["vad_analyzer"] = resolved_vad
     if strategies is not None:
         kwargs["user_turn_strategies"] = strategies
     try:
         return params_cls(**kwargs)
     except TypeError:
         fallback: dict[str, Any] = {}
-        if vad_analyzer is not None:
-            fallback["vad_analyzer"] = vad_analyzer
+        if resolved_vad is not None:
+            fallback["vad_analyzer"] = resolved_vad
         if not fallback:
             return params_cls()
         try:
             return params_cls(**fallback)
         except TypeError:
             return params_cls()
+
+
+def _build_filler_processor(
+    mods: dict[str, Any],
+    *,
+    filler_bank: FillerAudioBank,
+    tracker: TranscriptAndAudioTracker,
+    is_suppressed: Callable[[], bool],
+    min_interval_s: float = 1.5,
+) -> Any | None:
+    """Create a processor that emits a pre-rendered filler clip on UserStoppedSpeaking."""
+    frame_processor_cls = mods.get("FrameProcessor")
+    output_audio_cls = mods.get("OutputAudioRawFrame")
+    started_types = mods.get("UserStartedSpeakingFrameTypes") or ()
+    stopped_types = mods.get("UserStoppedSpeakingFrameTypes") or ()
+    if frame_processor_cls is None or output_audio_cls is None or not stopped_types:
+        return None
+
+    class _FillerAudioProcessor(frame_processor_cls):  # type: ignore[misc,valid-type]
+        def __init__(self) -> None:
+            super().__init__()
+            self._fired_for_turn = False
+            self._last_fired_at = 0.0
+
+        async def process_frame(self, frame: Any, direction: Any) -> None:
+            await super().process_frame(frame, direction)
+            if started_types and isinstance(frame, started_types):
+                self._fired_for_turn = False
+                await self.push_frame(frame, direction)
+                return
+
+            if isinstance(frame, stopped_types):
+                now = time.monotonic()
+                await self.push_frame(frame, direction)
+                if (
+                    self._fired_for_turn
+                    or (now - self._last_fired_at) < min_interval_s
+                    or is_suppressed()
+                    or tracker.is_bot_speaking
+                ):
+                    return
+                clip = filler_bank.next_clip()
+                if clip is None:
+                    return
+                self._fired_for_turn = True
+                self._last_fired_at = now
+                filler_frame = output_audio_cls(
+                    audio=clip.pcm_bytes,
+                    sample_rate=clip.sample_rate,
+                    num_channels=clip.num_channels,
+                )
+                await self.push_frame(filler_frame, direction)
+                return
+
+            await self.push_frame(frame, direction)
+
+    return _FillerAudioProcessor()
 
 
 def _build_cascaded_aggregators(
@@ -662,6 +864,7 @@ def _build_cascaded_aggregators(
     system_prompt: str,
     tools: Sequence[Any],
     settings: Settings,
+    vad_analyzer: Any | None = None,
 ) -> tuple[Any | None, Any | None, Any | None]:
     """Create shared LLMContext and user/assistant aggregators for cascade mode."""
     del llm
@@ -684,7 +887,12 @@ def _build_cascaded_aggregators(
             logger.warning("Could not create LLMContext: %s", exc)
             return None, None, None
 
-    user_params = _build_user_aggregator_params(mods, settings)
+    user_params = _build_user_aggregator_params(
+        mods,
+        settings,
+        vad_analyzer=vad_analyzer,
+        include_vad=(vad_analyzer is not None),
+    )
     pair: Any | None = None
     if user_params is not None:
         try:
@@ -731,21 +939,31 @@ def _build_pipecat_service(
     *,
     base_kwargs: dict[str, Any],
     settings_fields: dict[str, Any] | None = None,
+    optional_settings_keys: Sequence[str] = (),
     legacy_kwargs: dict[str, Any] | None = None,
 ) -> Any:
     """Construct a Pipecat service preferring the 1.x Settings API with legacy fallback."""
     settings_cls = getattr(service_cls, "Settings", None)
     if settings_fields and settings_cls is not None:
-        settings_obj: Any | None = None
-        try:
-            settings_obj = settings_cls(**settings_fields)
-        except Exception as exc:
-            logger.debug(
-                "Settings construction failed for %s (%s); trying legacy kwargs.",
-                service_cls.__name__,
-                exc,
-            )
-        if settings_obj is not None:
+        candidate_fields = dict(settings_fields)
+        attempts: list[dict[str, Any]] = [candidate_fields]
+        for drop_key in optional_settings_keys:
+            if drop_key in candidate_fields:
+                trimmed = dict(candidate_fields)
+                trimmed.pop(drop_key, None)
+                if trimmed:
+                    attempts.append(trimmed)
+        for fields in attempts:
+            try:
+                settings_obj = settings_cls(**fields)
+            except Exception as exc:
+                logger.debug(
+                    "Settings construction failed for %s (keys=%s, err=%s); retrying.",
+                    service_cls.__name__,
+                    sorted(fields.keys()),
+                    exc,
+                )
+                continue
             try:
                 return service_cls(**base_kwargs, settings=settings_obj)
             except TypeError:
@@ -753,6 +971,7 @@ def _build_pipecat_service(
                     "%s did not accept settings=; trying legacy kwargs.",
                     service_cls.__name__,
                 )
+                break
     kwargs = dict(base_kwargs)
     if legacy_kwargs is not None:
         kwargs.update(legacy_kwargs)
@@ -803,6 +1022,22 @@ def _build_stt_service(settings: Settings) -> Any:
         return _build_pipecat_service(
             service_cls,
             base_kwargs={"sample_rate": sample_rate},
+            settings_fields=fields,
+            legacy_kwargs=fields,
+        )
+    if provider == "groq":
+        service_cls = _load_service_class(
+            "pipecat.services.groq.stt",
+            "GroqSTTService",
+            role="STT",
+            provider=provider,
+        )
+        api_key = settings.stt_api_key or settings.groq_api_key
+        model = settings.stt_model or DEFAULT_GROQ_STT_MODEL
+        fields = {"model": model}
+        return _build_pipecat_service(
+            service_cls,
+            base_kwargs={"api_key": api_key},
             settings_fields=fields,
             legacy_kwargs=fields,
         )
@@ -858,10 +1093,33 @@ def _build_llm_service(settings: Settings) -> Any:
             settings_fields=fields,
             legacy_kwargs=legacy,
         )
+    if provider == "groq":
+        service_cls = _load_service_class(
+            "pipecat.services.groq.llm",
+            "GroqLLMService",
+            role="LLM",
+            provider=provider,
+        )
+        resolved_key = api_key or settings.groq_api_key
+        resolved_model = model or DEFAULT_GROQ_LLM_MODEL
+        groq_fields: dict[str, Any] = {"model": resolved_model}
+        if settings.cascade_llm_reasoning_effort:
+            groq_fields["reasoning_effort"] = settings.cascade_llm_reasoning_effort
+        return _build_pipecat_service(
+            service_cls,
+            base_kwargs={"api_key": resolved_key},
+            settings_fields=groq_fields,
+            optional_settings_keys=("reasoning_effort",),
+            legacy_kwargs={"model": resolved_model},
+        )
     raise VoiceDependencyError(f"Unsupported CASCADE_LLM_PROVIDER: {provider!r}")
 
 
-def _build_tts_service(settings: Settings) -> Any:
+def _build_tts_service(
+    settings: Settings,
+    *,
+    piper_registry: PiperVoiceRegistry | None = None,
+) -> Any:
     provider = settings.tts_provider
     sample_rate = settings.audio_output_sample_rate
     voice = settings.tts_voice
@@ -912,11 +1170,12 @@ def _build_tts_service(settings: Settings) -> Any:
             role="TTS",
             provider=provider,
         )
-        return _build_pipecat_service(
+        return build_piper_tts_service(
             service_cls,
-            base_kwargs={"sample_rate": sample_rate},
-            settings_fields=fields,
-            legacy_kwargs={"voice_id": voice} if voice else {},
+            voice=voice or DEFAULT_PIPER_VOICE,
+            sample_rate=sample_rate,
+            model_dir=settings.piper_model_dir or None,
+            registry=piper_registry or get_default_piper_registry(),
         )
     if provider == "kokoro":
         service_cls = _load_service_class(

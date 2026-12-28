@@ -16,15 +16,19 @@ from care_assistant.assessments.analyzer import build_assessment_analyzer
 from care_assistant.assessments.registry import load_assessment_protocols
 from care_assistant.assessments.tools import build_assessment_tools
 from care_assistant.core.config import ConfigError, Settings, load_settings
+from care_assistant.core.events import SessionState
 from care_assistant.core.orchestrator import SessionOrchestrator
 from care_assistant.core.prompts import PromptLoadError, load_system_prompt
 from care_assistant.display.base import DisplayAdapter
 from care_assistant.display.composite import CompositeDisplayAdapter
 from care_assistant.display.terminal import NoOpDisplayAdapter, TerminalDisplayAdapter
-from care_assistant.display.web import ClientActionCallback, WebDisplayAdapter
+from care_assistant.display.tools import build_screen_tools
+from care_assistant.display.web import ClientActionCallback, WebBridgeState, WebDisplayAdapter
 from care_assistant.memory.sqlite_store import SQLiteMemoryStore
 from care_assistant.memory.tools import LiveToolSpec, build_memory_tools
 from care_assistant.scheduler import ProactivePolicyGate
+from care_assistant.sync import HttpSyncTransport, SyncWorker
+from care_assistant.tools.web_lookup import build_web_lookup_tools
 from care_assistant.triggers.base import TriggerAdapter
 from care_assistant.triggers.composite import CompositeTriggerAdapter
 from care_assistant.triggers.sensor import SensorTriggerAdapter
@@ -97,11 +101,14 @@ def _create_display(
     settings: Settings,
     *,
     on_client_action: ClientActionCallback | None = None,
+    bridge_state: WebBridgeState | None = None,
 ) -> DisplayAdapter:
     adapters: list[DisplayAdapter] = []
     if settings.features.enable_display_adapter:
         adapters.append(TerminalDisplayAdapter())
-    if settings.features.enable_web_display:
+    if bridge_state is not None:
+        adapters.append(WebDisplayAdapter(bridge_state, on_client_action=on_client_action))
+    elif settings.features.enable_web_display:
         adapters.append(
             WebDisplayAdapter(
                 host=settings.web_display_host,
@@ -166,7 +173,11 @@ def _create_orchestrator(
         if orchestrator_ref:
             await orchestrator_ref[0].handle_client_action(action)
 
-    display = _create_display(settings, on_client_action=_on_client_action)
+    display = _create_display(
+        settings,
+        on_client_action=_on_client_action,
+        bridge_state=bridge_state,
+    )
     trigger = _create_trigger(settings, dry_run=dry_run)
 
     memory: SQLiteMemoryStore | None = memory_store
@@ -181,7 +192,7 @@ def _create_orchestrator(
     voice: VoiceSessionAdapter
     if dry_run:
         voice = MockVoiceSessionAdapter(on_transcript=_on_transcript)
-    elif settings.voice_pipeline_mode == "cascaded":
+    elif settings.voice_pipeline_mode == "segmented":
         voice = PipecatCascadedAdapter(
             settings,
             on_transcript=_on_transcript,
@@ -248,6 +259,11 @@ def _create_orchestrator(
                 if proactive_gate is not None
                 else None
             )
+            async def _on_phase_display(scene: str, payload: dict[str, Any]) -> None:
+                show_fn = getattr(display, "show_scene", None)
+                if callable(show_fn):
+                    await show_fn(scene, payload)
+
             tools.extend(
                 build_assessment_tools(
                     protocols,
@@ -255,6 +271,7 @@ def _create_orchestrator(
                     get_active_session_id=lambda: orchestrator.active_session_id,
                     get_session_turns=orchestrator.get_session_turns,
                     on_delay_scheduled=on_delay,
+                    on_phase_display=_on_phase_display,
                 )
             )
             rubric_analyzer = (
@@ -264,8 +281,25 @@ def _create_orchestrator(
             )
             orchestrator.set_assessment_scoring(protocols, rubric_analyzer)
 
+    if settings.features.enable_web_display or bridge_state is not None:
+        tools.extend(
+            build_screen_tools(
+                display,
+                wait_for_choice=orchestrator.wait_for_choice,
+            )
+        )
+
     if settings.features.enable_web_search:
-        tools.extend(build_web_lookup_tools())
+        async def _on_weather_update(summary: str) -> None:
+            setter = getattr(display, "set_weather", None)
+            if callable(setter):
+                await setter(summary)
+                return
+            show_fn = getattr(display, "show_scene", None)
+            if callable(show_fn):
+                await show_fn("idle", {"weather": summary})
+
+        tools.extend(build_web_lookup_tools(on_weather_update=_on_weather_update))
 
     if settings.demo_mode or settings.features.enable_wakeword:
         async def _end_conversation(args: dict) -> dict:  # type: ignore[type-arg]
@@ -300,9 +334,46 @@ def _create_orchestrator(
         )
 
     if tools:
-        orchestrator.set_tools(tools)
+        orchestrator.set_tools([_wrap_tool_with_status_cue(spec, display) for spec in tools])
 
     return orchestrator
+
+
+_TOOL_STATUS_CUES: dict[str, str] = {
+    "lookup_web_topic": "Let me look that up for you…",
+    "get_local_weather": "Let me check the weather for you…",
+    "get_patient_fact": "Let me check my notes…",
+    "list_patient_facts": "Let me check my notes…",
+    "list_unverified_notes": "Let me check my notes…",
+    "propose_memory_candidate": "Let me jot that down…",
+    "log_cognitive_checkin": "Let me jot that down…",
+    "present_screen_choices": "Let me put those options up…",
+    "clear_screen_scene": "One moment…",
+    "start_assessment": "One moment, getting that ready…",
+    "advance_assessment_phase": "One moment, moving to the next step…",
+    "resume_assessment_run": "Let me pull that back up…",
+    "list_pending_assessment_runs": "Let me check what is paused…",
+    "end_conversation": "Wrapping up…",
+}
+
+
+def get_tool_status_cue(tool_name: str) -> str:
+    """Return a warm, brief kiosk cue shown while a live tool runs."""
+    return _TOOL_STATUS_CUES.get(tool_name, "Hmm, one moment…")
+
+
+def _wrap_tool_with_status_cue(spec: LiveToolSpec, display: DisplayAdapter) -> LiveToolSpec:
+    cue = get_tool_status_cue(spec.name)
+    original_handler = spec.handler
+
+    async def _wrapped(args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            await display.show_status(SessionState.PROCESSING, cue)
+        except Exception:
+            pass
+        return await original_handler(args)
+
+    return replace(spec, handler=_wrapped)
 
 
 def run_check(settings: Settings) -> int:
@@ -319,14 +390,19 @@ def run_check(settings: Settings) -> int:
 
     print(f"Prompt check OK ({len(prompt)} characters loaded from {settings.prompts_dir}).")
 
-    if settings.voice_pipeline_mode == "cascaded":
+    if settings.voice_pipeline_mode == "segmented":
+        extras = [f"vad_stop={settings.vad_stop_secs:.2f}s"]
+        if settings.cascade_llm_provider == "groq":
+            extras.append(f"reasoning={settings.cascade_llm_reasoning_effort or 'default'}")
+        if settings.enable_filler_audio:
+            extras.append("filler=on")
         print(
-            f"Voice pipeline mode: cascaded (stt={settings.stt_provider}, "
+            f"Voice pipeline mode: segmented (stt={settings.stt_provider}, "
             f"llm={settings.cascade_llm_provider}, tts={settings.tts_provider}, "
-            f"turn_detection={settings.turn_detection_mode})."
+            f"turn_detection={settings.turn_detection_mode}, {', '.join(extras)})."
         )
     else:
-        print("Voice pipeline mode: gemini_live (Pipecat + Gemini Live speech-to-speech).")
+        print("Voice pipeline mode: unified (Pipecat + Gemini Live speech-to-speech).")
 
     if settings.features.enable_memory:
         if settings.sqlite_db_path.is_file():
@@ -406,6 +482,14 @@ def run_check(settings: Settings) -> int:
     else:
         print("Web lookup tools disabled.")
 
+    if settings.features.enable_sync:
+        print(
+            f"Background sync enabled (device_id={settings.sync_device_id}, "
+            f"interval={settings.sync_interval_s}s)."
+        )
+    else:
+        print("Background sync disabled (local-only mode).")
+
     return 0
 
 
@@ -458,11 +542,16 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("Scheduler disabled.")
 
-    if settings.voice_pipeline_mode == "cascaded":
+    if settings.voice_pipeline_mode == "segmented":
+        extras = [f"vad_stop={settings.vad_stop_secs:.2f}s"]
+        if settings.cascade_llm_provider == "groq":
+            extras.append(f"reasoning={settings.cascade_llm_reasoning_effort or 'default'}")
+        if settings.enable_filler_audio:
+            extras.append("filler=on")
         print(
-            f"Voice pipeline mode: cascaded (stt={settings.stt_provider}, "
+            f"Voice pipeline mode: segmented (stt={settings.stt_provider}, "
             f"llm={settings.cascade_llm_provider}, tts={settings.tts_provider}, "
-            f"turn_detection={settings.turn_detection_mode})."
+            f"turn_detection={settings.turn_detection_mode}, {', '.join(extras)})."
         )
 
     if settings.demo_mode:
@@ -483,6 +572,17 @@ def main(argv: list[str] | None = None) -> int:
 
     bridge_state: WebBridgeState | None = None
     web_server: LocalWebBridgeServer | None = None
+    loop_ref: list[asyncio.AbstractEventLoop] = []
+    orchestrator_holder: list[SessionOrchestrator] = []
+
+    def _dispatch_web_action(action: dict[str, Any]) -> None:
+        if not loop_ref or not orchestrator_holder:
+            return
+        asyncio.run_coroutine_threadsafe(
+            orchestrator_holder[0].handle_client_action(action),
+            loop_ref[0],
+        )
+
     if settings.features.enable_web_dashboard:
         bridge_state = WebBridgeState(app_name=settings.app_name)
         web_server = LocalWebBridgeServer(
@@ -491,10 +591,23 @@ def main(argv: list[str] | None = None) -> int:
             bridge_state=bridge_state,
             store=memory_store,
             static_dir=settings.web_static_dir,
+            on_client_action=_dispatch_web_action,
         )
         web_server.start()
         print(f"Caregiver dashboard: {web_server.url}")
         print(f"Patient tablet view: {web_server.url}/?view=tablet&kiosk=1")
+
+    sync_worker: SyncWorker | None = None
+    if settings.features.enable_sync and memory_store is not None:
+        sync_worker = SyncWorker(
+            memory_store,
+            device_id=settings.sync_device_id,
+            transport=HttpSyncTransport(
+                server_url=settings.sync_server_url,
+                device_token=settings.sync_device_token,
+            ),
+            interval_s=settings.sync_interval_s,
+        )
 
     orchestrator = _create_orchestrator(
         settings,
@@ -504,8 +617,20 @@ def main(argv: list[str] | None = None) -> int:
         bridge_state=bridge_state,
         memory_store=memory_store,
     )
+    orchestrator_holder.append(orchestrator)
+
+    async def _run_with_optional_sync() -> None:
+        loop_ref.append(asyncio.get_running_loop())
+        if sync_worker is not None:
+            await sync_worker.start()
+        try:
+            await orchestrator.run(auto_start=(args.auto_start and not args.demo))
+        finally:
+            if sync_worker is not None:
+                await sync_worker.stop()
+
     try:
-        asyncio.run(orchestrator.run(auto_start=(args.auto_start and not args.demo)))
+        asyncio.run(_run_with_optional_sync())
     except KeyboardInterrupt:
         print("\nInterrupted; exiting cleanly.")
     finally:

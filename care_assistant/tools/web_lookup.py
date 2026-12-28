@@ -7,6 +7,7 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from care_assistant.memory.tools import LiveToolSpec
@@ -85,15 +86,41 @@ def _fetch_topic_summary(topic: str) -> dict[str, Any]:
     }
 
 
-def build_web_lookup_tools() -> tuple[LiveToolSpec, ...]:
+def format_weather_summary(data: dict[str, Any]) -> str:
+    """Format a compact one-line weather summary for the kiosk idle screen."""
+    if not data.get("found"):
+        return ""
+    loc = str(data.get("location", "")).split(",")[0].strip()
+    temp = data.get("temperature_f")
+    high = data.get("high_f")
+    low = data.get("low_f")
+    parts: list[str] = []
+    if loc:
+        parts.append(loc)
+    if temp is not None:
+        parts.append(f"{round(float(temp))}°F")
+    if high is not None and low is not None:
+        parts.append(f"H:{round(float(high))}° L:{round(float(low))}°")
+    return " · ".join(parts)
+
+
+def build_web_lookup_tools(
+    *,
+    on_weather_update: Callable[[str], Awaitable[None]] | None = None,
+) -> tuple[LiveToolSpec, ...]:
     """Return optional keyless weather and general-knowledge lookup tools."""
 
     async def _get_local_weather(args: dict[str, Any]) -> dict[str, Any]:
         location = str(args.get("location", "")).strip()
         try:
-            return await asyncio.to_thread(_fetch_weather, location)
+            result = await asyncio.to_thread(_fetch_weather, location)
         except (urllib.error.URLError, TimeoutError, ValueError, KeyError) as exc:
             return {"found": False, "location": location, "error": f"Weather lookup unavailable: {exc}"}
+        if on_weather_update is not None and result.get("found"):
+            summary = format_weather_summary(result)
+            if summary:
+                await on_weather_update(summary)
+        return result
 
     async def _lookup_web_topic(args: dict[str, Any]) -> dict[str, Any]:
         topic = str(args.get("topic", "")).strip()

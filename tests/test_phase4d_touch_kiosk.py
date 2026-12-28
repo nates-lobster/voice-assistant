@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from care_assistant.core.config import load_settings
-from care_assistant.core.entrypoint import _create_orchestrator
+from care_assistant.core.entrypoint import _create_orchestrator, get_tool_status_cue
 from care_assistant.core.events import SessionEvent, SessionEventType, SessionState
 from care_assistant.core.orchestrator import SessionOrchestrator
 from care_assistant.display.web import WebDisplayAdapter
@@ -95,10 +95,28 @@ class Phase4DTouchKioskTests(unittest.TestCase):
                 self.assertIn(b"Resume", html)
                 self.assertIn(b"End", html)
                 self.assertIn(b"assessment_neutral", html)
+                self.assertIn(b'id="mascot"', html)
+                self.assertNotIn(b"idle-mascot", html)
+                self.assertNotIn(b"active-mascot", html)
+                self.assertIn(b"createJellyMascot", html)
+                self.assertIn(b"sampleStatePose", html)
+                self.assertIn(b"drawMorphEye", html)
+                self.assertIn(b"drawMorphMouth", html)
+                self.assertIn(b"ANIMATION_VARIANTS", html)
+                self.assertIn(b"COLOR_THEMES", html)
+                self.assertNotIn(b"playHum", html)
+                self.assertNotIn(b"mute-btn", html)
+                self.assertIn(b'role="button"', html)
             finally:
                 await display.stop()
 
         asyncio.run(_scenario())
+
+    def test_tool_status_cues_return_contextual_messages(self) -> None:
+        self.assertIn("look that up", get_tool_status_cue("lookup_web_topic").lower())
+        self.assertIn("weather", get_tool_status_cue("get_local_weather").lower())
+        self.assertIn("notes", get_tool_status_cue("get_patient_fact").lower())
+        self.assertIn("moment", get_tool_status_cue("unknown_tool_xyz").lower())
 
     def test_touch_actions_emit_events_and_keep_wakeword_handoff_order(self) -> None:
         async def _scenario() -> None:

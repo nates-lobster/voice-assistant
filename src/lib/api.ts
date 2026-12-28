@@ -70,6 +70,11 @@ export const bridgeApi = {
       method: 'POST',
       body: JSON.stringify({ visual_prompt: visualPrompt }),
     }),
+  sendAction: (payload: { type: string; paused?: boolean; id?: string; label?: string }) =>
+    fetchJson<{ ok: boolean }>('/api/action', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };
 
 export interface LiveEventHandlers {
@@ -77,6 +82,7 @@ export interface LiveEventHandlers {
   onStatus: (payload: { state: LiveSnapshot['state']; message: string; session_id: string | null; updated_at: string }) => void;
   onTranscript: (turn: TranscriptTurn) => void;
   onNotice: (payload: { message: string; updated_at: string }) => void;
+  onScene?: (payload: { scene: string; scene_payload: LiveSnapshot['scene_payload']; updated_at: string }) => void;
   onVisualPrompt: (payload: { visual_prompt: VisualPrompt | null; updated_at: string }) => void;
   onDataUpdated: () => void;
   onConnectionChange: (connected: boolean) => void;
@@ -108,6 +114,15 @@ export function subscribeLiveEvents(handlers: LiveEventHandlers): () => void {
   });
   source.addEventListener('notice', (ev) => {
     handlers.onNotice(JSON.parse((ev as MessageEvent).data) as { message: string; updated_at: string });
+  });
+  source.addEventListener('scene', (ev) => {
+    handlers.onScene?.(
+      JSON.parse((ev as MessageEvent).data) as {
+        scene: string;
+        scene_payload: LiveSnapshot['scene_payload'];
+        updated_at: string;
+      }
+    );
   });
   source.addEventListener('visual_prompt', (ev) => {
     handlers.onVisualPrompt(

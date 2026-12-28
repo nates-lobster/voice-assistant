@@ -15,6 +15,7 @@ import {
 import type {
   AssessmentRun,
   AssessmentScore,
+  KioskScene,
   LiveSnapshot,
   MemoryCandidate,
   OverviewPayload,
@@ -139,6 +140,13 @@ export default function App() {
               })),
             onNotice: (payload) =>
               setLive((prev) => ({ ...prev, notice: payload.message, updated_at: payload.updated_at })),
+            onScene: (payload) =>
+              setLive((prev) => ({
+                ...prev,
+                scene: payload.scene,
+                scene_payload: payload.scene_payload ?? {},
+                updated_at: payload.updated_at,
+              })),
             onVisualPrompt: (payload) =>
               setLive((prev) => ({
                 ...prev,
@@ -271,8 +279,55 @@ export default function App() {
     });
   };
 
-  const handleSimulateState = (nextState: SessionState) => {
-    setLive((prev) => ({ ...prev, state: nextState, updated_at: new Date().toISOString() }));
+  const handleSimulateState = (nextState: SessionState, nextScene?: KioskScene, message?: string) => {
+    setLive((prev) => {
+      const resolvedScene: KioskScene =
+        nextScene ?? (nextState === 'idle' || nextState === 'ended' ? 'idle' : 'active');
+      const weather = prev.scene_payload?.weather ?? 'Portland · 61°F · H:67° L:50°';
+      const nextPayload =
+        resolvedScene === 'choices'
+          ? {
+              weather,
+              prompt: 'Would you like to try a short word game?',
+              options: [
+                { id: 'yes', label: 'Yes' },
+                { id: 'later', label: 'Maybe later' },
+              ],
+            }
+          : resolvedScene === 'assessment_neutral'
+            ? { weather, label: 'Listening — take your time' }
+            : { weather };
+      return {
+        ...prev,
+        state: nextState,
+        message: message ?? '',
+        scene: resolvedScene,
+        scene_payload: nextPayload,
+        updated_at: new Date().toISOString(),
+      };
+    });
+  };
+
+  const handleTabletAction = (payload: {
+    type: string;
+    paused?: boolean;
+    id?: string;
+    label?: string;
+  }) => {
+    if (mode === 'live') {
+      void bridgeApi.sendAction(payload).catch(() => {});
+      return;
+    }
+    if (payload.type === 'start_session') {
+      handleSimulateState('connecting', 'active', 'Waking up…');
+      window.setTimeout(() => handleSimulateState('listening', 'active', ''), 950);
+    } else if (payload.type === 'pause_audio') {
+      handleSimulateState(payload.paused ? 'paused' : 'listening', 'active', '');
+    } else if (payload.type === 'end_session') {
+      handleSimulateState('idle', 'idle', '');
+    } else if (payload.type === 'choice_selected') {
+      handleSimulateState('responding', 'active', '');
+    }
   };
 
   const pendingCandidates = candidates.filter((c) => c.status === 'pending');
@@ -298,6 +353,7 @@ export default function App() {
         kiosk={kiosk}
         previewMode={mode === 'preview'}
         onExit={() => setView('overview')}
+        onAction={handleTabletAction}
         onSimulateState={mode === 'preview' ? handleSimulateState : undefined}
       />
     );

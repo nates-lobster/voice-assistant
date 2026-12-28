@@ -10,10 +10,14 @@ import type {
 
 export const PREVIEW_LIVE: LiveSnapshot = {
   app_name: 'care-assistant',
-  state: 'listening',
-  message: 'Ready to listen',
+  state: 'idle',
+  message: '',
   session_id: 'demo-20261221',
   notice: '',
+  scene: 'idle',
+  scene_payload: {
+    weather: 'Portland · 61°F · H:67° L:50°',
+  },
   visual_prompt: null,
   recent_turns: [
     {

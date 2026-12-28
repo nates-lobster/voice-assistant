@@ -23,12 +23,36 @@ export interface VisualPrompt {
   items?: string[];
 }
 
+export type KioskScene =
+  | 'idle'
+  | 'active'
+  | 'choices'
+  | 'assessment_neutral'
+  | 'incoming_call'
+  | 'in_call';
+
+export interface ChoiceOption {
+  id: string;
+  label: string;
+}
+
+export interface ScenePayload {
+  label?: string;
+  prompt?: string;
+  weather?: string;
+  caller?: string;
+  options?: ChoiceOption[];
+  phase_id?: string;
+}
+
 export interface LiveSnapshot {
   app_name: string;
   state: SessionState;
   message: string;
   session_id: string | null;
   notice: string;
+  scene?: KioskScene | string;
+  scene_payload?: ScenePayload;
   visual_prompt: VisualPrompt | null;
   recent_turns: TranscriptTurn[];
   updated_at: string;

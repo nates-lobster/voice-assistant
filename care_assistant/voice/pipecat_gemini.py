@@ -225,10 +225,10 @@ class PipecatGeminiLiveAdapter:
         words: Sequence[str],
         gap_s: float = 1.0,
     ) -> None:
-        """Exact-timed TTS word delivery requires `VOICE_PIPELINE_MODE=cascaded`."""
+        """Exact-timed TTS word delivery requires `VOICE_PIPELINE_MODE=segmented`."""
         raise NotImplementedError(
-            "speak_timed_sequence requires VOICE_PIPELINE_MODE=cascaded "
-            "(Gemini Live is a single-stream speech-to-speech service)."
+            "speak_timed_sequence requires VOICE_PIPELINE_MODE=segmented "
+            "(unified mode is a single-stream speech-to-speech service)."
         )
 
     async def wait_for_speech_end(

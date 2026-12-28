@@ -471,3 +471,182 @@
   - Live provider smoke test (real STT/LLM/TTS keys) and TTFA/CPU benchmark on Arch Linux and Raspberry Pi 4B remain pending; optional provider extras are not installed in this environment.
 - **Recommended next step:**
   - Pull on Arch Linux, run `uv sync --extra cascaded` (or provider-specific cascaded extra), configure a cascaded provider trio in `.env`, verify `uv run care-assistant --check` reports `Voice pipeline mode: cascaded`, then smoke-test live conversation + `speak_timed_sequence()`. Otherwise proceed to Phase 5B (sync outbox + hub + React caregiver dashboard).
+
+---
+
+### 2026-12-27T19:25-08:00 — Agent B (Architect) — Reconciled web bridge imports + completed Phase 5B (schema v5/sync/hub), 5C weather hook, 5D screen tools, and Phase 6 call hooks
+- **Branch:** `main` (current workspace)
+- **Files touched:**
+  - `care_assistant/display/web.py` (restored `WebBridgeState`, kept standalone HTTP+SSE mode and bridge-backed mode, added `set_weather()`)
+  - `care_assistant/display/tools.py` (new Phase 5D `present_screen_choices` & `clear_screen_scene` live tools)
+  - `care_assistant/core/config.py`, `.env.example` (restored `ENABLE_WEB_DASHBOARD`/`WEB_*`, added `ENABLE_SYNC`/`SYNC_*`)
+  - `care_assistant/core/entrypoint.py` (fixed missing `WebBridgeState`/`build_web_lookup_tools` imports, wired `bridge_state`, `build_screen_tools`, `on_phase_display`, `on_weather_update`, and optional `SyncWorker`)
+  - `care_assistant/memory/sqlite_store.py` (schema v5: `sync_outbox`, `sync_state`, `enqueue_sync_event`, `list_pending_sync_events`, `ack_sync_events`, `get_sync_state`, `update_sync_state`, `apply_remote_sync_pull`)
+  - `care_assistant/sync/__init__.py`, `care_assistant/sync/worker.py` (new Phase 5B async background sync worker with exponential backoff & injectable transport)
+  - `hub/__init__.py`, `hub/store.py`, `hub/server.py`, `hub/README.md` (new zero-dep sync hub server with `scrypt` caregiver auth, hashed device tokens, RBAC, cursor-based sync pull/push)
+  - `care_assistant/assessments/tools.py` (added `on_phase_display` hook for automatic `assessment_neutral` / `yes_no_card` transitions)
+  - `care_assistant/tools/web_lookup.py` (added `format_weather_summary()` and `on_weather_update` callback)
+  - `care_assistant/comms/__init__.py`, `care_assistant/comms/base.py` (reserved Phase 6 `CallAdapter` Protocol, `CALL_SIGNAL_TYPES`, `CallSignalEnvelope`, `NoOpCallAdapter`)
+  - `tests/test_phase5b_sync_and_hub.py`, `tests/test_phase5cd_and_phase6.py`
+  - `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Fixed merge regression across `display/web.py`, `core/config.py`, and `core/entrypoint.py` that broke `test_phase1`, `test_phase4d_touch_kiosk`, `test_phase4e_cascaded`, and `test_phase5` (4 previously failing modules now green).
+  - Implemented Phase 5B device sync (`sync_outbox`/`sync_state` schema v5 + `SyncWorker` strictly outside live voice loop) and minimal stdlib remote hub server (`hub/`) with caregiver auth, RBAC, and TLS reverse-proxy docs.
+  - Implemented Phase 5C weather idle-screen push formatter/hook and Phase 5D interactive screen tools (`present_screen_choices`, automatic `assessment_neutral` / `yes_no_card` display policy transitions).
+  - Reserved Phase 6 `CallAdapter` Protocol and signaling envelope (`call.offer`, `call.answer`, `call.ice`, `call.end`, `call.decline`).
+  - Left `src/` web template files untouched.
+- **Interface / `.env` / SQLite schema changes:**
+  - SQLite `SCHEMA_VERSION = 5` (adds `sync_outbox`, `sync_state`).
+  - Added `.env` keys: `ENABLE_SYNC`, `SYNC_SERVER_URL`, `SYNC_DEVICE_ID`, `SYNC_DEVICE_TOKEN`, `SYNC_INTERVAL_S`.
+  - Restored `ENABLE_WEB_DASHBOARD`, `WEB_HOST`, `WEB_PORT`, `WEB_STATIC_DIR` in `config.py`.
+  - Added `WebBridgeState` back in `care_assistant/display/web.py` and `set_weather()` on `WebDisplayAdapter`.
+  - Added optional `on_phase_display` kwarg on `build_assessment_tools` and `on_weather_update` kwarg on `build_web_lookup_tools`.
+- **Errors / blockers / open questions:**
+  - Verified with `python3 -m unittest discover -s tests` (69/69 tests passing). `uv` and `ruff` are not installed in this container.
+  - Live audio/hardware verification items in `PLAN.md` remain pending on Arch Linux / Raspberry Pi 4B.
+- **Recommended next step:**
+  - Run `uv run pytest && uv run ruff check .` on Arch Linux, verify the remaining live hardware/smoke-test checklist in `PLAN.md`, and connect the remote caregiver dashboard (`src/`) + TLS proxy to `hub/server.py` when ready to deploy.
+
+---
+
+### 2026-12-27T19:35-08:00 — Agent B (Architect) — Synced Care Dashboard Tablet Screen with kiosk & added interactive jelly orb mascot
+- **Branch:** `main` (current workspace)
+- **Files touched:**
+  - `src/components/JellyMascot.tsx` (new canvas physics jelly orb mascot)
+  - `src/components/TabletScreen.tsx`, `src/App.tsx`, `src/types.ts`, `src/lib/api.ts`, `src/lib/previewData.ts`
+  - `care_assistant/display/web.py` (`_default_kiosk_html` updated with identical dark layout & vanilla-JS jelly mascot)
+  - `care_assistant/web/server.py`, `care_assistant/core/entrypoint.py` (added `POST /api/action` forwarding to `SessionOrchestrator.handle_client_action`)
+  - `tests/test_phase4d_touch_kiosk.py`, `tests/test_phase5.py`
+  - `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Replaced the earlier light-theme SVG ring in `TabletScreen.tsx` with the dark `#0f172a` kiosk layout (`Tap to Talk`, `Pause`/`Resume`, `End`, `choices`, `assessment_neutral`, weather slot, call scenes, and preview-mode state/scene switcher).
+  - Created `JellyMascot.tsx` (24-node damped radial spring-mass ring, smooth closed spline, translucent jelly highlights, pointer tracking/wandering pill eyes, blinking, sleeping curved eyes + drifting `z` wisps, asymmetric thinking eyes, animated talking mouth in `responding`, tap-to-squish impulse, `prefers-reduced-motion` support).
+  - Mirrored the same dark layout and vanilla-JS jelly mascot in `care_assistant/display/web.py`'s `_default_kiosk_html` fallback so both Python standalone and React dashboard views stay synced.
+  - Added `POST /api/action` support to `LocalWebBridgeServer` and wired a thread-safe `asyncio.run_coroutine_threadsafe` dispatcher in `core/entrypoint.py`.
+- **Interface / `.env` / SQLite schema changes:**
+  - Added optional `on_client_action` callback parameter on `LocalWebBridgeServer` and `POST /api/action` route.
+  - Added `KioskScene`, `ChoiceOption`, `ScenePayload`, and `scene`/`scene_payload` fields on `LiveSnapshot` in `src/types.ts`.
+  - No `.env` or SQLite schema changes.
+- **Errors / blockers / open questions:**
+  - Live tablet touch & audio verification on physical hardware/LAN browser remains pending.
+- **Recommended next step:**
+  - Preview the Care Dashboard Tablet Screen in browser and test `ENABLE_WEB_DASHBOARD=true` (or `ENABLE_WEB_DISPLAY=true`) on Arch Linux / LAN tablet. Keep `src/components/TabletScreen.tsx` + `JellyMascot.tsx` and `care_assistant/display/web.py` `_default_kiosk_html` in sync going forward.
+
+---
+
+### 2026-12-27T19:45-08:00 — Agent B (Architect) — Reworked tablet UI, gravity jelly mascot, Web Audio thinking hums & tool-call cues
+- **Branch:** `main` (current workspace)
+- **Files touched:**
+  - `src/lib/thinkingAudio.ts` (new offline Web Audio API formant hum/chime engine)
+  - `src/components/JellyMascot.tsx` (gravity + floor squash/bounce, flatter breathing sleeping puddle, energetic hops, thinking dots)
+  - `src/components/TabletScreen.tsx`, `src/App.tsx` (tap mascot to talk, cohesive dark-glass buttons, responsive small-screen sizing, mute toggle, collapsible `Test preview` drawer with tool-cue buttons)
+  - `care_assistant/display/web.py` (`_default_kiosk_html` synced with new layout, gravity mascot, responsive sizing, and Web Audio hums)
+  - `care_assistant/core/entrypoint.py` (added `get_tool_status_cue()` and `_wrap_tool_with_status_cue()` for contextual tool-call cues)
+  - `tests/test_phase4d_touch_kiosk.py`, `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Replaced the separate bulky `Tap to Talk` button with tapping the sleeping jelly mascot directly (with a subtle `"Tap to talk"` hint underneath).
+  - Upgraded mascot physics with real gravity, a grounded floor plane with squishy impact/rebound bounces, gravity-sagged flatter sleeping puddle with calm breathing, energetic state hops, and drifting thinking dots.
+  - Added warm, subtle Web Audio API thinking sounds (`hmm`, `uhh`, rising `lookup`, `wake`, `boing`) with a persistent mute toggle button, unlocked on first user gesture.
+  - Reworked all kiosk buttons (choices, `Pause`/`Resume`, `End`, call `Answer`/`Decline`) into one cohesive dark-glass style, scaled the mascot larger on smaller portrait screens, and tucked preview-only state/tool-cue buttons into a collapsible `Test preview` drawer.
+  - Wrapped registered live tools in `core/entrypoint.py` so web search, weather, memory lookups, and check-ins automatically emit contextual processing phrases (`"Let me look that up for you…"`, `"Let me check the weather for you…"`, `"Let me check my notes…"`, etc.).
+- **Interface / `.env` / SQLite schema changes:**
+  - Added `get_tool_status_cue(tool_name)` helper in `care_assistant/core/entrypoint.py`.
+  - No `.env` or SQLite schema changes.
+- **Errors / blockers / open questions:**
+  - Live audio/tablet hardware verification remains pending.
+- **Recommended next step:**
+  - Preview the reworked Tablet Screen in browser (tap the sleeping mascot to wake it, open `Test preview` to try `Think` and tool cues with sound on), then push via GitHub when ready.
+
+---
+
+### 2026-12-28T08:56-08:00 — Agent B (Architect) — Unified morphing mascot rig, decoupled colors, variants & zero-cut single-canvas transitions
+- **Branch:** `main` (current workspace)
+- **Files touched:**
+  - `src/lib/mascotRig.ts` (new decoupled color themes, unified continuous `MascotPose`, `ANIMATION_VARIANTS`, `sampleStatePose`, `easePoseToward`)
+  - `src/components/JellyMascot.tsx` (rewritten to consume `mascotRig.ts` with continuous `drawMorphEye`/`drawMorphMouth`, wide pseudo-3D gaze + far-eye foreshortening, double-blinks, horizontal `swayX`/`leanX`, energetic hops, and faded `z`/thinking-dot/spark overlays)
+  - `src/components/TabletScreen.tsx` (merged into a single persistent `<JellyMascot>` across `idle ↔ active` + added preview Color theme & Variant pickers in `Test preview`)
+  - `care_assistant/display/web.py` (`_default_kiosk_html` synced 1:1 with single persistent `<canvas id="mascot">`, decoupled `COLOR_THEMES`, `ANIMATION_VARIANTS`, `sampleStatePose`, `drawMorphEye`, `drawMorphMouth`)
+  - `tests/test_phase4d_touch_kiosk.py`, `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Replaced rigid pill/arc branching with a single continuous `MascotPose` vector and morphing eye/mouth renderers so eyes swell rounder, narrow, tilt, curve into sleeping arcs or happy crescents, double-blink, and sweep across a wide pseudo-3D range with foreshortening.
+  - Eliminated the `idle ↔ active` transition cut by rendering one persistent mascot canvas in both React (`TabletScreen.tsx`) and the Python kiosk fallback (`web.py`).
+  - Decoupled color palettes (`auto`, `ocean`, `sage`, `amber`, `lavender`, `coral`, `slate`) completely from animation math so any state or variant renders in any color theme without code changes.
+  - Added multiple animation variants per state that auto-cycle naturally (or can be selected manually in `Test preview`).
+- **Interface / `.env` / SQLite schema changes:**
+  - Added optional `colorTheme` and `variantIndex` props on `JellyMascot`.
+  - No `.env` or SQLite schema changes.
+- **Errors / blockers / open questions:**
+  - Live audio/tablet hardware verification remains pending.
+- **Recommended next step:**
+  - Preview the Tablet Screen in browser, open `Test preview` to switch between states, animation variants, and color themes, and push via GitHub when ready.
+
+---
+
+### 2026-12-28T09:10-08:00 — Agent B (Architect) — Calmed mascot bounce/transition physics & removed synthesized hmm sounds
+- **Branch:** `main` (current workspace)
+- **Files touched:**
+  - `src/lib/mascotRig.ts` (softened `easePoseToward` rates for smoother transitions)
+  - `src/components/JellyMascot.tsx` (softer transition impulses, no sideways kicks, delayed/non-stacking periodic hops, higher damping and lower floor restitution)
+  - `src/components/TabletScreen.tsx` (removed `mascotAudio` hooks and mute button; kept visual status cues and `Test preview` controls)
+  - `src/lib/thinkingAudio.ts` (deleted)
+  - `care_assistant/display/web.py` (removed `#mute-btn` and Web Audio hum synthesizer; mirrored calmed bounce/transition physics 1:1)
+  - `tests/test_phase4d_touch_kiosk.py`, `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Eliminated erratic double-bouncing and snappy transitions by reducing transition impulse magnitudes, resetting the hop timer on every state change so hops never stack mid-air, increasing spring damping, and lowering floor bounce restitution.
+  - Removed all synthesized Web Audio `hmm`/`uhh`/`lookup`/`wake`/`boing` sounds and the mute button so custom audio can be synthesized and plugged in later.
+- **Interface / `.env` / SQLite schema changes:**
+  - Deleted `src/lib/thinkingAudio.ts`.
+  - No `.env` or SQLite schema changes.
+- **Errors / blockers / open questions:**
+  - Live audio/tablet hardware verification remains pending.
+- **Recommended next step:**
+  - Preview the calmer mascot transitions in browser; add custom synthesized sound assets later when ready.
+
+---
+
+### 2026-12-28T09:58-08:00 — Agent B (Architect) — Added Groq + Silero VAD + resident Piper TTS cascaded voice stack
+- **Branch:** `main` (current workspace)
+- **Files touched:**
+  - `pyproject.toml` (added `cascaded-groq` extra: `pipecat-ai[groq,silero,piper,local]` + `piper-tts`)
+  - `.env.example`, `care_assistant/core/config.py` (added `groq` provider for STT/LLM, `GROQ_API_KEY` fallback, `CASCADE_LLM_REASONING_EFFORT="low"`, `VAD_STOP_SECS=0.25`, `PIPER_MODEL_DIR`, `ENABLE_FILLER_AUDIO`, `FILLER_PHRASES`)
+  - `care_assistant/voice/piper_runtime.py` (new resident `PiperVoiceRegistry`, single `espeak-ng` synthesis lock, CPU-only `build_piper_tts_service` enforcing `TextAggregationMode.SENTENCE` and `en_US-ryan-medium` default, and round-robin `FillerAudioBank`)
+  - `care_assistant/voice/pipecat_cascaded.py` (added `GroqSTTService` / `GroqLLMService` using `Settings` API, single-pass `VADProcessor` placed between `pause_gate` and `stt`, optional filler processor on `UserStoppedSpeaking`, and Groq-only 1–2 sentence / 2–4 word opener response pacing addendum)
+  - `care_assistant/core/entrypoint.py` (printed `vad_stop`, Groq `reasoning`, and `filler` status in cascaded `--check`/startup output)
+  - `tests/test_groq_piper_cascaded.py`
+  - `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Implemented the Raspberry Pi 4B drop-in cascaded stack (`VOICE_PIPELINE_MODE=cascaded`, `STT_PROVIDER=groq`, `CASCADE_LLM_PROVIDER=groq`, `TTS_PROVIDER=piper`) while keeping Gemini Live completely intact as default.
+  - Wired `GroqSTTService` (`whisper-large-v3-turbo`) and `GroqLLMService` (`openai/gpt-oss-20b`, configurable to `openai/gpt-oss-120b`, `reasoning_effort="low"`) strictly via Pipecat's `Settings` API with graceful fallback dropping `reasoning_effort` if an older Pipecat release lacks it.
+  - Added single-pass `VADProcessor` upstream of `stt` (with `VAD_STOP_SECS=0.25`) so segmented Groq Whisper receives VAD start/stop frames without running Silero twice on CPU-only Pi 4B.
+  - Built `piper_runtime.py` so the `.onnx` model loads once and stays resident across sessions, all `espeak-ng` synthesis calls are strictly serialized under a shared lock, and optional filler WAVs (`"Got it."`, `"One sec."`, `"Let me check."`) pre-render at startup and play on `UserStoppedSpeaking`.
+- **Interface / `.env` / SQLite schema changes:**
+  - Added `.env` keys: `GROQ_API_KEY`, `CASCADE_LLM_REASONING_EFFORT` (default `"low"`), `VAD_STOP_SECS` (default `0.25`), `PIPER_MODEL_DIR`, `ENABLE_FILLER_AUDIO` (default `false`), `FILLER_PHRASES`.
+  - Extended `STT_PROVIDER` and `CASCADE_LLM_PROVIDER` with `groq`.
+  - Added optional `piper_registry` and `filler_bank` kwargs on `PipecatCascadedAdapter.__init__`.
+  - No SQLite schema changes.
+- **Errors / blockers / open questions:**
+  - Live audio/API testing with `GROQ_API_KEY`, `pipecat-ai[groq,silero,piper]`, and `piper-tts` has not been run in this container (no audio hardware, no `pipecat-ai`, no `uv`/`ruff`).
+- **Recommended next step:**
+  - On Arch Linux or Pi 4B, install `uv sync --extra cascaded-groq`, configure `VOICE_PIPELINE_MODE=cascaded`, `GROQ_API_KEY`, `STT_PROVIDER=groq`, `CASCADE_LLM_PROVIDER=groq`, `TTS_PROVIDER=piper` (optionally `AUDIO_OUTPUT_SAMPLE_RATE=22050` and `ENABLE_FILLER_AUDIO=true`), run `uv run care-assistant --check`, and benchmark live end-to-end latency and CPU usage vs. Gemini Live.
+
+---
+
+### 2026-12-28T10:15-08:00 — Agent B (Architect) — Renamed voice pipeline modes to `unified` and `segmented`
+- **Branch:** `main` (current workspace)
+- **Files touched:**
+  - `care_assistant/core/config.py`, `care_assistant/core/entrypoint.py`
+  - `care_assistant/voice/pipecat_cascaded.py`, `care_assistant/voice/pipecat_gemini.py`
+  - `.env.example`, `pyproject.toml`, `PLAN.md`, `README.md`
+  - `tests/test_phase4e_cascaded.py`, `tests/test_groq_piper_cascaded.py`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Renamed `VOICE_PIPELINE_MODE` values from `gemini_live` / `cascaded` to `unified` (default) / `segmented` across config validation, CLI `--check`/startup output, `.env.example`, docs, and tests.
+  - Renamed `cascaded-groq` optional extra in `pyproject.toml` to `segmented-groq`.
+  - Updated `test_groq_piper_cascaded.py` and `test_phase4e_cascaded.py` accordingly.
+- **Interface / `.env` / SQLite schema changes:**
+  - `VOICE_PIPELINE_MODE` now accepts `unified` (default) or `segmented`.
+  - `pyproject.toml` extra renamed from `cascaded-groq` to `segmented-groq`.
+  - No SQLite schema changes.
+- **Errors / blockers / open questions:**
+  - None (all unit tests pass).
+- **Recommended next step:**
+  - Use `VOICE_PIPELINE_MODE=unified` or `VOICE_PIPELINE_MODE=segmented` in local `.env` and install `uv sync --extra segmented-groq` for the Groq + Silero + Piper stack.

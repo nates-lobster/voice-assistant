@@ -17,7 +17,7 @@ from typing import Any
 
 from care_assistant.core.events import TranscriptTurn, utc_now_iso
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -167,6 +167,24 @@ CREATE TABLE IF NOT EXISTS interaction_preferences (
     pref_value_json TEXT NOT NULL DEFAULT '{}',
     rationale TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    acked_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_outbox_pending
+    ON sync_outbox(acked_at, id);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+    device_id TEXT PRIMARY KEY,
+    last_pulled_cursor TEXT NOT NULL DEFAULT '',
+    last_synced_at TEXT
 );
 """
 
@@ -1117,4 +1135,219 @@ class SQLiteMemoryStore:
             }
             for row in rows
         ]
+
+    # --- Phase 5B: Append-only sync_outbox & sync_state cursor ---
+
+    def enqueue_sync_event(
+        self,
+        entity_type: str,
+        entity_id: str,
+        payload: dict[str, Any],
+    ) -> int:
+        """Append an outbound record mutation for asynchronous HTTPS hub sync."""
+        clean_type = entity_type.strip()
+        clean_id = entity_id.strip()
+        if not clean_type or not clean_id:
+            raise ValueError("entity_type and entity_id must be non-empty.")
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO sync_outbox (entity_type, entity_id, payload_json, created_at, acked_at)
+                VALUES (?, ?, ?, ?, NULL)
+                """,
+                (clean_type, clean_id, json.dumps(payload), utc_now_iso()),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_pending_sync_events(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Return unacknowledged outbound sync events in FIFO order."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, entity_type, entity_id, payload_json, created_at, acked_at
+                FROM sync_outbox
+                WHERE acked_at IS NULL
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "entity_type": str(row["entity_type"]),
+                "entity_id": str(row["entity_id"]),
+                "payload": json.loads(row["payload_json"] or "{}"),
+                "created_at": str(row["created_at"]),
+                "acked_at": row["acked_at"],
+            }
+            for row in rows
+        ]
+
+    def ack_sync_events(self, event_ids: list[int]) -> int:
+        """Mark outbound sync events as acknowledged by the remote hub."""
+        clean_ids = [int(eid) for eid in event_ids]
+        if not clean_ids:
+            return 0
+        placeholders = ", ".join("?" for _ in clean_ids)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE sync_outbox SET acked_at = ? WHERE id IN ({placeholders}) AND acked_at IS NULL",
+                [utc_now_iso(), *clean_ids],
+            )
+            return int(cur.rowcount or 0)
+
+    def get_sync_state(self, device_id: str) -> dict[str, Any]:
+        """Fetch sync cursor state for a device (returns empty cursor if unseen)."""
+        clean_id = device_id.strip()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT device_id, last_pulled_cursor, last_synced_at
+                FROM sync_state
+                WHERE device_id = ?
+                """,
+                (clean_id,),
+            ).fetchone()
+        if row is None:
+            return {
+                "device_id": clean_id,
+                "last_pulled_cursor": "",
+                "last_synced_at": None,
+            }
+        return {
+            "device_id": str(row["device_id"]),
+            "last_pulled_cursor": str(row["last_pulled_cursor"] or ""),
+            "last_synced_at": row["last_synced_at"],
+        }
+
+    def update_sync_state(
+        self,
+        device_id: str,
+        *,
+        last_pulled_cursor: str | None = None,
+        last_synced_at: str | None = None,
+    ) -> None:
+        """Persist updated remote pull cursor and last successful sync timestamp."""
+        clean_id = device_id.strip()
+        if not clean_id:
+            raise ValueError("device_id must be non-empty.")
+        current = self.get_sync_state(clean_id)
+        cursor_val = (
+            current["last_pulled_cursor"]
+            if last_pulled_cursor is None
+            else str(last_pulled_cursor)
+        )
+        synced_val = last_synced_at if last_synced_at is not None else utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO sync_state (device_id, last_pulled_cursor, last_synced_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(device_id) DO UPDATE SET
+                    last_pulled_cursor = excluded.last_pulled_cursor,
+                    last_synced_at = excluded.last_synced_at
+                """,
+                (clean_id, cursor_val, synced_val),
+            )
+
+    def apply_remote_sync_pull(
+        self,
+        *,
+        patient_facts: list[dict[str, Any]] | None = None,
+        candidate_notes: list[dict[str, Any]] | None = None,
+        schedule_rules: list[dict[str, Any]] | None = None,
+    ) -> dict[str, int]:
+        """Apply caregiver-approved updates pulled from the optional HTTPS sync hub."""
+        counts = {"patient_facts": 0, "candidate_notes": 0, "schedule_rules": 0}
+        now = utc_now_iso()
+        with self._connect() as conn:
+            for fact in patient_facts or []:
+                key = str(fact.get("fact_key", "")).strip()
+                category = str(fact.get("category", "")).strip()
+                value = str(fact.get("fact_value", "")).strip()
+                if not key or not category:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO patient_facts (fact_key, category, fact_value, source, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(fact_key) DO UPDATE SET
+                        category = excluded.category,
+                        fact_value = excluded.fact_value,
+                        source = excluded.source,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        key,
+                        category,
+                        value,
+                        str(fact.get("source", "sync_hub")).strip() or "sync_hub",
+                        str(fact.get("updated_at", now)),
+                    ),
+                )
+                counts["patient_facts"] += 1
+
+            for note in candidate_notes or []:
+                cid = note.get("id")
+                decision = str(note.get("status", "")).strip().lower()
+                if cid is None or decision not in {"approved", "rejected", "contextualized"}:
+                    continue
+                cur = conn.execute(
+                    """
+                    UPDATE memory_candidates
+                    SET status = ?, caregiver_note = ?, reviewed_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        decision,
+                        str(note.get("caregiver_note", "")).strip(),
+                        str(note.get("reviewed_at", now)),
+                        int(cid),
+                    ),
+                )
+                counts["candidate_notes"] += int(cur.rowcount or 0)
+
+            for rule in schedule_rules or []:
+                rule_id = str(rule.get("rule_id", "")).strip()
+                task_type = str(rule.get("task_type", "")).strip()
+                if not rule_id or not task_type:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO schedule_rules (
+                        rule_id, task_type, protocol_id, target_frequency,
+                        preferred_windows_json, quiet_hours_json, min_gap_minutes,
+                        max_proactive_per_day, priority, enabled, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(rule_id) DO UPDATE SET
+                        task_type = excluded.task_type,
+                        protocol_id = excluded.protocol_id,
+                        target_frequency = excluded.target_frequency,
+                        preferred_windows_json = excluded.preferred_windows_json,
+                        quiet_hours_json = excluded.quiet_hours_json,
+                        min_gap_minutes = excluded.min_gap_minutes,
+                        max_proactive_per_day = excluded.max_proactive_per_day,
+                        priority = excluded.priority,
+                        enabled = excluded.enabled,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        rule_id,
+                        task_type,
+                        str(rule.get("protocol_id", "")).strip(),
+                        str(rule.get("target_frequency", "1/day")).strip(),
+                        json.dumps(rule.get("preferred_windows", [])),
+                        json.dumps(rule.get("quiet_hours", {"start": "21:00", "end": "08:00"})),
+                        max(0, int(rule.get("min_gap_minutes", 90))),
+                        max(0, int(rule.get("max_proactive_per_day", 3))),
+                        int(rule.get("priority", 50)),
+                        1 if rule.get("enabled", True) else 0,
+                        str(rule.get("updated_at", now)),
+                    ),
+                )
+                counts["schedule_rules"] += 1
+        return counts
+
 

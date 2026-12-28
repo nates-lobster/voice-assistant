@@ -55,12 +55,12 @@ uv sync --extra voice --extra dev
 # With optional Raspberry Pi GPIO sensors (Phase 4) and/or offline wakeword (Phase 4A)
 uv sync --extra voice --extra rpi --extra wakeword
 
-# Optional cascaded voice pipeline (Phase 4E; default provider combo Silero + Deepgram + Cartesia)
-uv sync --extra cascaded
-# Or swap provider extras: --extra cascaded-anthropic / cascaded-openai / cascaded-local
+# Optional segmented voice pipeline (Phase 4E)
+uv sync --extra segmented-groq
+# Or swap provider extras: --extra cascaded / cascaded-anthropic / cascaded-openai / cascaded-local
 ```
 
-Set `VOICE_PIPELINE_MODE=cascaded` and configure `STT_PROVIDER`, `CASCADE_LLM_PROVIDER`, `TTS_PROVIDER` (plus keys/models/voice) in `.env`. Leave `VOICE_PIPELINE_MODE=gemini_live` (default) for the standard single-stream Gemini Live loop.
+Set `VOICE_PIPELINE_MODE=segmented` and configure `STT_PROVIDER`, `CASCADE_LLM_PROVIDER`, `TTS_PROVIDER` (plus keys/models/voice) in `.env`. Leave `VOICE_PIPELINE_MODE=unified` (default) for the standard single-stream Gemini Live loop.
 
 ### Raspberry Pi 4B & Sensor Trigger Notes (Phase 4)
 

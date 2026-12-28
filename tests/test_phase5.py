@@ -94,12 +94,14 @@ class Phase5Tests(unittest.TestCase):
             )
 
             bridge = WebBridgeState(app_name="test-app")
+            received_actions: list[dict[str, object]] = []
             server = LocalWebBridgeServer(
                 host="127.0.0.1",
                 port=0,
                 bridge_state=bridge,
                 store=store,
                 static_dir=static_dir,
+                on_client_action=received_actions.append,
             )
             server.start()
             try:
@@ -152,6 +154,17 @@ class Phase5Tests(unittest.TestCase):
                 with urllib.request.urlopen(prompt_req) as resp:
                     self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
                 self.assertEqual(bridge.snapshot()["visual_prompt"]["title"], "Words")
+
+                # Tablet touch action forwards to on_client_action callback.
+                action_req = urllib.request.Request(
+                    f"{base}/api/action",
+                    data=json.dumps({"type": "start_session"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(action_req) as resp:
+                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+                self.assertEqual(received_actions, [{"type": "start_session"}])
             finally:
                 server.stop()
 
