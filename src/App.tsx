@@ -130,15 +130,34 @@ export default function App() {
                 state: payload.state,
                 message: payload.message,
                 session_id: payload.session_id,
+                scene:
+                  payload.state === 'idle' || payload.state === 'ended'
+                    ? 'idle'
+                    : prev.scene === 'idle' || (payload.state === 'connecting' && prev.scene === 'assessment_neutral')
+                      ? 'active'
+                      : prev.scene,
                 updated_at: payload.updated_at,
               })),
             onTranscript: (turn) =>
-              setLive((prev) => ({
-                ...prev,
-                session_id: turn.session_id,
-                recent_turns: [...prev.recent_turns.slice(-39), turn],
-                updated_at: turn.timestamp,
-              })),
+              setLive((prev) => {
+                const normalize = (s: string) =>
+                  s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+                const last = prev.recent_turns[prev.recent_turns.length - 1];
+                const isDup =
+                  last !== undefined &&
+                  last.session_id === turn.session_id &&
+                  last.role === turn.role &&
+                  normalize(last.text) === normalize(turn.text);
+                if (isDup) {
+                  return prev;
+                }
+                return {
+                  ...prev,
+                  session_id: turn.session_id,
+                  recent_turns: [...prev.recent_turns.slice(-39), turn],
+                  updated_at: turn.timestamp,
+                };
+              }),
             onNotice: (payload) =>
               setLive((prev) => ({ ...prev, notice: payload.message, updated_at: payload.updated_at })),
             onScene: (payload) =>

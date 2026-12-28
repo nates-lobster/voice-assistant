@@ -60,12 +60,13 @@ logger = logging.getLogger(__name__)
 DEFAULT_GROQ_STT_MODEL = "whisper-large-v3-turbo"
 DEFAULT_GROQ_LLM_MODEL = "openai/gpt-oss-20b"
 
-# Applied strictly inside cascaded mode so Gemini Live prompts remain untouched.
+# Applied strictly inside segmented Groq mode so Gemini Live prompts remain untouched.
 CASCADED_RESPONSE_STYLE_INSTRUCTION = (
     "## Voice Response Pacing\n\n"
-    "- Keep replies short and conversational: 1 to 2 sentences maximum.\n"
-    "- Write complete, natural sentences with clear punctuation and avoid tiny clipped "
-    "one- or two-word filler fragments so spoken pace and tone stay calm and consistent."
+    "- Speak in a relaxed, natural rhythm: usually 1 to 3 complete sentences, and "
+    "longer when telling a story, reminiscing, or guiding an activity.\n"
+    "- Use clear punctuation and avoid tiny clipped one- or two-word filler fragments "
+    "so spoken pace and tone stay calm and consistent."
 )
 
 
@@ -227,6 +228,13 @@ class PipecatCascadedAdapter:
         )
         _register_aggregator_transcript_handlers(user_agg, assistant_agg, self._tracker)
 
+        whole_turn_buffer: Any | None = None
+        if (
+            self.settings.tts_provider == "piper"
+            and self.settings.piper_synthesis_mode == "turn"
+        ):
+            whole_turn_buffer = _build_whole_turn_text_buffer(mods)
+
         filler_processor: Any | None = None
         if (
             self.settings.enable_filler_audio
@@ -250,7 +258,10 @@ class PipecatCascadedAdapter:
         stages.append(stt)
         if user_agg is not None:
             stages.append(user_agg)
-        stages.extend([llm, tts])
+        stages.append(llm)
+        if whole_turn_buffer is not None:
+            stages.append(whole_turn_buffer)
+        stages.append(tts)
         if filler_processor is not None:
             stages.append(filler_processor)
         stages.extend([output_observer, transport_output])
@@ -663,6 +674,19 @@ def _import_cascaded_pipecat() -> dict[str, Any]:
         "AssistantTextFrameTypes": _optional_frame_types(
             frames_mod, ("TTSTextFrame", "LLMTextFrame", "TextFrame")
         )[:1],
+        "LLMTextFrameTypes": _optional_frame_types(
+            frames_mod, ("LLMTextFrame", "TextFrame")
+        ),
+        "TextFrame": getattr(frames_mod, "TextFrame", None)
+        or getattr(frames_mod, "LLMTextFrame", None),
+        "LLMResponseStartFrameTypes": _optional_frame_types(
+            frames_mod, ("LLMFullResponseStartFrame",)
+        ),
+        "LLMResponseEndFrameTypes": _optional_frame_types(
+            frames_mod, ("LLMFullResponseEndFrame",)
+        ),
+        "EndFrameTypes": _optional_frame_types(frames_mod, ("EndFrame",)),
+        "CancelFrameTypes": _optional_frame_types(frames_mod, ("CancelFrame",)),
         "ResponseStartFrameTypes": _optional_frame_types(
             frames_mod, ("LLMFullResponseStartFrame", "BotStartedSpeakingFrame")
         ),
@@ -801,6 +825,89 @@ def _build_user_aggregator_params(
             return params_cls()
 
 
+def _build_whole_turn_text_buffer(mods: dict[str, Any]) -> Any | None:
+    """Buffer LLM text deltas until response end so TTS synthesizes one full turn.
+
+    Eliminates per-sentence pitch/tone shifts on local Piper when the upstream LLM
+    streams quickly enough that waiting for the full reply adds minimal latency.
+    ``TTSSpeakFrame`` (used by hardware-timed word lists) bypasses the buffer.
+    """
+    frame_processor_cls = mods.get("FrameProcessor")
+    text_cls = mods.get("TextFrame")
+    llm_text_types = mods.get("LLMTextFrameTypes") or ()
+    llm_start_types = mods.get("LLMResponseStartFrameTypes") or ()
+    llm_end_types = mods.get("LLMResponseEndFrameTypes") or ()
+    end_types = mods.get("EndFrameTypes") or ()
+    cancel_types = mods.get("CancelFrameTypes") or ()
+    tts_speak_cls = mods.get("TTSSpeakFrame")
+    if (
+        frame_processor_cls is None
+        or text_cls is None
+        or not llm_text_types
+        or not llm_start_types
+        or not llm_end_types
+    ):
+        return None
+
+    class _WholeTurnTextBufferProcessor(frame_processor_cls):  # type: ignore[misc,valid-type]
+        def __init__(self) -> None:
+            super().__init__()
+            self._buffering = False
+            self._chunks: list[str] = []
+
+        def _flush_text(self) -> str:
+            if not self._chunks:
+                return ""
+            combined = "".join(self._chunks).strip()
+            self._chunks.clear()
+            return combined
+
+        async def process_frame(self, frame: Any, direction: Any) -> None:
+            await super().process_frame(frame, direction)
+
+            if tts_speak_cls is not None and isinstance(frame, tts_speak_cls):
+                await self.push_frame(frame, direction)
+                return
+
+            if cancel_types and isinstance(frame, cancel_types):
+                self._buffering = False
+                self._chunks.clear()
+                await self.push_frame(frame, direction)
+                return
+
+            if end_types and isinstance(frame, end_types):
+                combined = self._flush_text()
+                self._buffering = False
+                if combined:
+                    await self.push_frame(text_cls(combined), direction)
+                await self.push_frame(frame, direction)
+                return
+
+            if isinstance(frame, llm_start_types):
+                self._buffering = True
+                self._chunks.clear()
+                await self.push_frame(frame, direction)
+                return
+
+            if isinstance(frame, llm_end_types):
+                combined = self._flush_text()
+                self._buffering = False
+                if combined:
+                    await self.push_frame(text_cls(combined), direction)
+                await self.push_frame(frame, direction)
+                return
+
+            if self._buffering and isinstance(frame, llm_text_types):
+                chunk_text = getattr(frame, "text", None)
+                if isinstance(chunk_text, str):
+                    self._chunks.append(chunk_text)
+                    return
+
+            await self.push_frame(frame, direction)
+
+    return _WholeTurnTextBufferProcessor()
+
+
 def _build_filler_processor(
     mods: dict[str, Any],
     *,
@@ -808,10 +915,21 @@ def _build_filler_processor(
     tracker: TranscriptAndAudioTracker,
     is_suppressed: Callable[[], bool],
     min_interval_s: float = 1.5,
+    min_reply_gap_s: float = 0.5,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], Any] = asyncio.sleep,
 ) -> Any | None:
-    """Create a processor that emits a pre-rendered filler clip on UserStoppedSpeaking."""
+    """Create a processor that emits a pre-rendered filler clip on UserStoppedSpeaking.
+
+    After emitting a filler clip, holds back the first frame of the real reply audio
+    until ``clip_duration + min_reply_gap_s`` has elapsed so the filler is never cut
+    off and generation has an extra breathing window to finish cleanly.
+    """
     frame_processor_cls = mods.get("FrameProcessor")
     output_audio_cls = mods.get("OutputAudioRawFrame")
+    output_audio_types = mods.get("OutputAudioFrameTypes") or (
+        (output_audio_cls,) if output_audio_cls is not None else ()
+    )
     started_types = mods.get("UserStartedSpeakingFrameTypes") or ()
     stopped_types = mods.get("UserStoppedSpeakingFrameTypes") or ()
     if frame_processor_cls is None or output_audio_cls is None or not stopped_types:
@@ -822,16 +940,20 @@ def _build_filler_processor(
             super().__init__()
             self._fired_for_turn = False
             self._last_fired_at = 0.0
+            self._waiting_for_reply_audio = False
+            self._reply_earliest_at = 0.0
 
         async def process_frame(self, frame: Any, direction: Any) -> None:
             await super().process_frame(frame, direction)
             if started_types and isinstance(frame, started_types):
                 self._fired_for_turn = False
+                self._waiting_for_reply_audio = False
+                self._reply_earliest_at = 0.0
                 await self.push_frame(frame, direction)
                 return
 
             if isinstance(frame, stopped_types):
-                now = time.monotonic()
+                now = clock()
                 await self.push_frame(frame, direction)
                 if (
                     self._fired_for_turn
@@ -845,12 +967,29 @@ def _build_filler_processor(
                     return
                 self._fired_for_turn = True
                 self._last_fired_at = now
+                bytes_per_sec = max(1, clip.sample_rate * 2 * clip.num_channels)
+                clip_duration_s = len(clip.pcm_bytes) / bytes_per_sec
+                self._reply_earliest_at = now + clip_duration_s + max(0.0, min_reply_gap_s)
+                self._waiting_for_reply_audio = True
                 filler_frame = output_audio_cls(
                     audio=clip.pcm_bytes,
                     sample_rate=clip.sample_rate,
                     num_channels=clip.num_channels,
                 )
                 await self.push_frame(filler_frame, direction)
+                return
+
+            if (
+                self._waiting_for_reply_audio
+                and output_audio_types
+                and isinstance(frame, output_audio_types)
+            ):
+                remaining = self._reply_earliest_at - clock()
+                self._waiting_for_reply_audio = False
+                self._reply_earliest_at = 0.0
+                if remaining > 0:
+                    await sleep(remaining)
+                await self.push_frame(frame, direction)
                 return
 
             await self.push_frame(frame, direction)
@@ -1035,12 +1174,13 @@ def _build_stt_service(settings: Settings) -> Any:
         )
         api_key = settings.stt_api_key or settings.groq_api_key
         model = settings.stt_model or DEFAULT_GROQ_STT_MODEL
-        fields = {"model": model}
+        fields = {"model": model, "language": "en"}
         return _build_pipecat_service(
             service_cls,
             base_kwargs={"api_key": api_key},
             settings_fields=fields,
-            legacy_kwargs=fields,
+            optional_settings_keys=("language",),
+            legacy_kwargs={"model": model},
         )
     raise VoiceDependencyError(f"Unsupported STT_PROVIDER: {provider!r}")
 

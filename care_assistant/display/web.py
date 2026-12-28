@@ -89,11 +89,35 @@ class WebBridgeState:
             self._message = message
             if session_id is not None:
                 self._session_id = session_id
-            if state in {SessionState.IDLE, SessionState.ENDED} and self._scene == "active":
+            if state in {SessionState.IDLE, SessionState.ENDED} and self._scene != "idle":
+                weather = self._scene_payload.get("weather")
                 self._scene = "idle"
-                self._scene_payload = {}
-            elif state not in {SessionState.IDLE, SessionState.ENDED} and self._scene == "idle":
-                self._scene = "active"
+                self._scene_payload = {"weather": weather} if weather else {}
+                self._emit_locked(
+                    "scene",
+                    {
+                        "scene": self._scene,
+                        "scene_payload": dict(self._scene_payload),
+                        "updated_at": utc_now_iso(),
+                    },
+                )
+            elif state not in {SessionState.IDLE, SessionState.ENDED} and self._scene in {"idle", "assessment_neutral"}:
+                if self._scene == "idle":
+                    weather = self._scene_payload.get("weather")
+                    self._scene = "active"
+                    self._scene_payload = {"weather": weather} if weather else {}
+                elif state is SessionState.CONNECTING:
+                    weather = self._scene_payload.get("weather")
+                    self._scene = "active"
+                    self._scene_payload = {"weather": weather} if weather else {}
+                    self._emit_locked(
+                        "scene",
+                        {
+                            "scene": self._scene,
+                            "scene_payload": dict(self._scene_payload),
+                            "updated_at": utc_now_iso(),
+                        },
+                    )
             self._updated_at = utc_now_iso()
             self._emit_locked(
                 "status",
@@ -1107,11 +1131,13 @@ class WebDisplayAdapter:
     async def show_status(self, state: SessionState, message: str = "") -> None:
         self._state = state
         self._status_message = message
-        if state in {SessionState.IDLE, SessionState.ENDED} and self._scene == "active":
+        if state in {SessionState.IDLE, SessionState.ENDED} and self._scene != "idle":
             self._scene = "idle"
-            self._scene_payload = {}
-        elif state not in {SessionState.IDLE, SessionState.ENDED} and self._scene == "idle":
-            self._scene = "active"
+            self._scene_payload = {"weather": self._weather} if self._weather else {}
+        elif state not in {SessionState.IDLE, SessionState.ENDED} and self._scene in {"idle", "assessment_neutral"}:
+            if self._scene == "idle" or state is SessionState.CONNECTING:
+                self._scene = "active"
+                self._scene_payload = {"weather": self._weather} if self._weather else {}
         if self.bridge_state is not None:
             self.bridge_state.update_status(state, message)
         await self._broadcast()

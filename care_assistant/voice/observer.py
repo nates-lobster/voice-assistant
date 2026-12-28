@@ -9,6 +9,7 @@ from __future__ import annotations
 import array
 import asyncio
 import math
+import re
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -42,6 +43,45 @@ def _join_text_delta(buffer: str, chunk: str) -> str:
     ):
         return buffer + chunk
     return buffer + chunk
+
+
+_WHISPER_TRAILING_GHOST_RE = re.compile(
+    r"(?:^|(?<=[.!?…])\s+|(?<=,)\s+)\s*"
+    r"(?:thank\s+you(?:\s+so\s+much|\s+very\s+much)?(?:\s+for\s+(?:watching|listening))?|"
+    r"thanks\s+for\s+(?:watching|listening)|"
+    r"subtitles?\s+by\s+[^.!?]+|"
+    r"please\s+subscribe)"
+    r"[.!?…]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def clean_whisper_transcript(text: str) -> str:
+    """Clean trailing Whisper silence hallucinations while preserving genuine phrases.
+
+    - If another sentence precedes a trailing ghost phrase (e.g. ``"I like tea. Thank you."``
+      or ``"Thank you. Thank you."``), only the trailing ghost copy is stripped.
+    - If the entire utterance is a single ``"Thank you."``, it is left intact.
+    """
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return ""
+    while True:
+        match = _WHISPER_TRAILING_GHOST_RE.search(cleaned)
+        if not match:
+            break
+        prefix = cleaned[: match.start()].strip()
+        if not prefix:
+            # Standalone phrase — keep it so a genuine "Thank you." is never dropped.
+            break
+        cleaned = prefix.rstrip(",; ")
+        if not cleaned:
+            return ""
+    return cleaned
+
+
+def _normalize_transcript_key(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
 
 
 class HalfDuplexAudioGate:
@@ -188,6 +228,7 @@ class TranscriptAndAudioTracker:
         self._assistant_buffer = ""
         self._last_assistant_chunk = ""
         self._last_emitted_assistant_key = ""
+        self._recent_assistant_keys: deque[tuple[str, float]] = deque(maxlen=16)
         self._last_user_text = ""
         self._last_speech_at: float | None = None
         self._processing_started_at: float | None = None
@@ -299,14 +340,32 @@ class TranscriptAndAudioTracker:
                 "If you hear nothing, check OUTPUT_DEVICE_INDEX / speaker mute / PipeWire routing."
             )
 
+    def _was_recently_emitted_assistant(self, norm: str, *, window_s: float = 20.0) -> bool:
+        if not norm:
+            return False
+        now = self._clock()
+        for prev_key, emitted_at in self._recent_assistant_keys:
+            if (now - emitted_at) > window_s:
+                continue
+            if prev_key == norm:
+                return True
+        return False
+
+    def _record_emitted_assistant(self, norm: str) -> None:
+        if not norm:
+            return
+        self._last_emitted_assistant_key = norm
+        self._recent_assistant_keys.append((norm, self._clock()))
+
     async def record_response_started(self) -> None:
-        self._last_emitted_assistant_key = ""
+        # Keep _recent_assistant_keys intact so a second BotStartedSpeakingFrame
+        # cannot wipe dedup state before on_assistant_turn_stopped arrives.
         self._last_assistant_chunk = ""
         if self.current_state not in {SessionState.RESPONDING, SessionState.PAUSED}:
             await self.set_state(SessionState.PROCESSING, "Model preparing response...")
 
     async def record_user_transcript(self, text: str) -> None:
-        cleaned = " ".join(text.split())
+        cleaned = clean_whisper_transcript(text)
         if not cleaned or cleaned == self._last_user_text:
             return
         self._last_user_text = cleaned
@@ -329,17 +388,17 @@ class TranscriptAndAudioTracker:
 
     async def record_assistant_turn_final(self, text: str) -> None:
         """Accept a finalized assistant message (e.g. aggregator hook) without duplicating."""
-        cleaned = text.strip()
+        cleaned = " ".join(text.split())
         if not cleaned:
             return
-        norm = " ".join(cleaned.lower().split())
         if self._assistant_buffer.strip():
             # Streaming buffer is already populated for this turn; flush that instead.
             await self.flush_assistant_turn()
             return
-        if norm and norm == self._last_emitted_assistant_key:
+        norm = _normalize_transcript_key(cleaned)
+        if self._was_recently_emitted_assistant(norm):
             return
-        self._last_emitted_assistant_key = norm
+        self._record_emitted_assistant(norm)
         self._last_user_text = ""
         if self.on_transcript is not None:
             await self.on_transcript(
@@ -348,7 +407,7 @@ class TranscriptAndAudioTracker:
 
     async def flush_assistant_turn(self, *, return_to_listening: bool = True) -> None:
         """Emit any buffered assistant text and warn if a turn produced zero audio."""
-        text = self._assistant_buffer.strip()
+        text = " ".join(self._assistant_buffer.split())
         audio_in_turn = self.output_audio_chunks_in_turn
         self._assistant_buffer = ""
         self._last_assistant_chunk = ""
@@ -357,9 +416,9 @@ class TranscriptAndAudioTracker:
         self.last_turn_ended_at = self._clock()
 
         if text:
-            norm = " ".join(text.lower().split())
-            if norm != self._last_emitted_assistant_key:
-                self._last_emitted_assistant_key = norm
+            norm = _normalize_transcript_key(text)
+            if not self._was_recently_emitted_assistant(norm):
+                self._record_emitted_assistant(norm)
                 self._last_user_text = ""
                 if self.on_transcript is not None:
                     await self.on_transcript(

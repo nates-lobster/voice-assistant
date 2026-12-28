@@ -41,6 +41,7 @@ def build_assessment_tools(
     get_session_turns: Callable[[], list[TranscriptTurn]],
     on_delay_scheduled: Callable[[str, str, str], str | None] | None = None,
     on_phase_display: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
+    speak_timed_sequence: Callable[[list[str], float], Awaitable[None]] | None = None,
 ) -> tuple[LiveToolSpec, ...]:
     """Build administration-only live tools backed by loaded JSON protocols and SQLite."""
 
@@ -160,16 +161,24 @@ def build_assessment_tools(
                 status="in_progress",
             )
             await _emit_phase_display(protocol.phases[0])
+            phase_payload = protocol.to_phase_payload(0)
+            read_hint = (
+                " Because read_list=true, call read_phase_words_timed(run_id) to read the words "
+                "at exact steady 1-second hardware-timed intervals instead of reading them yourself."
+                if protocol.phases[0].read_list and speak_timed_sequence is not None
+                else ""
+            )
             return {
                 "started": True,
                 "run_id": run_id,
                 "phase_gated": True,
                 "instruction": (
                     "Deliver ONLY this phase now. Follow administration_guidelines strictly. "
-                    "Do NOT score, grade, diagnose, or reveal future lists. "
+                    "Do NOT score, grade, diagnose, or reveal future lists."
+                    f"{read_hint} "
                     "When the speaker finishes this phase, call advance_assessment_phase."
                 ),
-                "protocol": protocol.to_phase_payload(0),
+                "protocol": phase_payload,
             }
 
         return {
@@ -206,6 +215,7 @@ def build_assessment_tools(
                 phase_log=meta["phase_log"],
                 exchange_transcript=meta["accumulated_turns"],
             )
+            await _clear_phase_display()
             return {
                 "advanced": False,
                 "all_phases_complete": True,
@@ -268,10 +278,19 @@ def build_assessment_tools(
             exchange_transcript=meta["accumulated_turns"],
         )
         await _emit_phase_display(next_phase)
+        read_hint = (
+            " Call read_phase_words_timed(run_id) to deliver the word list at exact steady timing."
+            if next_phase.read_list and speak_timed_sequence is not None
+            else ""
+        )
         return {
             "advanced": True,
             "paused_for_delay": False,
             "run_id": run_id,
+            "instruction": (
+                "Deliver ONLY this phase now."
+                f"{read_hint}"
+            ).strip(),
             "protocol": protocol.to_phase_payload(next_idx),
         }
 
@@ -379,7 +398,50 @@ def build_assessment_tools(
             "note": "Exchange transcript saved for separate post-session rubric analysis.",
         }
 
-    return (
+    async def _read_phase_words_timed(args: dict[str, Any]) -> dict[str, Any]:
+        run_id = str(args.get("run_id", "")).strip()
+        meta = active_runs.get(run_id)
+        if meta is None:
+            return {"spoken": False, "error": f"No active run {run_id!r}."}
+        protocol = protocols.get(meta["protocol_id"])
+        if protocol is None:
+            return {"spoken": False, "error": f"Protocol {meta['protocol_id']!r} not loaded."}
+        phase_idx = int(meta["current_phase_index"])
+        phase = protocol.phases[phase_idx]
+        words: list[str] = []
+        if phase.stimuli_list and phase.stimuli_list in protocol.word_lists:
+            words = [
+                str(entry["word"]).strip()
+                for entry in protocol.word_lists[phase.stimuli_list]
+                if str(entry.get("word", "")).strip()
+            ]
+        elif phase.stimuli:
+            words = [str(w).strip() for w in phase.stimuli if str(w).strip()]
+        if not words:
+            return {"spoken": False, "error": "Current phase has no word list to read."}
+        if speak_timed_sequence is None:
+            return {
+                "spoken": False,
+                "words": words,
+                "error": "Hardware-timed sequence playback is unavailable in this voice mode.",
+            }
+        raw_gap = args.get("gap_s", 1.0)
+        try:
+            gap_s = max(0.3, min(4.0, float(raw_gap)))
+        except (TypeError, ValueError):
+            gap_s = 1.0
+        await speak_timed_sequence(words, gap_s)
+        return {
+            "spoken": True,
+            "word_count": len(words),
+            "gap_s": gap_s,
+            "instruction": (
+                "The word list has been read aloud at steady exact timing. "
+                "Do NOT repeat the words — invite the speaker to tell you every word they remember."
+            ),
+        }
+
+    specs: list[LiveToolSpec] = [
         LiveToolSpec(
             name="list_assessment_protocols",
             description=(
@@ -470,4 +532,28 @@ def build_assessment_tools(
             required=("run_id",),
             handler=_finish_assessment_run,
         ),
-    )
+    ]
+    if speak_timed_sequence is not None:
+        specs.append(
+            LiveToolSpec(
+                name="read_phase_words_timed",
+                description=(
+                    "Read the current phase's word list aloud directly through TTS with exact "
+                    "steady pauses between words (bypassing LLM pacing). Use this whenever a "
+                    "phase has read_list=true."
+                ),
+                properties={
+                    "run_id": {
+                        "type": "string",
+                        "description": "Exact run_id returned by start_assessment_run.",
+                    },
+                    "gap_s": {
+                        "type": "number",
+                        "description": "Pause in seconds between words (default 1.0).",
+                    },
+                },
+                required=("run_id",),
+                handler=_read_phase_words_timed,
+            )
+        )
+    return tuple(specs)

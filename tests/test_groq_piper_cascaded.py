@@ -25,6 +25,7 @@ from care_assistant.voice.pipecat_cascaded import (
     _build_stt_service,
     _build_tts_service,
     _build_user_aggregator_params,
+    _build_whole_turn_text_buffer,
     append_cascaded_response_style,
 )
 from care_assistant.voice.piper_runtime import (
@@ -134,6 +135,28 @@ class _FakeUserStopped:
 
 
 class _FakeVADUserStopped:
+    pass
+
+
+class _FakeTextFrame:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+class _FakeLLMTextFrame(_FakeTextFrame):
+    pass
+
+
+class _FakeTTSSpeakFrame:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+class _FakeLLMStart:
+    pass
+
+
+class _FakeLLMEnd:
     pass
 
 
@@ -259,6 +282,7 @@ class GroqPiperCascadedTests(unittest.TestCase):
         self.assertEqual(settings.vad_stop_secs, 0.25)
         self.assertEqual(settings.piper_length_scale, 1.15)
         self.assertEqual(settings.piper_sentence_silence, 0.25)
+        self.assertEqual(settings.piper_synthesis_mode, "turn")
         self.assertFalse(settings.enable_filler_audio)
         self.assertEqual(settings.filler_phrases, ("Got it.", "One sec.", "Let me check."))
 
@@ -291,6 +315,8 @@ class GroqPiperCascadedTests(unittest.TestCase):
             load_settings(environ=_groq_env(VAD_STOP_SECS="0"))
         with self.assertRaises(ConfigError):
             load_settings(environ=_groq_env(CASCADE_LLM_REASONING_EFFORT="turbo"))
+        with self.assertRaises(ConfigError):
+            load_settings(environ=_groq_env(PIPER_SYNTHESIS_MODE="token"))
 
         parsed_fillers = load_settings(
             environ=_groq_env(
@@ -317,7 +343,10 @@ class GroqPiperCascadedTests(unittest.TestCase):
         self.assertIsInstance(stt, _FakeGroqSTT)
         self.assertEqual(stt.kwargs["api_key"], "gsk-test-secret")
         self.assertNotIn("model", stt.kwargs)
-        self.assertEqual(stt.kwargs["settings"].kwargs, {"model": DEFAULT_GROQ_STT_MODEL})
+        self.assertEqual(
+            stt.kwargs["settings"].kwargs,
+            {"model": DEFAULT_GROQ_STT_MODEL, "language": "en"},
+        )
 
         with patch(
             "care_assistant.voice.pipecat_cascaded._load_service_class",
@@ -500,10 +529,16 @@ class GroqPiperCascadedTests(unittest.TestCase):
                 "UserStartedSpeakingFrameTypes": (_FakeUserStarted,),
                 "UserStoppedSpeakingFrameTypes": (_FakeUserStopped,),
                 "AssistantTextFrameTypes": (),
+                "LLMTextFrameTypes": (_FakeLLMTextFrame, _FakeTextFrame),
+                "TextFrame": _FakeTextFrame,
+                "LLMResponseStartFrameTypes": (_FakeLLMStart,),
+                "LLMResponseEndFrameTypes": (_FakeLLMEnd,),
+                "EndFrameTypes": (),
+                "CancelFrameTypes": (),
                 "ResponseStartFrameTypes": (),
                 "TurnEndFrameTypes": (),
                 "ErrorFrameTypes": (),
-                "TTSSpeakFrame": None,
+                "TTSSpeakFrame": _FakeTTSSpeakFrame,
                 "LLMContext": _FakeContext,
                 "LLMContextAggregatorPair": _FakeAggregatorPair,
                 "LLMUserAggregatorParams": _FakeUserParams,
@@ -562,6 +597,7 @@ class GroqPiperCascadedTests(unittest.TestCase):
                     "groq-stt",
                     "user",
                     "groq-llm",
+                    "_WholeTurnTextBufferProcessor",
                     "piper-tts",
                     "_FillerAudioProcessor",
                     "_TranscriptAndAudioObserver",
@@ -573,12 +609,99 @@ class GroqPiperCascadedTests(unittest.TestCase):
 
         asyncio.run(_scenario())
 
+    def test_whole_turn_text_buffer_combines_turn_and_bypasses_tts_speak(self) -> None:
+        async def _scenario() -> None:
+            mods = {
+                "FrameProcessor": _FakeFrameProcessor,
+                "TextFrame": _FakeTextFrame,
+                "LLMTextFrameTypes": (_FakeLLMTextFrame, _FakeTextFrame),
+                "LLMResponseStartFrameTypes": (_FakeLLMStart,),
+                "LLMResponseEndFrameTypes": (_FakeLLMEnd,),
+                "EndFrameTypes": (),
+                "CancelFrameTypes": (),
+                "TTSSpeakFrame": _FakeTTSSpeakFrame,
+            }
+            buf = _build_whole_turn_text_buffer(mods)
+            assert buf is not None
+
+            await buf.process_frame(_FakeLLMStart(), "down")
+            await buf.process_frame(_FakeLLMTextFrame("Good morning. "), "down")
+            await buf.process_frame(_FakeLLMTextFrame("The sun is out!"), "down")
+            # Nothing emitted until response end so Piper synthesizes the entire reply once.
+            self.assertEqual(len([f for f, _d in buf.pushed if isinstance(f, _FakeTextFrame)]), 0)
+
+            await buf.process_frame(_FakeLLMEnd(), "down")
+            emitted_text = [f.text for f, _d in buf.pushed if isinstance(f, _FakeTextFrame)]
+            self.assertEqual(emitted_text, ["Good morning. The sun is out!"])
+            # Combined text must arrive BEFORE LLMFullResponseEndFrame.
+            frame_types = [type(f) for f, _d in buf.pushed]
+            self.assertLess(
+                frame_types.index(_FakeTextFrame),
+                frame_types.index(_FakeLLMEnd),
+            )
+
+            # TTSSpeakFrame (timed word lists) passes straight through untouched.
+            speak = _FakeTTSSpeakFrame("apple")
+            await buf.process_frame(speak, "down")
+            self.assertIs(buf.pushed[-1][0], speak)
+
+        asyncio.run(_scenario())
+
+    def test_filler_waits_clip_duration_plus_500ms_before_reply_audio(self) -> None:
+        async def _scenario() -> None:
+            now = {"t": 10.0}
+            sleeps: list[float] = []
+
+            async def _fake_sleep(seconds: float) -> None:
+                sleeps.append(seconds)
+                now["t"] += seconds
+
+            # 0.4s clip at 22050 Hz mono 16-bit PCM = 22050 * 2 * 0.4 = 17640 bytes
+            clip_bytes = b"\x01\x00" * int(DEFAULT_PIPER_SAMPLE_RATE * 0.4)
+            bank = FillerAudioBank.prerender(
+                ("One sec.",),
+                voice_obj=object(),
+                synthesizer=lambda _v, _p: (clip_bytes, DEFAULT_PIPER_SAMPLE_RATE),
+            )
+            tracker = TranscriptAndAudioTracker("sess-gap")
+            mods = {
+                "FrameProcessor": _FakeFrameProcessor,
+                "OutputAudioRawFrame": _FakeOutputAudio,
+                "OutputAudioFrameTypes": (_FakeOutputAudio,),
+                "UserStartedSpeakingFrameTypes": (_FakeUserStarted,),
+                "UserStoppedSpeakingFrameTypes": (_FakeUserStopped,),
+            }
+            proc = _build_filler_processor(
+                mods,
+                filler_bank=bank,
+                tracker=tracker,
+                is_suppressed=lambda: False,
+                min_interval_s=0.0,
+                min_reply_gap_s=0.5,
+                clock=lambda: now["t"],
+                sleep=_fake_sleep,
+            )
+            assert proc is not None
+
+            await proc.process_frame(_FakeUserStopped(), "down")
+            # Reply arrives only 0.2s later while the 0.4s filler is still playing.
+            now["t"] = 10.2
+            reply_frame = _FakeOutputAudio(audio=b"\x02\x00" * 16)
+            await proc.process_frame(reply_frame, "down")
+
+            # Must wait remaining 0.2s of clip + 0.5s breathing pause = 0.7s.
+            self.assertEqual(len(sleeps), 1)
+            self.assertAlmostEqual(sleeps[0], 0.7, places=2)
+            self.assertIs(proc.pushed[-1][0], reply_frame)
+
+        asyncio.run(_scenario())
+
     def test_append_cascaded_response_style_is_idempotent(self) -> None:
         once = append_cascaded_response_style("Warm companion.")
         twice = append_cascaded_response_style(once)
         self.assertEqual(once, twice)
-        self.assertIn("1 to 2 sentences maximum", once)
-        self.assertIn("complete, natural sentences", once)
+        self.assertIn("usually 1 to 3 complete sentences", once)
+        self.assertIn("clear punctuation", once)
         # Ensure base Gemini Live persona.md was not altered.
         persona_text = Path("prompts/persona.md").read_text(encoding="utf-8")
         self.assertNotIn("Voice Response Pacing", persona_text)

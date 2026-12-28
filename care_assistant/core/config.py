@@ -18,6 +18,7 @@ _TURN_DETECTION_MODES = {"silence", "smart_turn"}
 _REASONING_EFFORT_VALUES = {"", "none", "default", "low", "medium", "high"}
 _KEYLESS_STT_PROVIDERS = {"faster_whisper"}
 _KEYLESS_TTS_PROVIDERS = {"piper", "kokoro"}
+_PIPER_SYNTHESIS_MODES = {"turn", "sentence"}
 _DEFAULT_FILLER_PHRASES = ("Got it.", "One sec.", "Let me check.")
 
 
@@ -68,6 +69,7 @@ class Settings:
     piper_model_dir: str = ""
     piper_length_scale: float = 1.15
     piper_sentence_silence: float = 0.25
+    piper_synthesis_mode: str = "turn"
     enable_filler_audio: bool = False
     filler_phrases: tuple[str, ...] = _DEFAULT_FILLER_PHRASES
     turn_detection_mode: str = "silence"
@@ -220,6 +222,11 @@ class Settings:
             errors.append("PIPER_LENGTH_SCALE must be > 0.")
         if self.piper_sentence_silence < 0:
             errors.append("PIPER_SENTENCE_SILENCE must be >= 0.")
+        if self.piper_synthesis_mode not in _PIPER_SYNTHESIS_MODES:
+            errors.append(
+                f"Invalid PIPER_SYNTHESIS_MODE: {self.piper_synthesis_mode!r} "
+                "(expected 'turn' or 'sentence')."
+            )
         return errors
 
     def redacted_summary(self) -> dict[str, object]:
@@ -243,6 +250,7 @@ class Settings:
             "piper_model_dir": self.piper_model_dir or "(default cache)",
             "piper_length_scale": self.piper_length_scale,
             "piper_sentence_silence": self.piper_sentence_silence,
+            "piper_synthesis_mode": self.piper_synthesis_mode,
             "enable_filler_audio": self.enable_filler_audio,
             "turn_detection_mode": self.turn_detection_mode,
             "vad_stop_secs": self.vad_stop_secs,
@@ -612,6 +620,15 @@ def load_settings(
     if piper_sentence_silence < 0:
         raise ConfigError("PIPER_SENTENCE_SILENCE must be >= 0.")
 
+    piper_synthesis_mode = (
+        source.get("PIPER_SYNTHESIS_MODE", "").strip().lower() or "turn"
+    )
+    if piper_synthesis_mode not in _PIPER_SYNTHESIS_MODES:
+        raise ConfigError(
+            f"Invalid PIPER_SYNTHESIS_MODE: {piper_synthesis_mode!r} "
+            "(expected 'turn' or 'sentence')."
+        )
+
     raw_filler_phrases = source.get("FILLER_PHRASES", "").strip()
     if raw_filler_phrases:
         parsed_fillers = tuple(
@@ -677,6 +694,7 @@ def load_settings(
         piper_model_dir=source.get("PIPER_MODEL_DIR", "").strip(),
         piper_length_scale=piper_length_scale,
         piper_sentence_silence=piper_sentence_silence,
+        piper_synthesis_mode=piper_synthesis_mode,
         enable_filler_audio=_parse_bool(
             source.get("ENABLE_FILLER_AUDIO"),
             default=False,

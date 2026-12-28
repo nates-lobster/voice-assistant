@@ -264,6 +264,12 @@ def _create_orchestrator(
                 if callable(show_fn):
                     await show_fn(scene, payload)
 
+            speak_timed_fn = (
+                (lambda words, gap_s: voice.speak_timed_sequence(words, gap_s=gap_s))
+                if settings.voice_pipeline_mode == "segmented"
+                and hasattr(voice, "speak_timed_sequence")
+                else None
+            )
             tools.extend(
                 build_assessment_tools(
                     protocols,
@@ -272,6 +278,7 @@ def _create_orchestrator(
                     get_session_turns=orchestrator.get_session_turns,
                     on_delay_scheduled=on_delay,
                     on_phase_display=_on_phase_display,
+                    speak_timed_sequence=speak_timed_fn,
                 )
             )
             rubric_analyzer = (
@@ -350,7 +357,9 @@ _TOOL_STATUS_CUES: dict[str, str] = {
     "present_screen_choices": "Let me put those options up…",
     "clear_screen_scene": "One moment…",
     "start_assessment": "One moment, getting that ready…",
+    "start_assessment_run": "One moment, getting that ready…",
     "advance_assessment_phase": "One moment, moving to the next step…",
+    "read_phase_words_timed": "Listening carefully — reading the list…",
     "resume_assessment_run": "Let me pull that back up…",
     "list_pending_assessment_runs": "Let me check what is paused…",
     "end_conversation": "Wrapping up…",

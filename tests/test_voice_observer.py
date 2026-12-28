@@ -6,9 +6,13 @@ import asyncio
 import struct
 import unittest
 
+from care_assistant.assessments.registry import load_assessment_protocols
+from care_assistant.assessments.tools import build_assessment_tools
 from care_assistant.core.events import SessionState, TranscriptTurn
+from care_assistant.display.web import WebBridgeState
 from care_assistant.voice.observer import (
     TranscriptAndAudioTracker,
+    clean_whisper_transcript,
     compute_pcm16_rms,
     wait_for_tracker_speech_end,
 )
@@ -233,6 +237,113 @@ class VoiceObserverTests(unittest.TestCase):
             # No TurnEndFrame ever arrives, but audio stopped 1.3s ago -> fallback exits.
             now = 1.3
             await asyncio.wait_for(task, timeout=1.0)
+
+        asyncio.run(_scenario())
+
+    def test_clean_whisper_transcript_strips_trailing_ghost_only(self) -> None:
+        self.assertEqual(clean_whisper_transcript("I like tea. Thank you."), "I like tea.")
+        self.assertEqual(clean_whisper_transcript("Thank you. Thank you."), "Thank you.")
+        self.assertEqual(clean_whisper_transcript("Thank you."), "Thank you.")
+        self.assertEqual(
+            clean_whisper_transcript("Sounds lovely. Thanks for watching!"),
+            "Sounds lovely.",
+        )
+
+    def test_assistant_dedup_survives_response_started(self) -> None:
+        async def _scenario() -> None:
+            turns: list[TranscriptTurn] = []
+
+            async def _on_transcript(turn: TranscriptTurn) -> None:
+                turns.append(turn)
+
+            tracker = TranscriptAndAudioTracker("s-dup", on_transcript=_on_transcript)
+            await tracker.record_assistant_text("Hello, it is a sunny afternoon.")
+            await tracker.flush_assistant_turn()
+            # Simulates BotStartedSpeakingFrame hitting output_observer before assistant_agg fires.
+            await tracker.record_response_started()
+            await tracker.record_assistant_turn_final("Hello, it is a sunny afternoon.")
+
+            self.assertEqual(len(turns), 1)
+            self.assertEqual(turns[0].text, "Hello, it is a sunny afternoon.")
+
+            # User transcript also strips trailing Whisper ghost phrase.
+            await tracker.record_user_transcript("We had soup for lunch. Thank you.")
+            self.assertEqual(len(turns), 2)
+            self.assertEqual(turns[1].text, "We had soup for lunch.")
+
+        asyncio.run(_scenario())
+
+    def test_web_bridge_resets_stuck_assessment_neutral_scene(self) -> None:
+        bridge = WebBridgeState(app_name="test-app")
+        bridge.set_scene("assessment_neutral", {"label": "Take your time", "weather": "62°F Sunny"})
+        bridge.update_status(SessionState.ENDED, "done")
+        snap = bridge.snapshot()
+        self.assertEqual(snap["scene"], "idle")
+        self.assertEqual(snap["scene_payload"].get("weather"), "62°F Sunny")
+
+        bridge.set_scene("assessment_neutral", {"label": "Take your time", "weather": "62°F Sunny"})
+        bridge.update_status(SessionState.CONNECTING, "waking")
+        snap2 = bridge.snapshot()
+        self.assertEqual(snap2["scene"], "active")
+        self.assertEqual(snap2["scene_payload"].get("weather"), "62°F Sunny")
+
+    def test_read_phase_words_timed_and_scene_clear_on_completion(self) -> None:
+        class _FakeMemory:
+            def start_assessment_run(self, **_kwargs) -> None:  # type: ignore[no-untyped-def]
+                pass
+
+            def update_assessment_run_phase(self, **_kwargs) -> None:  # type: ignore[no-untyped-def]
+                pass
+
+            def finish_assessment_run(self, **_kwargs) -> None:  # type: ignore[no-untyped-def]
+                pass
+
+        async def _scenario() -> None:
+            from pathlib import Path
+
+            protocols = load_assessment_protocols(Path("assessments"))
+            spoken: list[tuple[list[str], float]] = []
+            scenes: list[tuple[str, dict]] = []
+
+            async def _speak_timed(words: list[str], gap_s: float) -> None:
+                spoken.append((list(words), gap_s))
+
+            async def _on_scene(scene: str, payload: dict) -> None:
+                scenes.append((scene, dict(payload)))
+
+            tools = {
+                spec.name: spec
+                for spec in build_assessment_tools(
+                    protocols,
+                    _FakeMemory(),  # type: ignore[arg-type]
+                    get_active_session_id=lambda: "sess-cvlt",
+                    get_session_turns=lambda: [],
+                    on_phase_display=_on_scene,
+                    speak_timed_sequence=_speak_timed,
+                )
+            }
+            self.assertIn("read_phase_words_timed", tools)
+            start = await tools["start_assessment_run"].handler({"protocol_id": "cvlt_style_v1"})
+            self.assertTrue(start["started"])
+            run_id = start["run_id"]
+            self.assertEqual(scenes[-1][0], "assessment_neutral")
+
+            read_res = await tools["read_phase_words_timed"].handler({"run_id": run_id, "gap_s": 1.2})
+            self.assertTrue(read_res["spoken"])
+            self.assertEqual(len(spoken), 1)
+            self.assertEqual(spoken[0][1], 1.2)
+            self.assertGreater(len(spoken[0][0]), 0)
+
+            # Advance through remaining phases of story_retell_exercise_v1 to verify display resets.
+            story_start = await tools["start_assessment_run"].handler(
+                {"protocol_id": "story_retell_exercise_v1"}
+            )
+            story_run_id = story_start["run_id"]
+            for _ in range(10):
+                adv = await tools["advance_assessment_phase"].handler({"run_id": story_run_id})
+                if adv.get("all_phases_complete"):
+                    break
+            self.assertEqual(scenes[-1][0], "active")
 
         asyncio.run(_scenario())
 

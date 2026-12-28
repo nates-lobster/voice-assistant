@@ -6,6 +6,7 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
 
 from care_assistant.analysis.base import NoOpPostSessionAnalyzer, PostSessionAnalyzer
@@ -235,6 +236,9 @@ class SessionOrchestrator:
             include_checkins=self.settings.features.enable_checkins,
             app_name=self.settings.app_name,
         )
+        session_context = self._build_session_context()
+        if session_context:
+            system_prompt = f"{system_prompt.rstrip()}\n\n---\n\n{session_context}"
 
         self._active_session_id = session_id
         self._paused = False
@@ -263,7 +267,107 @@ class SessionOrchestrator:
 
         self._state = SessionState.LISTENING
         self._reset_idle_timer()
+        await self._reset_stuck_scene("active")
         await self.display.show_status(self._state, f"Session {session_id} started ({event.source}).")
+
+    def _get_display_snapshot(self) -> dict[str, Any] | None:
+        bridge = getattr(self.display, "bridge_state", None)
+        if bridge is not None and callable(getattr(bridge, "snapshot", None)):
+            try:
+                snap = bridge.snapshot()
+                if isinstance(snap, dict):
+                    return snap
+            except Exception:
+                return None
+        snapshot_fn = getattr(self.display, "snapshot", None)
+        if callable(snapshot_fn):
+            try:
+                snap = snapshot_fn()
+                if isinstance(snap, dict):
+                    return snap
+            except Exception:
+                return None
+        # Check CompositeDisplayAdapter sub-adapters.
+        for child in getattr(self.display, "adapters", ()) or ():
+            child_bridge = getattr(child, "bridge_state", None)
+            if child_bridge is not None and callable(getattr(child_bridge, "snapshot", None)):
+                try:
+                    snap = child_bridge.snapshot()
+                    if isinstance(snap, dict):
+                        return snap
+                except Exception:
+                    continue
+            child_snap = getattr(child, "snapshot", None)
+            if callable(child_snap):
+                try:
+                    snap = child_snap()
+                    if isinstance(snap, dict):
+                        return snap
+                except Exception:
+                    continue
+        return None
+
+    async def _reset_stuck_scene(self, target_scene: str) -> None:
+        show_scene = getattr(self.display, "show_scene", None)
+        if not callable(show_scene):
+            return
+        snap = self._get_display_snapshot()
+        if snap is None:
+            return
+        current_scene = str(snap.get("scene", "")).strip().lower()
+        if target_scene == "active" and current_scene == "assessment_neutral":
+            weather = (snap.get("scene_payload") or {}).get("weather")
+            await show_scene("active", {"weather": weather} if weather else {})
+        elif target_scene == "idle" and current_scene and current_scene != "idle":
+            weather = (snap.get("scene_payload") or {}).get("weather")
+            await show_scene("idle", {"weather": weather} if weather else {})
+
+    def _build_session_context(self) -> str:
+        now = datetime.now().astimezone()
+        hour = now.hour
+        if 5 <= hour < 12:
+            part_of_day = "morning"
+        elif 12 <= hour < 17:
+            part_of_day = "afternoon"
+        elif 17 <= hour < 21:
+            part_of_day = "evening"
+        else:
+            part_of_day = "night"
+
+        lines = [
+            "## Current Context",
+            "",
+            f"- Local date and time: {now.strftime('%A, %B')} {now.day}, {now.year} "
+            f"at {now.strftime('%I:%M %p').lstrip('0')} ({part_of_day}).",
+        ]
+
+        snap = self._get_display_snapshot()
+        if snap is not None:
+            weather = str((snap.get("scene_payload") or {}).get("weather", "")).strip()
+            if weather:
+                lines.append(f"- Local weather: {weather}.")
+
+        if self.memory is not None and self.settings.features.enable_memory:
+            try:
+                facts = list(self.memory.list_patient_facts())[:8]
+            except Exception:
+                facts = []
+            if facts:
+                lines.append("- Verified profile details & routines (read-only):")
+                for fact in facts:
+                    key = getattr(fact, "fact_key", None) or (fact.get("fact_key") if isinstance(fact, dict) else "")
+                    category = getattr(fact, "category", None) or (fact.get("category") if isinstance(fact, dict) else "")
+                    value = getattr(fact, "fact_value", None) or (fact.get("fact_value") if isinstance(fact, dict) else "")
+                    if value:
+                        label = f"{category} / {key}" if category and key else (key or category or "note")
+                        lines.append(f"  - {label}: {value}")
+
+        lines.append(
+            "- Use these cues naturally when opening or continuing conversation "
+            "(for example, time-of-day routines, outdoor weather, or favorite topics). "
+            "Do not read them back like a list or invent details that are not listed."
+        )
+        return "\n".join(lines)
 
     async def _toggle_pause(self, event: SessionEvent) -> None:
         if self._active_session_id is None:
@@ -301,6 +405,7 @@ class SessionOrchestrator:
                 self.memory.end_session(session_id, status="completed")
 
         self._state = SessionState.ENDED
+        await self._reset_stuck_scene("idle")
         await self.display.show_status(self._state, f"Session {session_id} ended.")
 
         # Post-session analysis runs strictly AFTER the live voice loop has stopped.
