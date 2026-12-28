@@ -326,6 +326,21 @@ class SQLiteMemoryStore:
             ).fetchone()
         return dict(row) if row is not None else None
 
+    def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
+        """List recent sessions ordered newest-first for caregiver review."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT session_id, started_at, ended_at, trigger_source,
+                       model_name, prompt_version, status
+                FROM sessions
+                ORDER BY started_at DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def append_transcript(self, turn: TranscriptTurn) -> None:
         metadata_json = json.dumps(turn.metadata) if turn.metadata else None
         with self._connect() as conn:

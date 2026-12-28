@@ -223,6 +223,9 @@ class Settings:
             "demo_idle_timeout_s": self.demo_idle_timeout_s,
             "sensor_type": self.sensor_type or "(disabled)",
             "wakeword_model": self.wakeword_model if self.features.enable_wakeword else "(disabled)",
+            "web_bridge": f"http://{self.web_host}:{self.web_port}"
+            if self.features.enable_web_dashboard
+            else "(disabled)",
             "features": {
                 "enable_memory": self.features.enable_memory,
                 "enable_triggers": self.features.enable_triggers,
