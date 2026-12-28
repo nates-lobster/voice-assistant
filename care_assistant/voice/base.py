@@ -29,3 +29,11 @@ class VoiceSessionAdapter(Protocol):
     async def stop(self) -> None:
         """Close the live session and release audio devices cleanly."""
         ...
+
+    async def speak_timed_sequence(
+        self,
+        words: Sequence[str],
+        gap_s: float = 1.0,
+    ) -> None:
+        """Optional standardized timed word delivery (supported by cascaded mode)."""
+        ...

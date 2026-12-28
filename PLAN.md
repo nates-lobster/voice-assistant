@@ -15,7 +15,15 @@
 | **Phase 3** | Optional post-session async reasoning hook (e.g., Claude Haiku 5.5) | Code Complete (live check pending) | Agent B (built here) |
 | **Phase 4** | Raspberry Pi 4B (`aarch64`) portability + real sensor trigger adapter | Code Complete (Pi hardware validation pending) | Agent B + Agent A |
 | **Phase 4A** | Optional offline wakeword trigger (`WakeWordTriggerAdapter`) | Code Complete (live wakeword test pending) | Agent A / Agent B |
-| **Phase 5** | Decoupled read-only caregiver dashboard | Pending | Agent B (UI/Design) |
+| **Phase 4B** | Phase-gated CVLT-style assessment runner, deterministic scorer & memory exercises | Code Complete (live test pending) | Agent B |
+| **Phase 4C** | Local cron scheduler, adaptive timing & `ProactivePolicyGate` | Code Complete (sensor/entrypoint wiring pending) | Agent B |
+| **Phase 4D** | Touch-to-activate from patient kiosk screen | Code Complete (browser preview pending) | Agent B |
+| **Phase 4E** | Optional cascaded STT → LLM → TTS adapter (`VOICE_PIPELINE_MODE=cascaded`) | Code Complete (live provider benchmark pending) | Agent B |
+| **Phase 5A** | Localhost/LAN web kiosk bridge (`WebDisplayAdapter` + `CompositeDisplayAdapter`) | Code Complete (live preview pending) | Agent B |
+| **Phase 5B** | `sync_outbox` worker, HTTPS sync hub (auth/RBAC) & remote React caregiver dashboard | Planned | Agent B (UI/Design) + Agent A |
+| **Phase 5C** | Optional web/weather tool (`ENABLE_WEB_SEARCH`) feeding kiosk idle screen | Planned | Agent A |
+| **Phase 5D** | Live `present_screen_choices` tool & CVLT recognition Yes/No cards | Planned | Agent A / Agent B |
+| **Phase 6** | Caregiver–patient voice/video calling (hooks reserved; media stack undecided) | Future Goal | TBD |
 
 ---
 
@@ -23,8 +31,8 @@
 
 Do **not** violate any of these without explicit project-owner approval and an update to this file:
 
-- **Single-Stream Speech-to-Speech Only:** Use **Pipecat + Gemini Live** directly (`16 kHz` input / `24 kHz` output PCM). **Do NOT** build a cascaded VAD -> STT -> LLM -> TTS pipeline.
-- **No External Infrastructure:** Python 3.10+, `uv` (`pyproject.toml`), and built-in `sqlite3` (single local file under `data/`). **No** Docker, Redis, Postgres, Firebase, or cloud servers.
+- **Gemini Live Default + Optional Cascaded Adapter:** Default live voice uses **Pipecat + Gemini Live** single-stream speech-to-speech (`VOICE_PIPELINE_MODE=gemini_live`, `16 kHz` input / `24 kHz` output PCM). An **optional** cascaded STT → LLM → TTS pipeline (`VOICE_PIPELINE_MODE=cascaded`, Phase 4E) is approved *behind the same `VoiceSessionAdapter` Protocol* for exact-paced CVLT word delivery, swappable LLMs/voices, and dedicated STT transcripts — never breaking Gemini Live as the default.
+- **Local-First Core, Optional Remote Sync Hub:** The device core voice loop runs standalone on Python 3.10+, `uv` (`pyproject.toml`), and built-in `sqlite3` (single local file under `data/`) with zero required external infrastructure. Multi-device remote caregiver access uses an **optional** thin HTTPS sync hub (caregiver login, device registry, RBAC, outbox sync) gated behind `ENABLE_SYNC=false` — never required for offline voice operation.
 - **Standalone Core Loop:** The core voice loop must run cleanly with all optional feature flags disabled.
 - **Strictly Non-Diagnostic:** No medical advice, diagnosis, or clinical claims in prompts, tool descriptions, logs, or summaries. Use **synthetic/simulated patient data only**.
 - **Async Reasoning Outside Live Loop:** Any post-session LLM (e.g., Claude Haiku 5.5) runs strictly *after* `end_session`. Never place it inside the live audio loop.
@@ -74,7 +82,7 @@ Any change to these signatures, event names, `.env` keys, or SQLite tables **mus
 - `TranscriptTurn` (dataclass): `session_id`, `role` (`"user" | "assistant" | "system"`), `text`, `timestamp`, `metadata`
 
 ### `care_assistant.core.config`
-- `Settings` (dataclass): loaded from `.env` via `load_settings()` — exposes `app_name`, `gemini_api_key`, `gemini_live_model`, `gemini_live_voice`, `silence_timeout_ms`, `allow_barge_in`, `vad_start_sensitivity`, `vad_end_sensitivity`, `noise_gate_rms`, `echo_tail_ms`, `audio_input_sample_rate`, `audio_output_sample_rate`, `input_device_index`, `output_device_index`, `prompts_dir`, `sqlite_db_path`, feature flags, sensor trigger config (`sensor_*`), wakeword config (`wakeword_*`), post-session hook config, `log_level`, `environment`.
+- `Settings` (dataclass): loaded from `.env` via `load_settings()` — exposes `app_name`, `gemini_api_key`, `gemini_live_model`, `gemini_live_voice`, cascaded voice config (`voice_pipeline_mode`, `stt_provider`, `stt_api_key`, `stt_model`, `cascade_llm_provider`, `cascade_llm_model`, `cascade_llm_api_key`, `cascade_llm_base_url`, `tts_provider`, `tts_api_key`, `tts_voice`, `turn_detection_mode`), `silence_timeout_ms`, `allow_barge_in`, `vad_start_sensitivity`, `vad_end_sensitivity`, `noise_gate_rms`, `echo_tail_ms`, `audio_input_sample_rate`, `audio_output_sample_rate`, `input_device_index`, `output_device_index`, `prompts_dir`, `sqlite_db_path`, feature flags, sensor trigger config (`sensor_*`), wakeword config (`wakeword_*`), post-session hook config, `log_level`, `environment`.
 - `FeatureFlags` (dataclass): `enable_memory`, `enable_triggers`, `enable_checkins`, `enable_web_search`, `enable_post_session_analysis`, `enable_display_adapter`, `enable_sensor_trigger`, `enable_wakeword`.
 
 ### `care_assistant.triggers.base`
@@ -90,13 +98,20 @@ Any change to these signatures, event names, `.env` keys, or SQLite tables **mus
   - `async show_transcript(turn: TranscriptTurn) -> None`
   - `async show_notice(message: str) -> None`
 - Phase 1 fallback: `TerminalDisplayAdapter`.
+- Phase 5A/4D kiosk: `WebDisplayAdapter` accepts `on_client_action: Callable[[dict[str, Any]], Awaitable[None]]`; the default kiosk HTML sends `start_session`, `pause_audio` (with optional `paused` bool), `end_session`, and `choice_selected` actions to `POST /api/action`.
+
+### `care_assistant.core.orchestrator`
+- `SessionOrchestrator.handle_client_action(action: dict[str, Any]) -> None`: translates kiosk touch actions into `SessionEvent`s with `source="display:touch"` (`start_session`, `pause_audio`, `end_session`) and resolves pending screen choices (`choice_selected`).
+- `SessionOrchestrator.wait_for_choice(timeout_s: float | None = None) -> dict[str, Any] | None`: pending choice resolver for interactive kiosk prompts.
 
 ### `care_assistant.voice.base`
 - `VoiceSessionAdapter` (`Protocol`):
   - `async start(session_id: str, system_prompt: str, tools: Sequence[Any] = ()) -> None`
   - `async set_paused(paused: bool) -> None`
   - `async stop() -> None`
-- Phase 1 implementation: Pipecat `LocalAudioTransport` + `GeminiLiveLLMService` (single-stream speech-to-speech, tunable `SILENCE_TIMEOUT_MS` / `ALLOW_BARGE_IN`, side-channel transcript callbacks).
+- Phase 1 implementation: `PipecatGeminiLiveAdapter` — Pipecat `LocalAudioTransport` + `GeminiLiveLLMService` (single-stream speech-to-speech, tunable `SILENCE_TIMEOUT_MS` / `ALLOW_BARGE_IN`, side-channel transcript callbacks).
+- Phase 4E optional implementation: `PipecatCascadedAdapter` (`VOICE_PIPELINE_MODE=cascaded`) — `transport.input()` → pause gate → STT → user aggregator (Silero VAD + silence/Smart Turn) → LLM → TTS → output observer → `transport.output()` → assistant aggregator, reusing `TranscriptAndAudioTracker`, `HalfDuplexAudioGate`, `wait_for_speech_end()`, and `LiveToolSpec` registration.
+- Optional `speak_timed_sequence(words, gap_s=1.0)` on adapters for standardized exact-gap list delivery (`PipecatCascadedAdapter` bypasses the LLM and speaks directly via TTS; `MockVoiceSessionAdapter` records the sequence; `PipecatGeminiLiveAdapter` raises `NotImplementedError`).
 
 ### `care_assistant.memory.base`
 - `MemoryStore` (`Protocol`):
@@ -162,10 +177,15 @@ Single local file at `SQLITE_DB_PATH` (default: `data/assistant.db`). Enable `PR
    - `created_at TEXT NOT NULL`
 6. **`memory_candidates`** *(schema v2 — append-only live queue for caregiver review; protects `patient_facts` and supports delusions/unverified beliefs safely)*
    - `id`, `session_id`, `proposed_key`, `category`, `proposed_value`, `confidence` (`unverified | low | needs_context`), `speaker_context`, `status` (`pending | approved | rejected | contextualized`), `caregiver_note`, `created_at`, `reviewed_at`
-7. **`assessment_runs`** *(schema v2 — generic protocol-driven delivery log; rubric held back from live model)*
-   - `run_id`, `session_id`, `protocol_id`, `protocol_version`, `status`, `started_at`, `ended_at`, `exchange_transcript_json`, `adherence_notes`
+7. **`assessment_runs`** *(schema v3 — stateful, phase-gated delivery log; rubric held back from live model; survives session ends for long delays)*
+   - `run_id`, `session_id`, `protocol_id`, `protocol_version`, `status` (`in_progress | paused_for_delay | completed | aborted | scored`), `started_at`, `ended_at`, `exchange_transcript_json`, `adherence_notes`, `current_phase_index`, `phase_log_json`, `resume_after`
 8. **`assessment_scores`** *(schema v2 — longitudinal rubric scores written strictly post-session)*
    - `id`, `run_id`, `protocol_id`, `protocol_version`, `scored_at`, `analyzer_model`, `metrics_json`, `rationale_json`, `summary_text`
+9. **Planned future tables (Phases 4C & 5B):**
+   - `schedule_rules`, `scheduled_jobs`, `interaction_preferences` *(implemented in schema v4)*
+   - `sync_outbox` *(schema v5 — append-only push queue: `id`, `entity_type`, `entity_id`, `payload_json`, `created_at`, `acked_at`)*
+   - `sync_state` *(schema v5 — key/value cursor: `device_id`, `last_pulled_cursor`, `last_synced_at`)*
+   - Server-side hub DB tables: `caregiver_users`, `devices`, `caregiver_device_access`, plus mirrored synced entity tables scoped by `device_id`.
 
 ---
 
@@ -228,13 +248,129 @@ Task checklist:
 - [ ] Benchmark CPU usage & false-trigger rate on Arch Linux and Raspberry Pi 4B (`aarch64`) using synthetic room noise
 - [x] Add unit tests verifying mic release order (`pause` before voice `start`, `resume` after voice `stop`) and cooldown debouncing (`tests/test_phase4.py`)
 
-### Phase 5 — Decoupled Caregiver Dashboard, Localhost Patient Screen & Web Hook
-- [ ] Lightweight localhost HTTP/WebSocket bridge serving:
-  - **Patient Client Screen** (e.g., old Android tablet browser over LAN `http://<lan-ip>:<port>`) implemented as a `WebDisplayAdapter` behind `DisplayAdapter` showing large calm status cues, live captions, and optional visual prompts during structured activities.
-  - **Caregiver Dashboard** reading directly from `SQLITE_DB_PATH` (WAL mode): session summaries, transcript viewer, `memory_candidates` review queue (Approve & Promote / Add Empathetic Context / Reject), and longitudinal `assessment_scores` trend charts.
-- [ ] Optional web search / weather / news lookup tool behind `ENABLE_WEB_SEARCH` (`care_assistant/tools/base.py`)
-- [ ] Confirm voice engine runs normally whether dashboard/tablet browser is connected or offline
+### Phase 4B — Phase-Gated CVLT-Style Assessments, Deterministic Scorer & Exercises (In Progress)
+- [x] Design phase-gated protocol schema (`mode`, `phase_type`, `word_lists`, `display_policy`, `next_delay_seconds`, `recognition_items`)
+- [x] Upgrade `SQLiteMemoryStore` to schema v3 with idempotent migration adding `current_phase_index`, `phase_log_json`, and `resume_after` to `assessment_runs` (supporting `paused_for_delay` across sessions)
+- [x] Add `advance_assessment_phase` live tool so Gemini Live sees **only one phase at a time** (prevents List B leakage, premature hints, or skipped trials) and supports `get_pending_assessment_runs` / resuming delayed runs
+- [x] Implement deterministic Python CVLT-style scorer (`care_assistant/assessments/cvlt_scorer.py`): Trial 1–5 counts, learning slope, primacy/middle/recency, semantic clustering, List B proactive/retroactive interference, short/long-delay free & cued recall, retention %, intrusions, perseverations, and recognition hits/false positives/discriminability
+- [x] Add `assessments/cvlt_style_v1.json` (16 custom synthetic categorized words, full CVLT-style structure — no copyrighted stimuli) and a conversational `mode: "exercise"` protocol (`assessments/story_retell_exercise_v1.json`)
+- [x] Add unit tests covering phase gating, cross-session delay persistence, deterministic CVLT scoring, and backward compatibility with `word_recall_example.json`
+- [ ] Future enhancement: optional exact-timed word audio playback via Pipecat `transport.output()` for strict 1.0 s inter-word cadence
+
+### Phase 4C — Local Cron Scheduler, Adaptive Timing & Anti-Annoyance Proactive Gate (Code Complete)
+- [x] Schema v4 tables in `SQLiteMemoryStore`: `schedule_rules`, `scheduled_jobs`, `interaction_preferences` (plus CRUD helpers)
+- [x] `ProactivePolicyGate` (`care_assistant/scheduler/policy.py`): enforces quiet hours (including overnight windows), global cooldown, daily proactive cap, job priority (`assessment_resume` > `reminder` > `cvlt_check` > `memory_exercise` > `daily_checkin` > `greeting`), and exponential backoff on decline/no-answer
+- [x] `AdaptiveSchedulePlanner` (`care_assistant/scheduler/adaptive.py`): post-session/daily planner scoring hour buckets from past outcomes within caregiver bounds and storing human-readable rationale in `interaction_preferences`
+- [x] Optional `on_delay_scheduled` hook on `build_assessment_tools` automatically enqueues `assessment_resume` jobs when a CVLT-style run enters `paused_for_delay`
+- [x] Unit tests (`tests/test_phase4c_scheduler.py`)
+- [x] Wired `ProactivePolicyGate` (via `ENABLE_SCHEDULER=false`) and `WebDisplayAdapter` (via `ENABLE_WEB_DISPLAY=false`) into `core/config.py`, `.env.example`, `core/orchestrator.py`, and `core/entrypoint.py`
+- [ ] Hook `SensorTriggerAdapter` motion events directly to `ProactivePolicyGate.evaluate_presence()` + proactive prompt addendum injection on live hardware
+
+### Phase 4D — Touch-to-Activate on Patient Kiosk Screen (Code Complete — Browser Preview Pending)
+Goal: allow the patient (or caregiver) to start/pause/end a voice session directly from the kiosk screen in addition to wakeword, sensor, and terminal triggers.
+
+Implementation checklist:
+- [x] Add a large, calm **"Tap to Talk"** button on the `idle` view in `care_assistant/display/web.py` sending `POST /api/action` with `{"type": "start_session"}` (mirror in React kiosk component when Phase 5B builds it)
+- [x] Add subtle **"Pause / Resume"** and **"End"** buttons during `active` scenes (hidden during `assessment_neutral` and call scenes)
+- [x] Wire `WebDisplayAdapter(on_client_action=...)` in `core/entrypoint.py` to translate actions into `SessionEvent`:
+  - `start_session` → `SessionEvent(START_SESSION, source="display:touch")` (bypasses proactive cooldowns, same priority as wakeword)
+  - `pause_audio` → `SessionEvent(PAUSE_AUDIO, source="display:touch")` (optional `paused` bool; otherwise toggles)
+  - `end_session` → `SessionEvent(END_SESSION, source="display:touch")`
+  - `choice_selected` → resolves orchestrator pending choice resolver (`wait_for_choice`) for `present_screen_choices` in Phase 5D
+- [x] Ensure `WakeWordTriggerAdapter` mic-ownership handoff (`pause()` before voice `start()`, `resume()` after `stop()`) runs identically for touch-initiated sessions
+- [x] Add unit test verifying `POST /api/action {"type": "start_session"}` emits `START_SESSION` with `source="display:touch"` (`tests/test_phase4d_touch_kiosk.py`)
+
+---
+
+### Phase 4E — Optional Cascaded STT → LLM → TTS Pipeline (Code Complete — Live Provider Benchmark Pending)
+Goal: support an **optional** streaming cascaded pipeline (`VOICE_PIPELINE_MODE=cascaded`) behind the existing `VoiceSessionAdapter` Protocol while keeping `gemini_live` as the default.
+
+Why add it as an option:
+- **Standardized CVLT word pacing:** Can feed each word directly to TTS with an exact `1.0 s` pause between words (no conversational drift or skipped words).
+- **Swappable models & voices:** Any LLM (Gemini Flash, Claude Haiku, local Ollama) + dedicated STT transcripts + choice of TTS voice.
+- **Trade-off vs. Gemini Live:** Slightly higher latency and loses direct tone/prosody understanding from raw audio.
+
+#### Latency Estimate (Streaming End-to-End)
+| Stage | Typical Latency (TTFA) | Notes |
+| --- | --- | --- |
+| VAD + Turn Detection / Endpointing | `300–800 ms` (or `1200–1800 ms` patient-friendly) | Configurable; older speakers benefit from longer pause tolerance |
+| Streaming STT (Deepgram Nova / AssemblyAI) | `150–350 ms` | Local `faster-whisper` on Pi 4B CPU is typically `1–3 s+` (too slow for snappy chat) |
+| LLM Time-To-First-Sentence (Flash / Haiku / mini) | `250–600 ms` | Streams tokens immediately |
+| Streaming TTS TTFB (Cartesia / ElevenLabs Flash / Deepgram Aura / local Piper-Kokoro) | `100–300 ms` | Speaks sentence 1 while sentence 2 is still generating |
+| **Total Time-To-First-Audio (TTFA)** | **`~0.8–1.8 s`** | vs. **`~0.4–0.9 s`** typical for native Gemini Live |
+
+#### Streaming Speech Behavior
+- **Yes — talks as the response streams.** In Pipecat, `LLMService` streams tokens directly into the `TTSService` (buffered by phrase/sentence boundary) so audio playback begins immediately on sentence 1 while the rest of the response is still generating.
+
+#### VAD & Turn Detection (Local vs. Cloud)
+- **VAD ("is someone speaking?"):** Runs **locally** with zero API cost via **Silero VAD** (`pipecat-ai[silero]`, lightweight CPU footprint even on Raspberry Pi 4B). **You do NOT need Deepgram just for VAD.**
+- **Turn Detection ("are they finished their thought, or pausing mid-sentence?"):**
+  - *Simple local:* VAD + silence timer (e.g., `SILENCE_TIMEOUT_MS=1800`).
+  - *Better local:* Pipecat **Smart Turn** open-source local model (prosody/semantic endpointing).
+  - *Cloud convenience:* **Deepgram** (STT + built-in endpointing/utterance detection on one WebSocket) — optional, NOT mandatory.
+
+#### Implementation Checklist
+- [x] Add `.env` keys (all optional, default keeps `gemini_live`):
+  - `VOICE_PIPELINE_MODE="gemini_live"` (`gemini_live | cascaded`)
+  - `STT_PROVIDER=""` (`deepgram | assemblyai | faster_whisper`) + `STT_API_KEY=""` + `STT_MODEL=""`
+  - `CASCADE_LLM_PROVIDER=""` (`gemini | anthropic | openai_compat`) + `CASCADE_LLM_MODEL=""` + `CASCADE_LLM_API_KEY=""` + optional `CASCADE_LLM_BASE_URL=""`
+  - `TTS_PROVIDER=""` (`cartesia | deepgram | elevenlabs | piper | kokoro`) + `TTS_API_KEY=""` + `TTS_VOICE=""`
+  - `TURN_DETECTION_MODE="silence"` (`silence | smart_turn`)
+- [x] Add optional `pyproject.toml` extras (`cascaded`, `cascaded-anthropic`, `cascaded-openai`, `cascaded-local`) so core stays light on Pi 4B
+- [x] Implement `care_assistant/voice/pipecat_cascaded.py` (`PipecatCascadedAdapter`) conforming to `VoiceSessionAdapter`:
+  - `transport.input()` (Silero VAD + Smart Turn or silence endpointing) → `STT` → `user_aggregator` → `LLM` → `TTS` → `output_observer` → `transport.output()` → `assistant_aggregator`
+  - Reuse `TranscriptAndAudioTracker`, `HalfDuplexAudioGate`, `wait_for_speech_end()`, and existing `LiveToolSpec` registration
+  - Verified wired: `transport.input() → pause_gate → STT → user_aggregator → LLM → TTS → output_observer → transport.output() → assistant_aggregator`
+- [x] Add `speak_timed_sequence(words: Sequence[str], gap_s: float = 1.0)` optional helper on `VoiceSessionAdapter` for standardized CVLT list reading (bypasses LLM during word presentation)
+- [x] Route `VOICE_PIPELINE_MODE` in `core/entrypoint.py` and print active pipeline mode in `--check`
+- [ ] Benchmark TTFA & CPU usage on Arch Linux and Raspberry Pi 4B (`aarch64`)
+
+---
+
+### Phase 5 — Localhost/LAN Kiosk Screen, Optional HTTPS Sync Hub & Remote Caregiver Dashboard
+- [x] **Phase 5A:** Lightweight localhost/LAN HTTP + SSE kiosk bridge (`care_assistant/display/web.py`, `WebDisplayAdapter`) + `CompositeDisplayAdapter`:
+  - `IDLE`: high-contrast clock, date, optional weather slot — zero visual clutter
+  - Active session: calm state-driven breathing orb synced to `SessionState` + live captions
+  - Interactive touch + voice choices (`choices` scene + `POST /api/action` callback)
+  - `assessment_neutral`: distraction-free screen during recall phases (never displays target words)
+  - Reserved `incoming_call` / `in_call` scenes for Phase 6+
+- [ ] **Phase 5B — Sync Outbox & Remote Hub:**
+  - [ ] Schema v5 in `SQLiteMemoryStore`: `sync_outbox`, `sync_state`
+  - [ ] `.env` keys: `ENABLE_SYNC=false`, `SYNC_SERVER_URL=""`, `SYNC_DEVICE_ID=""`, `SYNC_DEVICE_TOKEN=""`, `SYNC_INTERVAL_S=60`
+  - [ ] `care_assistant/sync/worker.py`: async background worker (strictly outside live loop) pushing outbox batches over HTTPS with retry/backoff and pulling approved `patient_facts`, `memory_candidates` caregiver notes, and `schedule_rules`
+  - [ ] Separate hub server (`hub/` or external repo on owner's domain): caregiver auth (login/session/JWT), `devices`, `caregiver_device_access` RBAC, `POST /api/sync/push`, `GET /api/sync/pull`, TLS via Caddy/Nginx
+  - [ ] Remote **Caregiver Dashboard** (React 19 / Vite / Tailwind v4 — build from starter `src/` template):
+    - Fleet overview (device online/last-seen, current state, next scheduled job)
+    - Session summaries & transcript viewer
+    - `memory_candidates` review queue (Approve & Promote / Add Empathetic Context / Reject)
+    - Longitudinal `assessment_scores` trend charts (Trial 1–5 learning curve, retention %, intrusions)
+    - `schedule_rules` editor + view of `interaction_preferences` adaptive timing rationale
+    - Reserved "Call Patient" button slot (Phase 6)
+- [ ] **Phase 5C — Optional Web / Weather Widget:**
+  - [ ] Implement weather/search provider behind `care_assistant/tools/base.py` gated by `ENABLE_WEB_SEARCH=false`
+  - [ ] Periodically push weather summary into kiosk `idle` scene (`scene_payload.weather`)
+- [ ] **Phase 5D — Interactive Screen Tools:**
+  - [ ] Add live tool `present_screen_choices(prompt, options)` switching kiosk to `choices` scene and waiting on/handling tap or voice reply
+  - [ ] Automatically switch kiosk to `assessment_neutral` during `display_policy == "neutral_only"` phases and optional `yes_no_card` during CVLT `recognition` phase
+- [ ] Confirm voice engine runs normally whether kiosk browser or sync hub is connected or offline
 - [x] CLI interim review tool (`scripts/review_data.py`) to inspect summaries, review/promote/contextualize candidates, and view longitudinal assessment scores before the web UI is built
+
+### Phase 6 — Caregiver–Patient Voice / Video Calling (Future Goal — Hooks Only)
+- [ ] Reserve `CallAdapter` Protocol in `care_assistant/comms/base.py` and `SessionOrchestrator` (reusing `pause_trigger()` + `voice.stop()` + scheduler mute so human calls own mic/speaker/screen cleanly)
+- [ ] Reserve `call.offer`, `call.answer`, `call.ice`, `call.end`, `call.decline` message types in sync/kiosk protocol envelope
+- [ ] Reserve `INCOMING_CALL` / `IN_CALL` scene route in React kiosk UI (answer/decline buttons + video element)
+- [ ] Decide media transport later (self-hosted WebRTC + coturn vs. managed SDK like LiveKit/Daily) and validate Pi 4B camera + hardware AEC speakerphone
+
+### Remaining Manual / Hardware Verification Backlog
+- [ ] Phase 2: Live Gemini Live tool-call smoke test with `ENABLE_MEMORY=true` on Arch Linux
+- [ ] Phase 3: Live `ENABLE_POST_SESSION_ANALYSIS=true` + `POST_SESSION_PROVIDER=gemini` smoke test
+- [ ] Phase 4: Validate `uv sync --extra voice --extra rpi` and PIR/ultrasonic sensor on Raspberry Pi 4B (`aarch64`)
+- [ ] Phase 4A: Benchmark `openWakeWord` CPU usage & false-trigger rate on Arch Linux and Pi 4B
+- [ ] Phase 4B: Live voice test of `cvlt_style_v1` and `story_retell_exercise_v1` with Gemini Live (`ENABLE_ASSESSMENTS=true`)
+- [ ] Phase 4C: Wire `SensorTriggerAdapter` motion events directly to `ProactivePolicyGate.evaluate_presence()` + proactive prompt addendum injection on live hardware
+- [ ] Phase 4E: Live smoke test of `VOICE_PIPELINE_MODE=cascaded` with real STT/LLM/TTS provider keys and `speak_timed_sequence()` pacing; benchmark TTFA & CPU on Arch Linux and Pi 4B
+- [ ] Phase 4D / 5A: Browser preview of `ENABLE_WEB_DISPLAY=true uv run care-assistant --dry-run` on Arch Linux and LAN Android tablet (verify Tap to Talk, Pause/Resume, End)
+- [ ] Repo hygiene: fix or relax pre-existing `E501` line-length warnings in older files; decide whether to track `.python-version` / `uv.lock`
 
 ---
 

@@ -17,7 +17,7 @@ from typing import Any
 
 from care_assistant.core.events import TranscriptTurn, utc_now_iso
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -103,7 +103,10 @@ CREATE TABLE IF NOT EXISTS assessment_runs (
     started_at TEXT NOT NULL,
     ended_at TEXT,
     exchange_transcript_json TEXT,
-    adherence_notes TEXT
+    adherence_notes TEXT,
+    current_phase_index INTEGER NOT NULL DEFAULT 0,
+    phase_log_json TEXT NOT NULL DEFAULT '[]',
+    resume_after TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_assessment_runs_session
@@ -126,6 +129,45 @@ CREATE TABLE IF NOT EXISTS assessment_scores (
 
 CREATE INDEX IF NOT EXISTS idx_assessment_scores_protocol
     ON assessment_scores(protocol_id, scored_at);
+
+CREATE TABLE IF NOT EXISTS schedule_rules (
+    rule_id TEXT PRIMARY KEY,
+    task_type TEXT NOT NULL,
+    protocol_id TEXT NOT NULL DEFAULT '',
+    target_frequency TEXT NOT NULL DEFAULT '1/day',
+    preferred_windows_json TEXT NOT NULL DEFAULT '[]',
+    quiet_hours_json TEXT NOT NULL DEFAULT '{"start": "21:00", "end": "08:00"}',
+    min_gap_minutes INTEGER NOT NULL DEFAULT 90,
+    max_proactive_per_day INTEGER NOT NULL DEFAULT 3,
+    priority INTEGER NOT NULL DEFAULT 50,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scheduled_jobs (
+    job_id TEXT PRIMARY KEY,
+    rule_id TEXT,
+    task_type TEXT NOT NULL,
+    protocol_id TEXT NOT NULL DEFAULT '',
+    run_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    priority INTEGER NOT NULL DEFAULT 50,
+    context_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_status_run
+    ON scheduled_jobs(status, run_at);
+
+CREATE TABLE IF NOT EXISTS interaction_preferences (
+    pref_key TEXT PRIMARY KEY,
+    pref_value_json TEXT NOT NULL DEFAULT '{}',
+    rationale TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -144,9 +186,10 @@ class SQLiteMemoryStore:
         return conn
 
     def initialize(self) -> None:
-        """Create database directory, enable WAL mode, and apply idempotent schema."""
+        """Create database directory, enable WAL mode, and apply idempotent schema/migrations."""
         with self._connect() as conn:
             conn.executescript(_SCHEMA_SQL)
+            self._migrate_assessment_runs_v3(conn)
             conn.execute(
                 """
                 INSERT INTO schema_meta (key, value)
@@ -155,6 +198,22 @@ class SQLiteMemoryStore:
                 """,
                 (str(SCHEMA_VERSION),),
             )
+
+    @staticmethod
+    def _migrate_assessment_runs_v3(conn: sqlite3.Connection) -> None:
+        """Idempotently add v3 phase-tracking columns to pre-existing v2 databases."""
+        existing_cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(assessment_runs)").fetchall()
+        }
+        migrations = (
+            ("current_phase_index", "INTEGER NOT NULL DEFAULT 0"),
+            ("phase_log_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("resume_after", "TEXT"),
+        )
+        for col_name, col_def in migrations:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE assessment_runs ADD COLUMN {col_name} {col_def}")
 
     def get_schema_version(self) -> int:
         with self._connect() as conn:
@@ -569,31 +628,117 @@ class SQLiteMemoryStore:
         status: str,
         exchange_transcript: list[dict[str, Any]],
         adherence_notes: str = "",
+        phase_log: list[dict[str, Any]] | None = None,
+        current_phase_index: int | None = None,
     ) -> None:
         clean_status = status.strip().lower()
-        if clean_status not in {"completed", "aborted", "scored"}:
+        if clean_status not in {"completed", "aborted", "scored", "paused_for_delay"}:
             clean_status = "completed"
+        sets = [
+            "status = ?",
+            "ended_at = ?",
+            "exchange_transcript_json = ?",
+            "adherence_notes = ?",
+        ]
+        params: list[Any] = [
+            clean_status,
+            utc_now_iso(),
+            json.dumps(exchange_transcript),
+            adherence_notes.strip(),
+        ]
+        if phase_log is not None:
+            sets.append("phase_log_json = ?")
+            params.append(json.dumps(phase_log))
+        if current_phase_index is not None:
+            sets.append("current_phase_index = ?")
+            params.append(max(0, int(current_phase_index)))
+        params.append(run_id)
         with self._connect() as conn:
             conn.execute(
+                f"UPDATE assessment_runs SET {', '.join(sets)} WHERE run_id = ?",
+                params,
+            )
+
+    def update_assessment_run_phase(
+        self,
+        *,
+        run_id: str,
+        current_phase_index: int,
+        phase_log: list[dict[str, Any]],
+        status: str | None = None,
+        resume_after: str | None = None,
+        exchange_transcript: list[dict[str, Any]] | None = None,
+        adherence_notes: str | None = None,
+    ) -> None:
+        sets = ["current_phase_index = ?", "phase_log_json = ?"]
+        params: list[Any] = [max(0, int(current_phase_index)), json.dumps(phase_log)]
+        if status is not None:
+            clean_status = status.strip().lower()
+            if clean_status not in {
+                "in_progress",
+                "paused_for_delay",
+                "completed",
+                "aborted",
+                "scored",
+            }:
+                clean_status = "in_progress"
+            sets.append("status = ?")
+            params.append(clean_status)
+        if resume_after is not None:
+            sets.append("resume_after = ?")
+            params.append(resume_after)
+        if exchange_transcript is not None:
+            sets.append("exchange_transcript_json = ?")
+            params.append(json.dumps(exchange_transcript))
+        if adherence_notes is not None:
+            sets.append("adherence_notes = ?")
+            params.append(adherence_notes.strip())
+        params.append(run_id)
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE assessment_runs SET {', '.join(sets)} WHERE run_id = ?",
+                params,
+            )
+
+    @staticmethod
+    def _row_to_assessment_run(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "run_id": str(row["run_id"]),
+            "session_id": str(row["session_id"]),
+            "protocol_id": str(row["protocol_id"]),
+            "protocol_version": str(row["protocol_version"]),
+            "status": str(row["status"]),
+            "started_at": str(row["started_at"]),
+            "ended_at": row["ended_at"],
+            "exchange_transcript": json.loads(row["exchange_transcript_json"])
+            if row["exchange_transcript_json"]
+            else [],
+            "adherence_notes": str(row["adherence_notes"] or ""),
+            "current_phase_index": int(row["current_phase_index"] or 0),
+            "phase_log": json.loads(row["phase_log_json"]) if row["phase_log_json"] else [],
+            "resume_after": row["resume_after"],
+        }
+
+    def get_assessment_run(self, run_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
                 """
-                UPDATE assessment_runs
-                SET status = ?, ended_at = ?, exchange_transcript_json = ?, adherence_notes = ?
+                SELECT run_id, session_id, protocol_id, protocol_version,
+                       status, started_at, ended_at, exchange_transcript_json,
+                       adherence_notes, current_phase_index, phase_log_json, resume_after
+                FROM assessment_runs
                 WHERE run_id = ?
                 """,
-                (
-                    clean_status,
-                    utc_now_iso(),
-                    json.dumps(exchange_transcript),
-                    adherence_notes.strip(),
-                    run_id,
-                ),
-            )
+                (run_id.strip(),),
+            ).fetchone()
+        return self._row_to_assessment_run(row) if row is not None else None
 
     def list_assessment_runs(
         self,
         *,
         session_id: str | None = None,
         protocol_id: str | None = None,
+        status: str | None = None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -603,36 +748,23 @@ class SQLiteMemoryStore:
         if protocol_id is not None and protocol_id.strip():
             clauses.append("protocol_id = ?")
             params.append(protocol_id.strip())
+        if status is not None and status.strip():
+            clauses.append("status = ?")
+            params.append(status.strip().lower())
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
                 SELECT run_id, session_id, protocol_id, protocol_version,
-                       status, started_at, ended_at, exchange_transcript_json, adherence_notes
+                       status, started_at, ended_at, exchange_transcript_json,
+                       adherence_notes, current_phase_index, phase_log_json, resume_after
                 FROM assessment_runs
                 {where_sql}
                 ORDER BY started_at DESC
                 """,
                 params,
             ).fetchall()
-        results: list[dict[str, Any]] = []
-        for row in rows:
-            results.append(
-                {
-                    "run_id": str(row["run_id"]),
-                    "session_id": str(row["session_id"]),
-                    "protocol_id": str(row["protocol_id"]),
-                    "protocol_version": str(row["protocol_version"]),
-                    "status": str(row["status"]),
-                    "started_at": str(row["started_at"]),
-                    "ended_at": row["ended_at"],
-                    "exchange_transcript": json.loads(row["exchange_transcript_json"])
-                    if row["exchange_transcript_json"]
-                    else [],
-                    "adherence_notes": str(row["adherence_notes"] or ""),
-                }
-            )
-        return results
+        return [self._row_to_assessment_run(row) for row in rows]
 
     def save_assessment_score(self, score: dict[str, Any]) -> int:
         run_id = str(score["run_id"])
@@ -709,6 +841,264 @@ class SQLiteMemoryStore:
                 "metrics": json.loads(row["metrics_json"]) if row["metrics_json"] else {},
                 "rationale": json.loads(row["rationale_json"]) if row["rationale_json"] else {},
                 "summary_text": str(row["summary_text"] or ""),
+            }
+            for row in rows
+        ]
+
+    # --- Phase 4C: Schedule rules, scheduled jobs & adaptive interaction preferences ---
+
+    def upsert_schedule_rule(self, rule: dict[str, Any]) -> None:
+        """Create or update a caregiver-configured proactive schedule rule."""
+        rule_id = str(rule["rule_id"]).strip()
+        task_type = str(rule["task_type"]).strip()
+        if not rule_id or not task_type:
+            raise ValueError("rule_id and task_type must be non-empty.")
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO schedule_rules (
+                    rule_id, task_type, protocol_id, target_frequency,
+                    preferred_windows_json, quiet_hours_json, min_gap_minutes,
+                    max_proactive_per_day, priority, enabled, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(rule_id) DO UPDATE SET
+                    task_type = excluded.task_type,
+                    protocol_id = excluded.protocol_id,
+                    target_frequency = excluded.target_frequency,
+                    preferred_windows_json = excluded.preferred_windows_json,
+                    quiet_hours_json = excluded.quiet_hours_json,
+                    min_gap_minutes = excluded.min_gap_minutes,
+                    max_proactive_per_day = excluded.max_proactive_per_day,
+                    priority = excluded.priority,
+                    enabled = excluded.enabled,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    rule_id,
+                    task_type,
+                    str(rule.get("protocol_id", "")).strip(),
+                    str(rule.get("target_frequency", "1/day")).strip(),
+                    json.dumps(rule.get("preferred_windows", [])),
+                    json.dumps(rule.get("quiet_hours", {"start": "21:00", "end": "08:00"})),
+                    max(0, int(rule.get("min_gap_minutes", 90))),
+                    max(0, int(rule.get("max_proactive_per_day", 3))),
+                    int(rule.get("priority", 50)),
+                    1 if rule.get("enabled", True) else 0,
+                    now,
+                ),
+            )
+
+    def list_schedule_rules(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
+        where_sql = "WHERE enabled = 1" if enabled_only else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT rule_id, task_type, protocol_id, target_frequency,
+                       preferred_windows_json, quiet_hours_json, min_gap_minutes,
+                       max_proactive_per_day, priority, enabled, updated_at
+                FROM schedule_rules
+                {where_sql}
+                ORDER BY priority DESC, rule_id ASC
+                """
+            ).fetchall()
+        return [
+            {
+                "rule_id": str(row["rule_id"]),
+                "task_type": str(row["task_type"]),
+                "protocol_id": str(row["protocol_id"] or ""),
+                "target_frequency": str(row["target_frequency"]),
+                "preferred_windows": json.loads(row["preferred_windows_json"] or "[]"),
+                "quiet_hours": json.loads(row["quiet_hours_json"] or "{}"),
+                "min_gap_minutes": int(row["min_gap_minutes"]),
+                "max_proactive_per_day": int(row["max_proactive_per_day"]),
+                "priority": int(row["priority"]),
+                "enabled": bool(row["enabled"]),
+                "updated_at": str(row["updated_at"]),
+            }
+            for row in rows
+        ]
+
+    def enqueue_scheduled_job(self, job: dict[str, Any]) -> None:
+        job_id = str(job["job_id"]).strip()
+        task_type = str(job["task_type"]).strip()
+        if not job_id or not task_type:
+            raise ValueError("job_id and task_type must be non-empty.")
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO scheduled_jobs (
+                    job_id, rule_id, task_type, protocol_id, run_at, expires_at,
+                    status, attempt_count, priority, context_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id) DO NOTHING
+                """,
+                (
+                    job_id,
+                    job.get("rule_id"),
+                    task_type,
+                    str(job.get("protocol_id", "")).strip(),
+                    str(job["run_at"]),
+                    str(job["expires_at"]),
+                    str(job.get("status", "pending")).strip().lower(),
+                    max(0, int(job.get("attempt_count", 0))),
+                    int(job.get("priority", 50)),
+                    json.dumps(job.get("context", {})),
+                    now,
+                    now,
+                ),
+            )
+
+    def update_scheduled_job(
+        self,
+        job_id: str,
+        *,
+        status: str | None = None,
+        attempt_count: int | None = None,
+        run_at: str | None = None,
+        expires_at: str | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> None:
+        sets = ["updated_at = ?"]
+        params: list[Any] = [utc_now_iso()]
+        if status is not None:
+            clean = status.strip().lower()
+            if clean not in {
+                "pending",
+                "triggered",
+                "completed",
+                "declined",
+                "deferred",
+                "no_answer",
+                "expired",
+            }:
+                raise ValueError(f"Invalid scheduled job status: {status!r}")
+            sets.append("status = ?")
+            params.append(clean)
+        if attempt_count is not None:
+            sets.append("attempt_count = ?")
+            params.append(max(0, int(attempt_count)))
+        if run_at is not None:
+            sets.append("run_at = ?")
+            params.append(run_at)
+        if expires_at is not None:
+            sets.append("expires_at = ?")
+            params.append(expires_at)
+        if context is not None:
+            sets.append("context_json = ?")
+            params.append(json.dumps(context))
+        params.append(job_id.strip())
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE scheduled_jobs SET {', '.join(sets)} WHERE job_id = ?",
+                params,
+            )
+
+    def list_scheduled_jobs(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        if status is not None and status.strip():
+            query = """
+                SELECT job_id, rule_id, task_type, protocol_id, run_at, expires_at,
+                       status, attempt_count, priority, context_json, created_at, updated_at
+                FROM scheduled_jobs
+                WHERE status = ?
+                ORDER BY priority DESC, run_at ASC
+                LIMIT ?
+            """
+            params: tuple[Any, ...] = (status.strip().lower(), max(1, int(limit)))
+        else:
+            query = """
+                SELECT job_id, rule_id, task_type, protocol_id, run_at, expires_at,
+                       status, attempt_count, priority, context_json, created_at, updated_at
+                FROM scheduled_jobs
+                ORDER BY run_at DESC
+                LIMIT ?
+            """
+            params = (max(1, int(limit)),)
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [
+            {
+                "job_id": str(row["job_id"]),
+                "rule_id": row["rule_id"],
+                "task_type": str(row["task_type"]),
+                "protocol_id": str(row["protocol_id"] or ""),
+                "run_at": str(row["run_at"]),
+                "expires_at": str(row["expires_at"]),
+                "status": str(row["status"]),
+                "attempt_count": int(row["attempt_count"] or 0),
+                "priority": int(row["priority"] or 50),
+                "context": json.loads(row["context_json"] or "{}"),
+                "created_at": str(row["created_at"]),
+                "updated_at": str(row["updated_at"]),
+            }
+            for row in rows
+        ]
+
+    def set_interaction_preference(
+        self,
+        pref_key: str,
+        pref_value: dict[str, Any],
+        *,
+        rationale: str = "",
+    ) -> None:
+        clean_key = pref_key.strip()
+        if not clean_key:
+            raise ValueError("pref_key must be non-empty.")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO interaction_preferences (pref_key, pref_value_json, rationale, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(pref_key) DO UPDATE SET
+                    pref_value_json = excluded.pref_value_json,
+                    rationale = excluded.rationale,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_key, json.dumps(pref_value), rationale.strip(), utc_now_iso()),
+            )
+
+    def get_interaction_preference(self, pref_key: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT pref_key, pref_value_json, rationale, updated_at
+                FROM interaction_preferences
+                WHERE pref_key = ?
+                """,
+                (pref_key.strip(),),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "pref_key": str(row["pref_key"]),
+            "pref_value": json.loads(row["pref_value_json"] or "{}"),
+            "rationale": str(row["rationale"] or ""),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def list_interaction_preferences(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT pref_key, pref_value_json, rationale, updated_at
+                FROM interaction_preferences
+                ORDER BY pref_key ASC
+                """
+            ).fetchall()
+        return [
+            {
+                "pref_key": str(row["pref_key"]),
+                "pref_value": json.loads(row["pref_value_json"] or "{}"),
+                "rationale": str(row["rationale"] or ""),
+                "updated_at": str(row["updated_at"]),
             }
             for row in rows
         ]

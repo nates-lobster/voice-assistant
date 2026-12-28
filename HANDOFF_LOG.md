@@ -302,3 +302,172 @@
   - Verify live on Arch Linux with `--demo` (and if the Python process itself ever exits back to the shell prompt after saying `"end"`, share the terminal lines from `[ENDED]` onward so we can confirm whether any platform-specific exit occurs).
 - **Recommended next step:**
   - Pull changes onto Arch Linux, test saying `"end"` / goodbye in wakeword mode, and confirm it finishes its full sentence and returns to `Waiting for wakeword '...'...`.
+
+---
+
+### 2026-12-26T16:36-05:00 — Agent B (Architect) — Updated roadmap & implemented Phase 4B phase-gated CVLT-style runner
+- **Branch:** `agent-b/cvlt-phase-gated-runner`
+- **Files touched:**
+  - `PLAN.md` (updated constraints for optional HTTPS sync hub, added Phases 4B, 4C, updated Phase 5 & Phase 6 calling hooks, schema v3)
+  - `care_assistant/memory/base.py`, `care_assistant/memory/sqlite_store.py` (schema v3 idempotent migration adding `current_phase_index`, `phase_log_json`, `resume_after` + `update_assessment_run_phase`, `get_assessment_run`, `status=` filter)
+  - `care_assistant/assessments/registry.py` (extended with `mode`, `phase_gated`, `word_lists`, `phase_type`, `stimuli_list`, `display_policy`, `next_delay_seconds`, `read_list`, `recognition_items`, `to_phase_payload`)
+  - `care_assistant/assessments/tools.py` (added `advance_assessment_phase`, `list_pending_assessment_runs`, `resume_assessment_run`; persisted `paused_for_delay` across sessions; phase-gated live payloads hide future lists, rubric, and recognition truth labels)
+  - `care_assistant/assessments/cvlt_scorer.py` (new deterministic CVLT-style scorer with clause-scoped yes/no recognition parsing)
+  - `care_assistant/assessments/analyzer.py` (delegates `LocalAssessmentRubricAnalyzer` to `score_cvlt_run` for `phase_gated` + `word_lists` protocols)
+  - `assessments/cvlt_style_v1.json`, `assessments/story_retell_exercise_v1.json`, `assessments/README.md`
+  - `tests/test_cvlt_phase_gated.py`
+  - `HANDOFF_LOG.md`
+- **What changed:**
+  - Recorded the agreed architecture in `PLAN.md`: local-first device SQLite + optional thin HTTPS sync hub for remote multi-device caregiver login, phase-gated CVLT-style + conversational memory exercises, adaptive local cron scheduler with `ProactivePolicyGate` (caregiver sets frequency/quiet hours; model adjusts windows post-session; wakeword always bypasses), state-reflective localhost/LAN web kiosk UI, and reserved Phase 6+ voice/video call hooks.
+  - Built Phase 4B end-to-end: schema v3 migration, phase-gated tool delivery (one phase at a time, cross-session `paused_for_delay` persistence for the 20-minute delayed recall), deterministic CVLT-style scorer (trials 1–5, learning slope, semantic clustering, serial position, List B interference, short/long-delay free & cued recall, retention %, perseverations, cross-list intrusions, recognition hits/false positives/discriminability), custom synthetic 16-word `cvlt_style_v1.json`, and conversational `story_retell_exercise_v1.json`.
+- **Interface / `.env` / SQLite schema changes:**
+  - SQLite `SCHEMA_VERSION = 3` (adds `current_phase_index`, `phase_log_json`, `resume_after` to `assessment_runs`; idempotent migration from v2).
+  - Added `update_assessment_run_phase`, `get_assessment_run`, and optional `status=` filter on `list_assessment_runs` to `MemoryStore` / `SQLiteMemoryStore`.
+  - Added `advance_assessment_phase`, `list_pending_assessment_runs`, `resume_assessment_run` live tools (backward-compatible with non-phase-gated protocols).
+  - No `.env` key changes.
+- **Errors / blockers / open questions:**
+  - Verified via unit tests only (`uv run pytest`: 43 passed; `uv run ruff check --ignore E501` clean on touched files). Pre-existing repo-wide `E501` line-length warnings remain outside this PR.
+  - Live voice administration of `cvlt_style_v1` with Gemini Live has not yet been tested on real audio hardware.
+- **Recommended next step:**
+  - Build **Phase 4C** (`care_assistant/scheduler/`): `schedule_rules`, `scheduled_jobs`, `interaction_preferences`, `ProactivePolicyGate` wrapping `SensorTriggerAdapter`, and automatic `assessment_resume` job enqueueing when `advance_assessment_phase` returns `paused_for_delay=True`.
+
+---
+
+### 2026-12-26T16:40-05:00 — Agent B (Architect) — Phase 4C scheduler, ProactivePolicyGate & AdaptiveSchedulePlanner
+- **Branch:** `agent-b/cvlt-phase-gated-runner`
+- **Files touched:**
+  - `care_assistant/memory/sqlite_store.py` (schema v4: `schedule_rules`, `scheduled_jobs`, `interaction_preferences` + CRUD methods)
+  - `care_assistant/scheduler/__init__.py`, `care_assistant/scheduler/policy.py`, `care_assistant/scheduler/adaptive.py`
+  - `care_assistant/assessments/tools.py` (added optional `on_delay_scheduled` callback to enqueue `assessment_resume` jobs)
+  - `tests/test_phase4c_scheduler.py`
+  - `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Added local-first scheduling tables (schema v4) so caregivers define frequency/quiet hours/caps while the device manages concrete due windows and learned timing preferences offline.
+  - Implemented `ProactivePolicyGate` enforcing quiet hours, active-session mute, global cooldown (with exemption for `assessment_resume`), daily cap, priority ordering, stale job expiration, and exponential backoff on `declined`/`deferred`/`no_answer`.
+  - Implemented `AdaptiveSchedulePlanner` (strictly outside the live loop) computing preferred/avoid hour buckets with Laplace smoothing and saving human-readable rationales in `interaction_preferences`.
+  - Wired `on_delay_scheduled` hook into `build_assessment_tools` so CVLT 20-minute `paused_for_delay` checkpoints automatically enqueue a high-priority `assessment_resume` job.
+- **Interface / `.env` / SQLite schema changes:**
+  - SQLite `SCHEMA_VERSION = 4` (adds `schedule_rules`, `scheduled_jobs`, `interaction_preferences`).
+  - Added optional `on_delay_scheduled` kwarg to `build_assessment_tools`.
+  - No `.env` key changes.
+- **Errors / blockers / open questions:**
+  - Verified via unit tests (`uv run pytest`: 47 passed; `uv run ruff check --ignore E501` clean on touched files).
+- **Recommended next step:**
+  - Proceed to **Phase 5A**: localhost/LAN kiosk bridge + `WebDisplayAdapter` (ambient clock/date, state-driven avatar/orb, live captions, `present_screen_choices`, and `ASSESSMENT_NEUTRAL` screen), keeping voice fully functional when the browser is disconnected.
+
+---
+
+### 2026-12-26T16:41-05:00 — Agent B (Architect) — Phase 5A WebDisplayAdapter (HTTP + SSE kiosk) & CompositeDisplayAdapter
+- **Branch:** `agent-b/cvlt-phase-gated-runner`
+- **Files touched:**
+  - `care_assistant/display/web.py` (new stdlib-only async HTTP + SSE `WebDisplayAdapter`)
+  - `care_assistant/display/composite.py` (new `CompositeDisplayAdapter` isolating per-adapter failures)
+  - `care_assistant/display/__init__.py`
+  - `tests/test_phase5a_web_display.py`
+  - `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Built zero-extra-dependency localhost/LAN kiosk server serving a self-contained high-contrast HTML/CSS/JS fallback screen (or built static `index.html` when `static_dir` is provided).
+  - Supports `GET /`, `GET /api/state`, `GET /events` (SSE live updates), and `POST /api/action` (touch choices forwarded to `on_client_action`).
+  - Renders ambient clock/date (`idle`), calm animated breathing orb synced to `SessionState` + live captions (`active`), big tap targets (`choices`), distraction-free recall screen (`assessment_neutral`), and reserved Phase 6+ call scenes (`incoming_call`, `in_call`).
+  - Added `CompositeDisplayAdapter` so terminal display and web kiosk display can run simultaneously with isolated error handling.
+- **Interface / `.env` / SQLite schema changes:**
+  - Added `WebDisplayAdapter` and `CompositeDisplayAdapter` (plus optional `show_scene(scene, payload)` method) in `care_assistant.display`.
+  - No `.env` or SQLite schema changes.
+- **Errors / blockers / open questions:**
+  - Verified via unit tests (`uv run pytest`: 49 passed; `uv run ruff check --ignore E501` clean on touched files).
+  - Not yet wired into `core/entrypoint.py` via env flags (next quick wiring step alongside Phase 5B sync hub / dashboard).
+- **Recommended next step:**
+  - Wire `WebDisplayAdapter` + `ProactivePolicyGate` optionally into `core/entrypoint.py` (behind `.env` flags), then proceed to **Phase 5B** (device `sync_outbox` worker + thin HTTPS sync hub + React caregiver dashboard).
+
+---
+
+### 2026-12-26T16:43-05:00 — Agent B (Architect) — Wired WebDisplayAdapter & ProactivePolicyGate behind .env flags
+- **Branch:** `agent-b/cvlt-phase-gated-runner`
+- **Files touched:**
+  - `.env.example`, `care_assistant/core/config.py` (added `ENABLE_WEB_DISPLAY`, `WEB_DISPLAY_HOST`, `WEB_DISPLAY_PORT`, `ENABLE_SCHEDULER`, `SCHEDULER_QUIET_START`, `SCHEDULER_QUIET_END`, `SCHEDULER_COOLDOWN_MINUTES`, `SCHEDULER_MAX_PROACTIVE_PER_DAY`)
+  - `care_assistant/display/composite.py` (added optional `start()` / `stop()` forwarding)
+  - `care_assistant/core/orchestrator.py` (starts/stops display server cleanly if supported)
+  - `care_assistant/core/entrypoint.py` (composes `TerminalDisplayAdapter` + `WebDisplayAdapter`, instantiates `ProactivePolicyGate`, wires `on_delay_scheduled` into assessment tools, reports status in `--check`)
+  - `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Both the localhost/LAN kiosk screen (`ENABLE_WEB_DISPLAY=false` default) and the local scheduler/gate (`ENABLE_SCHEDULER=false` default) are now cleanly configurable via `.env` and automatically managed by `SessionOrchestrator`.
+- **Interface / `.env` / SQLite schema changes:**
+  - Added `.env` keys: `ENABLE_WEB_DISPLAY`, `WEB_DISPLAY_HOST`, `WEB_DISPLAY_PORT`, `ENABLE_SCHEDULER`, `SCHEDULER_QUIET_START`, `SCHEDULER_QUIET_END`, `SCHEDULER_COOLDOWN_MINUTES`, `SCHEDULER_MAX_PROACTIVE_PER_DAY`.
+  - No SQLite schema changes.
+- **Errors / blockers / open questions:**
+  - Verified with `uv run pytest` (49 passed), `uv run ruff check --ignore E501`, and `uv run care-assistant --check`.
+- **Recommended next step:**
+  - Either test locally with `ENABLE_WEB_DISPLAY=true uv run care-assistant --dry-run` (open `http://127.0.0.1:8765`), or start **Phase 5B** (`sync_outbox` / `sync_state` device worker + HTTPS sync hub API + React caregiver dashboard).
+
+---
+
+### 2026-12-26T19:05-05:00 — Agent B (Architect) — Documented full remaining roadmap (touch-to-activate, optional cascaded STT/LLM/TTS, sync hub, calling)
+- **Branch:** `agent-b/cvlt-phase-gated-runner`
+- **Files touched:**
+  - `PLAN.md`
+  - `HANDOFF_LOG.md`
+- **What changed:**
+  - **Planning only (no code edits).**
+  - Added **Phase 4D** (touch-to-activate / pause / end buttons on the kiosk screen routed through `POST /api/action` into `SessionOrchestrator.handle_event()`).
+  - Added **Phase 4E** (optional cascaded STT → LLM → TTS adapter behind `VOICE_PIPELINE_MODE=gemini_live | cascaded`, keeping `gemini_live` as default), including latency breakdown (~0.8–1.8 s TTFA vs. ~0.4–0.9 s Gemini Live), sentence-level streaming TTS, local **Silero VAD** / **Smart Turn** vs. optional Deepgram endpointing, and `speak_timed_sequence()` for standardized 1.0 s CVLT list delivery.
+  - Expanded **Phase 5** into **5A** (done), **5B** (schema v5 `sync_outbox`/`sync_state`, background HTTPS sync worker, hub API with caregiver auth/RBAC, React caregiver dashboard), **5C** (`ENABLE_WEB_SEARCH` / weather widget), and **5D** (live `present_screen_choices` & CVLT recognition Yes/No cards).
+  - Added **Remaining Manual / Hardware Verification Backlog** covering Phases 2–5A and repo hygiene notes.
+- **Interface / `.env` / SQLite schema changes:**
+  - Planned only (documented in `PLAN.md`; no runtime code or schema changed in this turn).
+- **Errors / blockers / open questions:**
+  - None.
+- **Recommended next step:**
+  - Another coder agent can pick up directly from `PLAN.md` — recommended quick win is **Phase 4D** (touch-to-activate button in `web.py` + `entrypoint.py`), followed by either **Phase 4E** (cascaded STT/LLM/TTS adapter) or **Phase 5B** (sync outbox + hub + caregiver dashboard).
+
+---
+
+### 2026-12-26T21:53-05:00 — Agent B (Architect) — Phase 4D touch-to-activate kiosk controls
+- **Branch:** `agent-b/cvlt-phase-gated-runner`
+- **Files touched:**
+  - `care_assistant/display/web.py`
+  - `care_assistant/core/orchestrator.py`
+  - `care_assistant/core/entrypoint.py`
+  - `tests/test_phase4d_touch_kiosk.py`
+  - `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Added large calm **Tap to Talk** button on the `idle` kiosk view sending `POST /api/action {"type": "start_session"}`.
+  - Added subtle **Pause / Resume** and **End** buttons during active scenes (hidden on `idle`, `assessment_neutral`, and call scenes; button label reflects paused state).
+  - Added `SessionOrchestrator.handle_client_action()` translating `start_session`, `pause_audio` (optional explicit `paused` bool), and `end_session` into `SessionEvent`s with `source="display:touch"`; `choice_selected` resolves the new `wait_for_choice()` pending-choice future for Phase 5D.
+  - Wired `WebDisplayAdapter(on_client_action=...)` in `core/entrypoint.py`; touch-initiated sessions reuse the same orchestrator flow, including wakeword trigger `pause()` before voice `start()` and `resume()` after `stop()`.
+- **Interface / `.env` / SQLite schema changes:**
+  - Added `SessionOrchestrator.handle_client_action(action)` and `wait_for_choice(timeout_s=None)` (documented in `PLAN.md`).
+  - Kiosk `POST /api/action` now handles `start_session`, `pause_audio`, `end_session`, and `choice_selected` via orchestrator callback.
+  - No `.env` or SQLite schema changes.
+- **Errors / blockers / open questions:**
+  - Verified via unit tests (`uv run pytest`: 53 passed) and targeted `ruff` check clean on touched files.
+  - Browser/tablet touch preview not yet run on Arch Linux or LAN tablet.
+- **Recommended next step:**
+  - Run `ENABLE_WEB_DISPLAY=true uv run care-assistant --dry-run` and preview `http://127.0.0.1:8765` to verify touch controls, or proceed to **Phase 5B** (sync outbox + hub + React caregiver dashboard) / **Phase 4E** (optional cascaded voice pipeline).
+
+---
+
+### 2026-12-26T22:04-05:00 — Agent B (Architect) — Phase 4E optional cascaded STT → LLM → TTS adapter
+- **Branch:** `agent-b/cvlt-phase-gated-runner`
+- **Files touched:**
+  - `care_assistant/voice/pipecat_cascaded.py` (new `PipecatCascadedAdapter`, provider builders, VAD/Smart Turn/silence wiring, `speak_timed_sequence`)
+  - `care_assistant/voice/timed_sequence.py` (new reusable exact-gap word sequence runner)
+  - `care_assistant/voice/base.py`, `care_assistant/voice/mock.py`, `care_assistant/voice/pipecat_gemini.py` (`speak_timed_sequence` helper; observer suppresses timed-sequence assistant text)
+  - `care_assistant/core/config.py`, `care_assistant/core/entrypoint.py` (cascaded settings validation, provider routing, `--check` pipeline-mode output)
+  - `.env.example`, `pyproject.toml` (`cascaded` extras: `cascaded`, `cascaded-anthropic`, `cascaded-openai`, `cascaded-local`)
+  - `tests/test_phase4e_cascaded.py`
+  - `PLAN.md`, `README.md`, `AGENTS.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Implemented optional streaming cascaded pipeline behind `VoiceSessionAdapter`: `transport.input() → pause_gate → STT → user_aggregator (Silero VAD + silence timeout or local Smart Turn) → LLM → TTS → output_observer → transport.output() → assistant_aggregator`, reusing `TranscriptAndAudioTracker`, `HalfDuplexAudioGate`, `wait_for_speech_end()`, and `LiveToolSpec` registration.
+  - Added lazy-import provider builders with Pipecat 1.x `Settings` API preference and legacy fallback for STT (`deepgram`, `assemblyai`, `faster_whisper`), LLM (`gemini`, `anthropic`, `openai_compat`), and TTS (`cartesia`, `deepgram`, `elevenlabs`, `piper`, `kokoro`).
+  - Added `speak_timed_sequence(words, gap_s=1.0)` to the adapter contract: cascaded mode queues `TTSSpeakFrame` directly to TTS (bypasses LLM, mutes mic, suppresses transcript capture, waits for each word to finish then pauses `gap_s`); mock adapter records sequences; Gemini Live raises `NotImplementedError`.
+  - Routed `VOICE_PIPELINE_MODE` in `core/entrypoint.py` (default remains `gemini_live`) and printed active pipeline mode/providers in `--check` and cascaded startup.
+- **Interface / `.env` / SQLite schema changes:**
+  - Added `.env` keys: `VOICE_PIPELINE_MODE`, `STT_PROVIDER`, `STT_API_KEY`, `STT_MODEL`, `CASCADE_LLM_PROVIDER`, `CASCADE_LLM_MODEL`, `CASCADE_LLM_API_KEY`, `CASCADE_LLM_BASE_URL` (optional OpenAI-compatible endpoint), `TTS_PROVIDER`, `TTS_API_KEY`, `TTS_VOICE`, `TURN_DETECTION_MODE`.
+  - Added `Settings` fields matching those keys; `validate_for_live_voice()` validates cascaded providers/keys separately from `gemini_live`.
+  - Added `PipecatCascadedAdapter` and `run_timed_word_sequence`; optional `speak_timed_sequence` method documented on `VoiceSessionAdapter` Protocol.
+  - No SQLite schema changes.
+- **Errors / blockers / open questions:**
+  - Verified via unit tests (`uv run pytest`: 62 passed), targeted `ruff` check clean on touched files, and real Pipecat 1.19 smoke construction of `LLMUserAggregatorParams`/aggregators for both `silence` and `smart_turn`.
+  - Live provider smoke test (real STT/LLM/TTS keys) and TTFA/CPU benchmark on Arch Linux and Raspberry Pi 4B remain pending; optional provider extras are not installed in this environment.
+- **Recommended next step:**
+  - Pull on Arch Linux, run `uv sync --extra cascaded` (or provider-specific cascaded extra), configure a cascaded provider trio in `.env`, verify `uv run care-assistant --check` reports `Voice pipeline mode: cascaded`, then smoke-test live conversation + `speak_timed_sequence()`. Otherwise proceed to Phase 5B (sync outbox + hub + React caregiver dashboard).

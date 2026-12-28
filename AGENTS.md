@@ -59,7 +59,8 @@ Before ending your session or opening a PR:
 - `care_assistant/core/events.py` — `SessionEvent`, `SessionEventType`, `SessionState`, `TranscriptTurn`
 - `care_assistant/core/orchestrator.py` — Session lifecycle controller tying trigger, display, voice, optional memory, and optional post-session analyzer together
 - `care_assistant/core/entrypoint.py` — CLI entrypoint (`--dry-run`, `--check`)
-- `care_assistant/voice/pipecat_gemini.py` — Pipecat `LocalAudioTransport` + `GeminiLiveLLMService` wrapper
+- `care_assistant/voice/pipecat_gemini.py` — Pipecat `LocalAudioTransport` + `GeminiLiveLLMService` wrapper (default mode)
+- `care_assistant/voice/pipecat_cascaded.py` — Optional cascaded STT → LLM → TTS adapter (`VOICE_PIPELINE_MODE=cascaded`)
 - `care_assistant/voice/observer.py` — Frame-agnostic live transcript buffering & audio diagnostics
 - `care_assistant/triggers/terminal.py` — Keyboard/stdin fallback trigger (`start`, `pause`, `resume`, `end`, `quit`)
 - `care_assistant/display/terminal.py` — Terminal status and speaker-labeled transcript display

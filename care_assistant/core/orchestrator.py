@@ -60,6 +60,7 @@ class SessionOrchestrator:
         self._lock = asyncio.Lock()
         self._idle_task: asyncio.Task[None] | None = None
         self._pending_end_task: asyncio.Task[None] | None = None
+        self._pending_choice: asyncio.Future[dict[str, Any] | None] | None = None
 
     @property
     def state(self) -> SessionState:
@@ -85,6 +86,67 @@ class SessionOrchestrator:
         """Attach loaded assessment protocols and optional post-session rubric scorer."""
         self.assessment_protocols = dict(protocols)
         self.assessment_analyzer = analyzer
+
+    async def handle_client_action(self, action: dict[str, Any]) -> None:
+        """Translate a kiosk screen touch action into a session event or choice."""
+        action_type = str(action.get("type", "")).strip().lower()
+        if action_type == "start_session":
+            await self.handle_event(
+                SessionEvent(event_type=SessionEventType.START_SESSION, source="display:touch")
+            )
+        elif action_type == "pause_audio":
+            metadata: dict[str, Any] = {}
+            if isinstance(action.get("paused"), bool):
+                metadata["paused"] = action["paused"]
+            await self.handle_event(
+                SessionEvent(
+                    event_type=SessionEventType.PAUSE_AUDIO,
+                    source="display:touch",
+                    metadata=metadata,
+                )
+            )
+        elif action_type == "end_session":
+            await self.handle_event(
+                SessionEvent(event_type=SessionEventType.END_SESSION, source="display:touch")
+            )
+        elif action_type == "choice_selected":
+            choice = {
+                "id": str(action.get("id", "")).strip(),
+                "label": str(action.get("label", "")).strip(),
+            }
+            future = self._pending_choice
+            if future is None or future.done():
+                logger.info("Screen choice selected with no pending prompt: %s", choice)
+                return
+            self._pending_choice = None
+            future.set_result(choice)
+        else:
+            logger.debug("Ignoring unknown kiosk action type %r", action_type)
+
+    async def wait_for_choice(self, timeout_s: float | None = None) -> dict[str, Any] | None:
+        """Wait for the next kiosk tap choice (used by screen-choice prompts)."""
+        if self._pending_choice is not None and not self._pending_choice.done():
+            self._finish_pending_choice(None)
+        future: asyncio.Future[dict[str, Any] | None] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._pending_choice = future
+        try:
+            if timeout_s is None:
+                return await future
+            try:
+                return await asyncio.wait_for(future, timeout=timeout_s)
+            except asyncio.TimeoutError:
+                return None
+        finally:
+            if self._pending_choice is future:
+                self._pending_choice = None
+
+    def _finish_pending_choice(self, choice: dict[str, Any] | None) -> None:
+        future = self._pending_choice
+        self._pending_choice = None
+        if future is not None and not future.done():
+            future.set_result(choice)
 
     async def handle_transcript(self, turn: TranscriptTurn) -> None:
         """Receive a side-channel transcript turn from the voice adapter."""
@@ -134,7 +196,10 @@ class SessionOrchestrator:
                 await self._end_session(event)
 
     async def run(self, *, auto_start: bool = False) -> None:
-        """Start trigger listener and stay alive until shutdown is requested."""
+        """Start optional display server & trigger listener until shutdown is requested."""
+        start_display = getattr(self.display, "start", None)
+        if callable(start_display):
+            await start_display()
         await self.display.show_status(
             SessionState.IDLE,
             f"{self.settings.app_name} ready.",
@@ -227,6 +292,7 @@ class SessionOrchestrator:
         self._paused = False
         self._cancel_idle_timer()
         self._cancel_pending_end_task()
+        self._finish_pending_choice(None)
 
         try:
             await self.voice.stop()
@@ -360,3 +426,6 @@ class SessionOrchestrator:
                 )
         finally:
             await self.trigger.stop()
+            stop_display = getattr(self.display, "stop", None)
+            if callable(stop_display):
+                await stop_display()

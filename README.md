@@ -8,12 +8,12 @@ Modular, proactive, real-time voice assistant for Alzheimer's and dementia care 
 
 ## Status
 
-**Phase 4 & 4A code are complete** (live Pipecat + Gemini Live voice loop working on Arch Linux, SQLite WAL memory, Gemini/Anthropic/local post-session analysis, optional GPIO sensor trigger adapter, and optional offline wakeword trigger with strict ALSA mic handoff). See [`AGENTS.md`](AGENTS.md) for agent onboarding, [`PLAN.md`](PLAN.md) for the full phased roadmap, and [`HANDOFF_LOG.md`](HANDOFF_LOG.md) for the latest handoffs.
+**Phases 4B–4E code are complete** (live Pipecat + Gemini Live voice loop working on Arch Linux, optional cascaded STT → LLM → TTS adapter, SQLite WAL memory, Gemini/Anthropic/local post-session analysis, phase-gated CVLT runner, scheduler, local web kiosk with touch controls, optional GPIO sensor trigger adapter, and optional offline wakeword trigger with strict ALSA mic handoff). See [`AGENTS.md`](AGENTS.md) for agent onboarding, [`PLAN.md`](PLAN.md) for the full phased roadmap, and [`HANDOFF_LOG.md`](HANDOFF_LOG.md) for the latest handoffs.
 
 ## Stack & Design Principles
 
 - **Language & tooling:** Python 3.10+ managed with [`uv`](https://docs.astral.sh/uv/) (`pyproject.toml`)
-- **Live voice pipeline:** Pipecat + Gemini Live (single-stream speech-to-speech; **no** cascaded VAD -> STT -> LLM -> TTS pipeline)
+- **Live voice pipeline:** Pipecat + Gemini Live by default (single-stream speech-to-speech), with an optional `VOICE_PIPELINE_MODE=cascaded` STT → LLM → TTS adapter for exact-timed CVLT word delivery and swappable providers
 - **Persistence:** Local single-file SQLite (`sqlite3`, stored under gitignored `data/`)
 - **Portability:** Developed on Arch Linux (`x86_64`), targeted at Raspberry Pi 4B (`aarch64`)
 - **Hardware abstraction:** Triggers (sensors & wakeword) and displays sit behind abstract Protocols with local terminal/keyboard fallbacks
@@ -54,7 +54,13 @@ uv sync --extra voice --extra dev
 
 # With optional Raspberry Pi GPIO sensors (Phase 4) and/or offline wakeword (Phase 4A)
 uv sync --extra voice --extra rpi --extra wakeword
+
+# Optional cascaded voice pipeline (Phase 4E; default provider combo Silero + Deepgram + Cartesia)
+uv sync --extra cascaded
+# Or swap provider extras: --extra cascaded-anthropic / cascaded-openai / cascaded-local
 ```
+
+Set `VOICE_PIPELINE_MODE=cascaded` and configure `STT_PROVIDER`, `CASCADE_LLM_PROVIDER`, `TTS_PROVIDER` (plus keys/models/voice) in `.env`. Leave `VOICE_PIPELINE_MODE=gemini_live` (default) for the standard single-stream Gemini Live loop.
 
 ### Raspberry Pi 4B & Sensor Trigger Notes (Phase 4)
 

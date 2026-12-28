@@ -109,6 +109,11 @@ class LocalAssessmentRubricAnalyzer:
         run: dict[str, Any],
         protocol: AssessmentProtocol,
     ) -> dict[str, Any]:
+        if protocol.phase_gated and protocol.word_lists:
+            from care_assistant.assessments.cvlt_scorer import score_cvlt_run
+
+            return score_cvlt_run(run, protocol, analyzer_model="deterministic-cvlt-v1")
+
         transcript = run.get("exchange_transcript") or []
         user_text = " ".join(
             str(turn.get("text", "")).lower()

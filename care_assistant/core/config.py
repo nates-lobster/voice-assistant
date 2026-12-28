@@ -10,6 +10,13 @@ from pathlib import Path
 _PLACEHOLDER_KEYS = {"", "MY_GEMINI_API_KEY", "YOUR_API_KEY_HERE"}
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
+_VOICE_PIPELINE_MODES = {"gemini_live", "cascaded"}
+_STT_PROVIDERS = {"deepgram", "assemblyai", "faster_whisper"}
+_CASCADE_LLM_PROVIDERS = {"gemini", "anthropic", "openai_compat"}
+_TTS_PROVIDERS = {"cartesia", "deepgram", "elevenlabs", "piper", "kokoro"}
+_TURN_DETECTION_MODES = {"silence", "smart_turn"}
+_KEYLESS_STT_PROVIDERS = {"faster_whisper"}
+_KEYLESS_TTS_PROVIDERS = {"piper", "kokoro"}
 
 
 class ConfigError(ValueError):
@@ -29,6 +36,8 @@ class FeatureFlags:
     enable_sensor_trigger: bool = False
     enable_wakeword: bool = False
     enable_assessments: bool = False
+    enable_web_display: bool = False
+    enable_scheduler: bool = False
 
 
 @dataclass(frozen=True)
@@ -39,6 +48,18 @@ class Settings:
     gemini_api_key: str = ""
     gemini_live_model: str = ""
     gemini_live_voice: str = ""
+    voice_pipeline_mode: str = "gemini_live"
+    stt_provider: str = ""
+    stt_api_key: str = ""
+    stt_model: str = ""
+    cascade_llm_provider: str = ""
+    cascade_llm_model: str = ""
+    cascade_llm_api_key: str = ""
+    cascade_llm_base_url: str = ""
+    tts_provider: str = ""
+    tts_api_key: str = ""
+    tts_voice: str = ""
+    turn_detection_mode: str = "silence"
     silence_timeout_ms: int = 1800
     allow_barge_in: bool = False
     vad_start_sensitivity: str = "LOW"
@@ -69,13 +90,26 @@ class Settings:
     post_session_provider: str = ""
     post_session_model: str = ""
     post_session_api_key: str = ""
+    web_display_host: str = "127.0.0.1"
+    web_display_port: int = 8765
+    scheduler_quiet_start: str = "21:00"
+    scheduler_quiet_end: str = "08:00"
+    scheduler_cooldown_minutes: int = 90
+    scheduler_max_proactive_per_day: int = 3
     log_level: str = "INFO"
     environment: str = "dev"
 
     def validate_for_live_voice(self) -> None:
         """Raise ConfigError with actionable guidance before opening a live session."""
         errors: list[str] = []
-        if self.gemini_api_key.strip() in _PLACEHOLDER_KEYS:
+        if self.voice_pipeline_mode not in _VOICE_PIPELINE_MODES:
+            errors.append(
+                f"Invalid VOICE_PIPELINE_MODE: {self.voice_pipeline_mode!r} "
+                "(expected 'gemini_live' or 'cascaded')."
+            )
+        if self.voice_pipeline_mode == "cascaded":
+            errors.extend(self._validate_cascaded_voice())
+        elif self.gemini_api_key.strip() in _PLACEHOLDER_KEYS:
             errors.append(
                 "Missing API key: set GOOGLE_API_KEY (or GEMINI_API_KEY) in your local .env file."
             )
@@ -88,6 +122,62 @@ class Settings:
         if errors:
             raise ConfigError(" ".join(errors))
 
+    def _validate_cascaded_voice(self) -> list[str]:
+        errors: list[str] = []
+        if self.stt_provider not in _STT_PROVIDERS:
+            errors.append(
+                "VOICE_PIPELINE_MODE=cascaded requires STT_PROVIDER "
+                "(deepgram | assemblyai | faster_whisper)."
+            )
+        elif (
+            self.stt_provider not in _KEYLESS_STT_PROVIDERS
+            and self.stt_api_key.strip() in _PLACEHOLDER_KEYS
+        ):
+            errors.append(f"Missing STT_API_KEY for STT_PROVIDER={self.stt_provider}.")
+
+        if self.cascade_llm_provider not in _CASCADE_LLM_PROVIDERS:
+            errors.append(
+                "VOICE_PIPELINE_MODE=cascaded requires CASCADE_LLM_PROVIDER "
+                "(gemini | anthropic | openai_compat)."
+            )
+        elif self.cascade_llm_provider == "gemini":
+            resolved = self.cascade_llm_api_key.strip() or self.gemini_api_key.strip()
+            if resolved in _PLACEHOLDER_KEYS:
+                errors.append(
+                    "Missing CASCADE_LLM_API_KEY (or GOOGLE_API_KEY/GEMINI_API_KEY) "
+                    "for CASCADE_LLM_PROVIDER=gemini."
+                )
+        elif self.cascade_llm_provider == "anthropic":
+            if self.cascade_llm_api_key.strip() in _PLACEHOLDER_KEYS:
+                errors.append("Missing CASCADE_LLM_API_KEY for CASCADE_LLM_PROVIDER=anthropic.")
+        elif self.cascade_llm_provider == "openai_compat":
+            if (
+                self.cascade_llm_api_key.strip() in _PLACEHOLDER_KEYS
+                and not self.cascade_llm_base_url.strip()
+            ):
+                errors.append(
+                    "Missing CASCADE_LLM_API_KEY for CASCADE_LLM_PROVIDER=openai_compat "
+                    "(or set CASCADE_LLM_BASE_URL for a local OpenAI-compatible server)."
+                )
+
+        if self.tts_provider not in _TTS_PROVIDERS:
+            errors.append(
+                "VOICE_PIPELINE_MODE=cascaded requires TTS_PROVIDER "
+                "(cartesia | deepgram | elevenlabs | piper | kokoro)."
+            )
+        elif (
+            self.tts_provider not in _KEYLESS_TTS_PROVIDERS
+            and self.tts_api_key.strip() in _PLACEHOLDER_KEYS
+        ):
+            errors.append(f"Missing TTS_API_KEY for TTS_PROVIDER={self.tts_provider}.")
+
+        if self.turn_detection_mode not in _TURN_DETECTION_MODES:
+            errors.append(
+                f"Invalid TURN_DETECTION_MODE: {self.turn_detection_mode!r} "
+                "(expected 'silence' or 'smart_turn')."
+            )
+        return errors
+
     def redacted_summary(self) -> dict[str, object]:
         """Return safe diagnostics without exposing any API keys or secrets."""
         return {
@@ -97,6 +187,25 @@ class Settings:
             "api_key_configured": self.gemini_api_key.strip() not in _PLACEHOLDER_KEYS,
             "gemini_live_model": self.gemini_live_model or "(pipecat default)",
             "gemini_live_voice": self.gemini_live_voice or "(default)",
+            "voice_pipeline_mode": self.voice_pipeline_mode,
+            "stt_provider": self.stt_provider or "(unset)",
+            "stt_model": self.stt_model or "(provider default)",
+            "cascade_llm_provider": self.cascade_llm_provider or "(unset)",
+            "cascade_llm_model": self.cascade_llm_model or "(provider default)",
+            "tts_provider": self.tts_provider or "(unset)",
+            "tts_voice": self.tts_voice or "(provider default)",
+            "turn_detection_mode": self.turn_detection_mode,
+            "cascade_keys_configured": {
+                "stt": self.stt_api_key.strip() not in _PLACEHOLDER_KEYS,
+                "cascade_llm": (
+                    self.cascade_llm_api_key.strip() not in _PLACEHOLDER_KEYS
+                    or (
+                        self.cascade_llm_provider == "gemini"
+                        and self.gemini_api_key.strip() not in _PLACEHOLDER_KEYS
+                    )
+                ),
+                "tts": self.tts_api_key.strip() not in _PLACEHOLDER_KEYS,
+            },
             "silence_timeout_ms": self.silence_timeout_ms,
             "allow_barge_in": self.allow_barge_in,
             "vad_start_sensitivity": self.vad_start_sensitivity,
@@ -124,7 +233,17 @@ class Settings:
                 "enable_sensor_trigger": self.features.enable_sensor_trigger,
                 "enable_wakeword": self.features.enable_wakeword,
                 "enable_assessments": self.features.enable_assessments,
+                "enable_web_display": self.features.enable_web_display,
+                "enable_scheduler": self.features.enable_scheduler,
             },
+            "web_display_url": f"http://{self.web_display_host}:{self.web_display_port}"
+            if self.features.enable_web_display
+            else "(disabled)",
+            "scheduler_quiet_hours": (
+                f"{self.scheduler_quiet_start}-{self.scheduler_quiet_end}"
+                if self.features.enable_scheduler
+                else "(disabled)"
+            ),
         }
 
 
@@ -257,6 +376,12 @@ def load_settings(
         enable_assessments=_parse_bool(
             source.get("ENABLE_ASSESSMENTS"), default=False, key="ENABLE_ASSESSMENTS"
         ),
+        enable_web_display=_parse_bool(
+            source.get("ENABLE_WEB_DISPLAY"), default=False, key="ENABLE_WEB_DISPLAY"
+        ),
+        enable_scheduler=_parse_bool(
+            source.get("ENABLE_SCHEDULER"), default=False, key="ENABLE_SCHEDULER"
+        ),
     )
 
     vad_start = (source.get("VAD_START_SENSITIVITY", "").strip() or "LOW").upper()
@@ -338,11 +463,79 @@ def load_settings(
     if demo_idle_timeout_s < 0:
         raise ConfigError("DEMO_IDLE_TIMEOUT_S must be >= 0.")
 
+    voice_pipeline_mode = (
+        source.get("VOICE_PIPELINE_MODE", "").strip().lower() or "gemini_live"
+    )
+    if voice_pipeline_mode not in _VOICE_PIPELINE_MODES:
+        raise ConfigError(
+            f"Invalid VOICE_PIPELINE_MODE: {voice_pipeline_mode!r} "
+            "(expected 'gemini_live' or 'cascaded')."
+        )
+
+    stt_provider = source.get("STT_PROVIDER", "").strip().lower()
+    if stt_provider and stt_provider not in _STT_PROVIDERS:
+        raise ConfigError(
+            f"Invalid STT_PROVIDER: {stt_provider!r} "
+            "(expected 'deepgram', 'assemblyai', 'faster_whisper', or blank)."
+        )
+
+    cascade_llm_provider = source.get("CASCADE_LLM_PROVIDER", "").strip().lower()
+    if cascade_llm_provider and cascade_llm_provider not in _CASCADE_LLM_PROVIDERS:
+        raise ConfigError(
+            f"Invalid CASCADE_LLM_PROVIDER: {cascade_llm_provider!r} "
+            "(expected 'gemini', 'anthropic', 'openai_compat', or blank)."
+        )
+
+    tts_provider = source.get("TTS_PROVIDER", "").strip().lower()
+    if tts_provider and tts_provider not in _TTS_PROVIDERS:
+        raise ConfigError(
+            f"Invalid TTS_PROVIDER: {tts_provider!r} "
+            "(expected 'cartesia', 'deepgram', 'elevenlabs', 'piper', 'kokoro', or blank)."
+        )
+
+    turn_detection_mode = (
+        source.get("TURN_DETECTION_MODE", "").strip().lower() or "silence"
+    )
+    if turn_detection_mode not in _TURN_DETECTION_MODES:
+        raise ConfigError(
+            f"Invalid TURN_DETECTION_MODE: {turn_detection_mode!r} "
+            "(expected 'silence' or 'smart_turn')."
+        )
+
+    if voice_pipeline_mode == "cascaded":
+        missing_providers = [
+            name
+            for name, value in (
+                ("STT_PROVIDER", stt_provider),
+                ("CASCADE_LLM_PROVIDER", cascade_llm_provider),
+                ("TTS_PROVIDER", tts_provider),
+            )
+            if not value
+        ]
+        if missing_providers:
+            raise ConfigError(
+                "VOICE_PIPELINE_MODE=cascaded requires "
+                + ", ".join(missing_providers)
+                + "."
+            )
+
     return Settings(
         app_name=app_name,
         gemini_api_key=resolved_api_key,
         gemini_live_model=source.get("GEMINI_LIVE_MODEL", "").strip(),
         gemini_live_voice=source.get("GEMINI_LIVE_VOICE", "").strip(),
+        voice_pipeline_mode=voice_pipeline_mode,
+        stt_provider=stt_provider,
+        stt_api_key=source.get("STT_API_KEY", "").strip(),
+        stt_model=source.get("STT_MODEL", "").strip(),
+        cascade_llm_provider=cascade_llm_provider,
+        cascade_llm_model=source.get("CASCADE_LLM_MODEL", "").strip(),
+        cascade_llm_api_key=source.get("CASCADE_LLM_API_KEY", "").strip(),
+        cascade_llm_base_url=source.get("CASCADE_LLM_BASE_URL", "").strip(),
+        tts_provider=tts_provider,
+        tts_api_key=source.get("TTS_API_KEY", "").strip(),
+        tts_voice=source.get("TTS_VOICE", "").strip(),
+        turn_detection_mode=turn_detection_mode,
         silence_timeout_ms=silence_timeout_ms,
         allow_barge_in=_parse_bool(
             source.get("ALLOW_BARGE_IN"), default=False, key="ALLOW_BARGE_IN"
@@ -385,6 +578,22 @@ def load_settings(
         post_session_provider=source.get("POST_SESSION_PROVIDER", "").strip(),
         post_session_model=source.get("POST_SESSION_MODEL", "").strip(),
         post_session_api_key=source.get("POST_SESSION_API_KEY", "").strip(),
+        web_display_host=source.get("WEB_DISPLAY_HOST", "").strip() or "127.0.0.1",
+        web_display_port=_parse_int(
+            source.get("WEB_DISPLAY_PORT"), default=8765, key="WEB_DISPLAY_PORT"
+        ),
+        scheduler_quiet_start=source.get("SCHEDULER_QUIET_START", "").strip() or "21:00",
+        scheduler_quiet_end=source.get("SCHEDULER_QUIET_END", "").strip() or "08:00",
+        scheduler_cooldown_minutes=_parse_int(
+            source.get("SCHEDULER_COOLDOWN_MINUTES"),
+            default=90,
+            key="SCHEDULER_COOLDOWN_MINUTES",
+        ),
+        scheduler_max_proactive_per_day=_parse_int(
+            source.get("SCHEDULER_MAX_PROACTIVE_PER_DAY"),
+            default=3,
+            key="SCHEDULER_MAX_PROACTIVE_PER_DAY",
+        ),
         log_level=(source.get("LOG_LEVEL", "").strip() or "INFO").upper(),
         environment=source.get("ENVIRONMENT", "").strip() or "dev",
     )

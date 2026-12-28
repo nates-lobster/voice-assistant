@@ -220,6 +220,17 @@ class PipecatGeminiLiveAdapter:
             await self._tracker.set_state(SessionState.LISTENING, "Audio resumed — listening.")
         logger.info("Voice session %s paused=%s", self._session_id, paused)
 
+    async def speak_timed_sequence(
+        self,
+        words: Sequence[str],
+        gap_s: float = 1.0,
+    ) -> None:
+        """Exact-timed TTS word delivery requires `VOICE_PIPELINE_MODE=cascaded`."""
+        raise NotImplementedError(
+            "speak_timed_sequence requires VOICE_PIPELINE_MODE=cascaded "
+            "(Gemini Live is a single-stream speech-to-speech service)."
+        )
+
     async def wait_for_speech_end(
         self,
         *,
@@ -858,6 +869,7 @@ def _build_output_observer(
     *,
     tracker: TranscriptAndAudioTracker,
     audio_gate: HalfDuplexAudioGate,
+    is_timed_sequence_active: Callable[[], bool] | None = None,
 ) -> Any:
     """Observe transcripts, status boundaries, output audio chunks, and error frames."""
     frame_processor_cls = mods["FrameProcessor"]
@@ -886,8 +898,11 @@ def _build_output_observer(
                 text = getattr(frame, "text", "") or ""
                 await tracker.record_user_transcript(str(text))
             elif text_types and isinstance(frame, text_types):
-                text = getattr(frame, "text", "") or ""
-                await tracker.record_assistant_text(str(text))
+                if is_timed_sequence_active is not None and is_timed_sequence_active():
+                    pass
+                else:
+                    text = getattr(frame, "text", "") or ""
+                    await tracker.record_assistant_text(str(text))
             elif response_start_types and isinstance(frame, response_start_types):
                 await tracker.record_response_started()
             elif turn_end_types and isinstance(frame, turn_end_types):

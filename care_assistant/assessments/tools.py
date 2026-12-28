@@ -1,21 +1,36 @@
-"""Live administration-only tools for structured assessments.
+"""Live administration-only tools for structured assessments & exercises.
 
 Design principle:
 - The live voice model NEVER sees the scoring rubric and NEVER grades/scores the speaker.
-- It only lists protocols, receives verbatim delivery guidelines/stimuli, and saves the
-  captured exchange transcript slice for separate post-session rubric analysis.
+- For `phase_gated=True` protocols (e.g., CVLT-style multi-trial word recall), the live
+  model receives **only one phase at a time** via `start_assessment_run` and
+  `advance_assessment_phase`, preventing future word lists or hints from leaking.
+- Phase boundaries and delayed pause state (`paused_for_delay`) are persisted to SQLite
+  so long-delay recall (e.g., 20 minutes) survives ending and restarting a session.
 """
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from care_assistant.assessments.registry import AssessmentProtocol
-from care_assistant.core.events import TranscriptTurn
+from care_assistant.core.events import TranscriptTurn, utc_now_iso
 from care_assistant.memory.base import MemoryStore
 from care_assistant.memory.tools import LiveToolSpec
+
+
+def _turns_to_payload(turns: list[TranscriptTurn]) -> list[dict[str, Any]]:
+    return [
+        {
+            "role": turn.role,
+            "text": turn.text,
+            "timestamp": turn.timestamp,
+        }
+        for turn in turns
+    ]
 
 
 def build_assessment_tools(
@@ -24,10 +39,26 @@ def build_assessment_tools(
     *,
     get_active_session_id: Callable[[], str | None],
     get_session_turns: Callable[[], list[TranscriptTurn]],
+    on_delay_scheduled: Callable[[str, str, str], str | None] | None = None,
 ) -> tuple[LiveToolSpec, ...]:
     """Build administration-only live tools backed by loaded JSON protocols and SQLite."""
 
     active_runs: dict[str, dict[str, Any]] = {}
+
+    def _close_open_phase(meta: dict[str, Any], notes: str = "") -> None:
+        turns = get_session_turns()
+        phase_log: list[dict[str, Any]] = meta["phase_log"]
+        if not phase_log:
+            return
+        current_entry = phase_log[-1]
+        start_idx = int(meta["phase_start_index"])
+        sliced = turns[start_idx:]
+        current_entry["ended_at"] = utc_now_iso()
+        current_entry["turns"] = _turns_to_payload(sliced)
+        if notes:
+            current_entry["notes"] = notes
+        meta["accumulated_turns"].extend(current_entry["turns"])
+        meta["phase_start_index"] = len(turns)
 
     async def _list_assessment_protocols(_args: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -37,6 +68,9 @@ def build_assessment_tools(
                     "protocol_id": p.protocol_id,
                     "version": p.version,
                     "title": p.title,
+                    "mode": p.mode,
+                    "phase_gated": p.phase_gated,
+                    "total_phases": len(p.phases),
                     "description": p.description,
                 }
                 for p in protocols.values()
@@ -56,11 +90,28 @@ def build_assessment_tools(
             }
 
         run_id = f"run-{uuid.uuid4().hex[:10]}"
-        start_index = len(get_session_turns())
+        turns_now = get_session_turns()
+        start_index = len(turns_now)
+        initial_phase_log: list[dict[str, Any]] = []
+        if protocol.phase_gated:
+            first_phase = protocol.phases[0]
+            initial_phase_log.append(
+                {
+                    "phase_id": first_phase.phase_id,
+                    "phase_index": 0,
+                    "started_at": utc_now_iso(),
+                    "turns": [],
+                }
+            )
+
         active_runs[run_id] = {
             "session_id": session_id,
             "protocol_id": protocol.protocol_id,
             "start_index": start_index,
+            "phase_start_index": start_index,
+            "current_phase_index": 0,
+            "phase_log": initial_phase_log,
+            "accumulated_turns": [],
         }
         memory.start_assessment_run(
             run_id=run_id,
@@ -68,15 +119,184 @@ def build_assessment_tools(
             protocol_id=protocol.protocol_id,
             protocol_version=protocol.version,
         )
+
+        if protocol.phase_gated:
+            memory.update_assessment_run_phase(
+                run_id=run_id,
+                current_phase_index=0,
+                phase_log=initial_phase_log,
+                status="in_progress",
+            )
+            return {
+                "started": True,
+                "run_id": run_id,
+                "phase_gated": True,
+                "instruction": (
+                    "Deliver ONLY this phase now. Follow administration_guidelines strictly. "
+                    "Do NOT score, grade, diagnose, or reveal future lists. "
+                    "When the speaker finishes this phase, call advance_assessment_phase."
+                ),
+                "protocol": protocol.to_phase_payload(0),
+            }
+
         return {
             "started": True,
             "run_id": run_id,
+            "phase_gated": False,
             "instruction": (
                 "Follow administration_guidelines strictly. Do NOT score, grade, diagnose, "
                 "or coach during delivery. Call finish_assessment_run when all phases conclude "
                 "or if the speaker asks to stop early."
             ),
             "protocol": protocol.to_live_payload(),
+        }
+
+    async def _advance_assessment_phase(args: dict[str, Any]) -> dict[str, Any]:
+        run_id = str(args.get("run_id", "")).strip()
+        phase_notes = str(args.get("phase_notes", "")).strip()
+        meta = active_runs.get(run_id)
+        if meta is None:
+            return {"advanced": False, "error": f"No active in-memory run {run_id!r} (try resume_assessment_run if paused for delay)."}
+        protocol = protocols.get(meta["protocol_id"])
+        if protocol is None:
+            return {"advanced": False, "error": f"Protocol {meta['protocol_id']!r} not loaded."}
+
+        current_idx = int(meta["current_phase_index"])
+        current_phase = protocol.phases[current_idx]
+        _close_open_phase(meta, notes=phase_notes)
+
+        next_idx = current_idx + 1
+        if next_idx >= len(protocol.phases):
+            memory.update_assessment_run_phase(
+                run_id=run_id,
+                current_phase_index=current_idx,
+                phase_log=meta["phase_log"],
+                exchange_transcript=meta["accumulated_turns"],
+            )
+            return {
+                "advanced": False,
+                "all_phases_complete": True,
+                "run_id": run_id,
+                "instruction": "All phases are complete. Call finish_assessment_run with status='completed'.",
+            }
+
+        # Check if the completed phase requests a cross-session long delay before the next phase.
+        if current_phase.next_delay_seconds > 0:
+            resume_dt = datetime.now(timezone.utc) + timedelta(
+                seconds=current_phase.next_delay_seconds
+            )
+            resume_iso = resume_dt.isoformat()
+            memory.update_assessment_run_phase(
+                run_id=run_id,
+                current_phase_index=next_idx,
+                phase_log=meta["phase_log"],
+                status="paused_for_delay",
+                resume_after=resume_iso,
+                exchange_transcript=meta["accumulated_turns"],
+                adherence_notes=phase_notes,
+            )
+            active_runs.pop(run_id, None)
+            scheduled_job_id: str | None = None
+            if on_delay_scheduled is not None:
+                scheduled_job_id = on_delay_scheduled(run_id, protocol.protocol_id, resume_iso)
+            payload: dict[str, Any] = {
+                "advanced": True,
+                "paused_for_delay": True,
+                "run_id": run_id,
+                "next_phase_index": next_idx,
+                "delay_seconds": current_phase.next_delay_seconds,
+                "resume_after": resume_iso,
+                "instruction": (
+                    f"Pause this activity warmly and let the speaker know you will check back "
+                    f"after about {max(1, current_phase.next_delay_seconds // 60)} minute(s). "
+                    "Do NOT preview the delayed questions."
+                ),
+            }
+            if scheduled_job_id:
+                payload["scheduled_job_id"] = scheduled_job_id
+            return payload
+
+        next_phase = protocol.phases[next_idx]
+        meta["current_phase_index"] = next_idx
+        meta["phase_log"].append(
+            {
+                "phase_id": next_phase.phase_id,
+                "phase_index": next_idx,
+                "started_at": utc_now_iso(),
+                "turns": [],
+            }
+        )
+        memory.update_assessment_run_phase(
+            run_id=run_id,
+            current_phase_index=next_idx,
+            phase_log=meta["phase_log"],
+            status="in_progress",
+            exchange_transcript=meta["accumulated_turns"],
+        )
+        return {
+            "advanced": True,
+            "paused_for_delay": False,
+            "run_id": run_id,
+            "protocol": protocol.to_phase_payload(next_idx),
+        }
+
+    async def _list_pending_assessment_runs(_args: dict[str, Any]) -> dict[str, Any]:
+        paused = memory.list_assessment_runs(status="paused_for_delay")
+        return {
+            "count": len(paused),
+            "runs": [
+                {
+                    "run_id": r["run_id"],
+                    "protocol_id": r["protocol_id"],
+                    "current_phase_index": r.get("current_phase_index", 0),
+                    "resume_after": r.get("resume_after"),
+                }
+                for r in paused
+            ],
+        }
+
+    async def _resume_assessment_run(args: dict[str, Any]) -> dict[str, Any]:
+        run_id = str(args.get("run_id", "")).strip()
+        stored = memory.get_assessment_run(run_id)
+        if stored is None:
+            return {"resumed": False, "error": f"Unknown run_id {run_id!r}."}
+        if stored["status"] != "paused_for_delay":
+            return {"resumed": False, "error": f"Run {run_id!r} is status={stored['status']!r}, not paused_for_delay."}
+        protocol = protocols.get(stored["protocol_id"])
+        if protocol is None:
+            return {"resumed": False, "error": f"Protocol {stored['protocol_id']!r} not loaded."}
+
+        phase_idx = int(stored.get("current_phase_index") or 0)
+        phase = protocol.phases[phase_idx]
+        phase_log = list(stored.get("phase_log") or [])
+        phase_log.append(
+            {
+                "phase_id": phase.phase_id,
+                "phase_index": phase_idx,
+                "started_at": utc_now_iso(),
+                "turns": [],
+            }
+        )
+        turns_now = get_session_turns()
+        active_runs[run_id] = {
+            "session_id": get_active_session_id() or stored["session_id"],
+            "protocol_id": protocol.protocol_id,
+            "start_index": len(turns_now),
+            "phase_start_index": len(turns_now),
+            "current_phase_index": phase_idx,
+            "phase_log": phase_log,
+            "accumulated_turns": list(stored.get("exchange_transcript") or []),
+        }
+        memory.update_assessment_run_phase(
+            run_id=run_id,
+            current_phase_index=phase_idx,
+            phase_log=phase_log,
+            status="in_progress",
+        )
+        return {
+            "resumed": True,
+            "run_id": run_id,
+            "protocol": protocol.to_phase_payload(phase_idx),
         }
 
     async def _finish_assessment_run(args: dict[str, Any]) -> dict[str, Any]:
@@ -90,22 +310,29 @@ def build_assessment_tools(
         if meta is None:
             return {"saved": False, "error": f"Unknown or already-finished run_id {run_id!r}."}
 
-        turns = get_session_turns()
-        sliced = turns[meta["start_index"] :]
-        exchange_payload = [
-            {
-                "role": turn.role,
-                "text": turn.text,
-                "timestamp": turn.timestamp,
-            }
-            for turn in sliced
-        ]
-        memory.finish_assessment_run(
-            run_id=run_id,
-            status=status,
-            exchange_transcript=exchange_payload,
-            adherence_notes=adherence_notes,
-        )
+        protocol = protocols.get(meta["protocol_id"])
+        if protocol is not None and protocol.phase_gated:
+            _close_open_phase(meta, notes=adherence_notes)
+            exchange_payload = list(meta["accumulated_turns"])
+            memory.finish_assessment_run(
+                run_id=run_id,
+                status=status,
+                exchange_transcript=exchange_payload,
+                adherence_notes=adherence_notes,
+                phase_log=meta["phase_log"],
+                current_phase_index=int(meta["current_phase_index"]),
+            )
+        else:
+            turns = get_session_turns()
+            sliced = turns[meta["start_index"] :]
+            exchange_payload = _turns_to_payload(sliced)
+            memory.finish_assessment_run(
+                run_id=run_id,
+                status=status,
+                exchange_transcript=exchange_payload,
+                adherence_notes=adherence_notes,
+            )
+
         return {
             "saved": True,
             "run_id": run_id,
@@ -119,8 +346,8 @@ def build_assessment_tools(
         LiveToolSpec(
             name="list_assessment_protocols",
             description=(
-                "List available structured verbal/cognitive activity protocols that can be "
-                "administered on request."
+                "List available structured verbal/cognitive activity protocols and exercises "
+                "that can be administered on request."
             ),
             properties={},
             required=(),
@@ -140,6 +367,48 @@ def build_assessment_tools(
             },
             required=("protocol_id",),
             handler=_start_assessment_run,
+        ),
+        LiveToolSpec(
+            name="advance_assessment_phase",
+            description=(
+                "Save the current phase transcript slice and fetch the next phase of a "
+                "phase-gated assessment or exercise."
+            ),
+            properties={
+                "run_id": {
+                    "type": "string",
+                    "description": "Exact run_id returned by start_assessment_run or resume_assessment_run.",
+                },
+                "phase_notes": {
+                    "type": "string",
+                    "description": "Optional neutral note about delivery during the completed phase.",
+                },
+            },
+            required=("run_id",),
+            handler=_advance_assessment_phase,
+        ),
+        LiveToolSpec(
+            name="list_pending_assessment_runs",
+            description=(
+                "List any paused delayed-recall assessment runs waiting to resume after a delay."
+            ),
+            properties={},
+            required=(),
+            handler=_list_pending_assessment_runs,
+        ),
+        LiveToolSpec(
+            name="resume_assessment_run",
+            description=(
+                "Resume a previously paused delayed-recall assessment run right at its next phase."
+            ),
+            properties={
+                "run_id": {
+                    "type": "string",
+                    "description": "Exact run_id returned by list_pending_assessment_runs.",
+                }
+            },
+            required=("run_id",),
+            handler=_resume_assessment_run,
         ),
         LiveToolSpec(
             name="finish_assessment_run",
