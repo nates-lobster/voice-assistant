@@ -9,6 +9,7 @@ import logging
 import sys
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from care_assistant.analysis.post_session import build_post_session_analyzer
 from care_assistant.assessments.analyzer import build_assessment_analyzer
@@ -20,10 +21,10 @@ from care_assistant.core.prompts import PromptLoadError, load_system_prompt
 from care_assistant.display.base import DisplayAdapter
 from care_assistant.display.composite import CompositeDisplayAdapter
 from care_assistant.display.terminal import NoOpDisplayAdapter, TerminalDisplayAdapter
-from care_assistant.display.web import WebBridgeState, WebDisplayAdapter
+from care_assistant.display.web import ClientActionCallback, WebDisplayAdapter
 from care_assistant.memory.sqlite_store import SQLiteMemoryStore
 from care_assistant.memory.tools import LiveToolSpec, build_memory_tools
-from care_assistant.tools.web_lookup import build_web_lookup_tools
+from care_assistant.scheduler import ProactivePolicyGate
 from care_assistant.triggers.base import TriggerAdapter
 from care_assistant.triggers.composite import CompositeTriggerAdapter
 from care_assistant.triggers.sensor import SensorTriggerAdapter
@@ -31,6 +32,7 @@ from care_assistant.triggers.terminal import TerminalTriggerAdapter
 from care_assistant.triggers.wakeword import WakeWordTriggerAdapter
 from care_assistant.voice.base import VoiceSessionAdapter
 from care_assistant.voice.mock import MockVoiceSessionAdapter
+from care_assistant.voice.pipecat_cascaded import PipecatCascadedAdapter
 from care_assistant.voice.pipecat_gemini import PipecatGeminiLiveAdapter
 from care_assistant.web.server import LocalWebBridgeServer
 
@@ -94,13 +96,20 @@ def _configure_logging(level_name: str) -> None:
 def _create_display(
     settings: Settings,
     *,
-    bridge_state: WebBridgeState | None = None,
+    on_client_action: ClientActionCallback | None = None,
 ) -> DisplayAdapter:
     adapters: list[DisplayAdapter] = []
     if settings.features.enable_display_adapter:
         adapters.append(TerminalDisplayAdapter())
-    if bridge_state is not None:
-        adapters.append(WebDisplayAdapter(bridge_state))
+    if settings.features.enable_web_display:
+        adapters.append(
+            WebDisplayAdapter(
+                host=settings.web_display_host,
+                port=settings.web_display_port,
+                app_name=settings.app_name,
+                on_client_action=on_client_action,
+            )
+        )
     if not adapters:
         return NoOpDisplayAdapter()
     if len(adapters) == 1:
@@ -151,15 +160,19 @@ def _create_orchestrator(
     bridge_state: WebBridgeState | None = None,
     memory_store: SQLiteMemoryStore | None = None,
 ) -> SessionOrchestrator:
-    display = _create_display(settings, bridge_state=bridge_state)
+    orchestrator_ref: list[SessionOrchestrator] = []
+
+    async def _on_client_action(action: dict[str, Any]) -> None:
+        if orchestrator_ref:
+            await orchestrator_ref[0].handle_client_action(action)
+
+    display = _create_display(settings, on_client_action=_on_client_action)
     trigger = _create_trigger(settings, dry_run=dry_run)
 
     memory: SQLiteMemoryStore | None = memory_store
     if memory is None and settings.features.enable_memory:
         memory = SQLiteMemoryStore(settings.sqlite_db_path)
         memory.initialize()
-
-    orchestrator_ref: list[SessionOrchestrator] = []
 
     async def _on_transcript(turn):  # type: ignore[no-untyped-def]
         if orchestrator_ref:
@@ -168,6 +181,14 @@ def _create_orchestrator(
     voice: VoiceSessionAdapter
     if dry_run:
         voice = MockVoiceSessionAdapter(on_transcript=_on_transcript)
+    elif settings.voice_pipeline_mode == "cascaded":
+        voice = PipecatCascadedAdapter(
+            settings,
+            on_transcript=_on_transcript,
+            on_notice=display.show_notice,
+            on_status=display.show_status,
+            debug_frames=debug_frames,
+        )
     else:
         voice = PipecatGeminiLiveAdapter(
             settings,
@@ -201,15 +222,39 @@ def _create_orchestrator(
             )
         )
 
+    proactive_gate: ProactivePolicyGate | None = None
+    if settings.features.enable_scheduler and memory is not None:
+        proactive_gate = ProactivePolicyGate(
+            memory,
+            quiet_hours={
+                "start": settings.scheduler_quiet_start,
+                "end": settings.scheduler_quiet_end,
+            },
+            global_cooldown_minutes=settings.scheduler_cooldown_minutes,
+            max_proactive_per_day=settings.scheduler_max_proactive_per_day,
+        )
+
     if settings.features.enable_assessments and memory is not None:
         protocols = load_assessment_protocols(settings.assessments_dir)
         if protocols:
+            on_delay = (
+                (
+                    lambda run_id, protocol_id, resume_iso: proactive_gate.enqueue_assessment_resume(
+                        run_id=run_id,
+                        protocol_id=protocol_id,
+                        resume_after_iso=resume_iso,
+                    )
+                )
+                if proactive_gate is not None
+                else None
+            )
             tools.extend(
                 build_assessment_tools(
                     protocols,
                     memory,
                     get_active_session_id=lambda: orchestrator.active_session_id,
                     get_session_turns=orchestrator.get_session_turns,
+                    on_delay_scheduled=on_delay,
                 )
             )
             rubric_analyzer = (
@@ -274,6 +319,15 @@ def run_check(settings: Settings) -> int:
 
     print(f"Prompt check OK ({len(prompt)} characters loaded from {settings.prompts_dir}).")
 
+    if settings.voice_pipeline_mode == "cascaded":
+        print(
+            f"Voice pipeline mode: cascaded (stt={settings.stt_provider}, "
+            f"llm={settings.cascade_llm_provider}, tts={settings.tts_provider}, "
+            f"turn_detection={settings.turn_detection_mode})."
+        )
+    else:
+        print("Voice pipeline mode: gemini_live (Pipecat + Gemini Live speech-to-speech).")
+
     if settings.features.enable_memory:
         if settings.sqlite_db_path.is_file():
             store = SQLiteMemoryStore(settings.sqlite_db_path)
@@ -319,6 +373,22 @@ def run_check(settings: Settings) -> int:
         )
     else:
         print("Assessments disabled.")
+
+    if settings.features.enable_web_display:
+        print(
+            f"Web kiosk display enabled (http://{settings.web_display_host}:{settings.web_display_port})."
+        )
+    else:
+        print("Web kiosk display disabled.")
+
+    if settings.features.enable_scheduler:
+        print(
+            f"Scheduler enabled (quiet={settings.scheduler_quiet_start}-{settings.scheduler_quiet_end}, "
+            f"cooldown={settings.scheduler_cooldown_minutes}m, "
+            f"max_proactive_per_day={settings.scheduler_max_proactive_per_day})."
+        )
+    else:
+        print("Scheduler disabled.")
 
     if settings.demo_mode:
         print(f"Demo mode enabled (idle_timeout={settings.demo_idle_timeout_s:.0f}s).")
@@ -371,6 +441,29 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Configuration error: {exc}", file=sys.stderr)
             print("Tip: run with --dry-run to test the terminal lifecycle locally.", file=sys.stderr)
             return 1
+
+    if settings.features.enable_web_display:
+        print(
+            f"Web kiosk display enabled (http://{settings.web_display_host}:{settings.web_display_port})."
+        )
+    else:
+        print("Web kiosk display disabled.")
+
+    if settings.features.enable_scheduler:
+        print(
+            f"Scheduler enabled (quiet={settings.scheduler_quiet_start}-{settings.scheduler_quiet_end}, "
+            f"cooldown={settings.scheduler_cooldown_minutes}m, "
+            f"max_proactive_per_day={settings.scheduler_max_proactive_per_day})."
+        )
+    else:
+        print("Scheduler disabled.")
+
+    if settings.voice_pipeline_mode == "cascaded":
+        print(
+            f"Voice pipeline mode: cascaded (stt={settings.stt_provider}, "
+            f"llm={settings.cascade_llm_provider}, tts={settings.tts_provider}, "
+            f"turn_detection={settings.turn_detection_mode})."
+        )
 
     if settings.demo_mode:
         print(

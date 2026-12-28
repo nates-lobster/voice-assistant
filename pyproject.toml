@@ -16,6 +16,21 @@ voice = [
     "pipecat-ai[google,local]>=0.0.60",
 ]
 
+# Optional cascaded voice pipeline (Phase 4E: Silero VAD + STT + LLM + streaming TTS).
+# Default local/cloud combo; swap provider extras below as needed.
+cascaded = [
+    "pipecat-ai[silero,deepgram,cartesia]>=0.0.60",
+]
+cascaded-anthropic = [
+    "pipecat-ai[silero,deepgram,cartesia,anthropic]>=0.0.60",
+]
+cascaded-openai = [
+    "pipecat-ai[silero,deepgram,cartesia,openai]>=0.0.60",
+]
+cascaded-local = [
+    "pipecat-ai[silero,whisper,piper]>=0.0.60",
+]
+
 # Future optional post-session async analyzer (strictly outside live loop).
 analysis = [
     "google-genai>=1.0.0",

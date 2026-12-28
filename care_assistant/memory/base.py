@@ -122,8 +122,28 @@ class MemoryStore(Protocol):
         status: str,
         exchange_transcript: list[dict[str, Any]],
         adherence_notes: str = "",
+        phase_log: list[dict[str, Any]] | None = None,
+        current_phase_index: int | None = None,
     ) -> None:
         """Finalize an assessment run with its captured exchange transcript slice."""
+        ...
+
+    def update_assessment_run_phase(
+        self,
+        *,
+        run_id: str,
+        current_phase_index: int,
+        phase_log: list[dict[str, Any]],
+        status: str | None = None,
+        resume_after: str | None = None,
+        exchange_transcript: list[dict[str, Any]] | None = None,
+        adherence_notes: str | None = None,
+    ) -> None:
+        """Persist phase progress for stateful, cross-session (delayed) assessment runs."""
+        ...
+
+    def get_assessment_run(self, run_id: str) -> dict[str, Any] | None:
+        """Fetch a single assessment run by ID, or None if not found."""
         ...
 
     def list_assessment_runs(
@@ -131,8 +151,9 @@ class MemoryStore(Protocol):
         *,
         session_id: str | None = None,
         protocol_id: str | None = None,
+        status: str | None = None,
     ) -> list[dict[str, Any]]:
-        """List saved assessment runs for post-session scoring or review."""
+        """List saved assessment runs for post-session scoring, resumption, or review."""
         ...
 
     def save_assessment_score(self, score: dict[str, Any]) -> int:

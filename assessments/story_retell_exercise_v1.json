@@ -1,0 +1,63 @@
+{
+  "protocol_id": "story_retell_exercise_v1",
+  "version": "1.0",
+  "title": "Warm Story Retell Exercise (Conversational)",
+  "description": "Low-pressure everyday memory exercise woven into friendly conversation: listen to a short story, chat briefly, then recall the main details.",
+  "mode": "exercise",
+  "phase_gated": true,
+  "non_diagnostic_disclaimer": "Friendly conversational memory exercise only; never interpret as a clinical test or diagnosis.",
+  "administration_guidelines": [
+    "Keep the tone warm, relaxed, and encouraging.",
+    "Never score aloud or say 'right' or 'wrong' — simply acknowledge every detail warmly.",
+    "If the speaker wants to stop or seems tired, end cheerfully with finish_assessment_run(status='aborted')."
+  ],
+  "phases": [
+    {
+      "phase_id": "story_share",
+      "label": "Share the Short Story",
+      "phase_type": "free_conversation_exercise",
+      "display_policy": "neutral_only",
+      "allow_hints": false,
+      "instruction_to_speaker": "Here is a cozy little story: On Tuesday morning, Clara walked to the corner bakery to buy a loaf of sourdough bread for her neighbor Sam. On the way home she stopped to watch two yellow ducks swimming in the park pond. Whenever you feel like it, tell me what you remember from the story."
+    },
+    {
+      "phase_id": "brief_chat",
+      "label": "Friendly Interlude Chat",
+      "phase_type": "free_conversation_exercise",
+      "display_policy": "neutral_only",
+      "allow_hints": false,
+      "instruction_to_speaker": "That was lovely. Speaking of bakeries, what kind of warm bread or baked treat do you like best?"
+    },
+    {
+      "phase_id": "gentle_recall",
+      "label": "Gentle Delayed Retell",
+      "phase_type": "free_conversation_exercise",
+      "display_policy": "neutral_only",
+      "allow_hints": true,
+      "cues": {
+        "name": "the woman's name (Clara)",
+        "day": "the day of the week (Tuesday)",
+        "item": "what she picked up (sourdough bread)",
+        "pond": "what she saw in the park (two yellow ducks)"
+      },
+      "instruction_to_speaker": "Before we wrap up this little exercise, do you remember any other details about the woman at the bakery or what she saw on her walk home?"
+    }
+  ],
+  "rubric": [
+    {
+      "metric_id": "story_details_recalled",
+      "label": "Key Story Details Recalled",
+      "type": "count",
+      "description": "How many of the 5 core details (Tuesday, Clara, sourdough bread, neighbor Sam, two yellow ducks) were mentioned across the exercise.",
+      "guidelines": "Count distinct core details recalled naturally in user turns.",
+      "scale": {"min": 0, "max": 5}
+    },
+    {
+      "metric_id": "engagement_note",
+      "label": "Engagement Note",
+      "type": "note",
+      "description": "Brief neutral observation about comfort and enjoyment during the exercise.",
+      "guidelines": "1 neutral sentence; no clinical claims."
+    }
+  ]
+}

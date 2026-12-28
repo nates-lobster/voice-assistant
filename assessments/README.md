@@ -12,7 +12,13 @@ to the assistant when `ENABLE_ASSESSMENTS=true` — **no Python changes needed**
   structured rubric metrics/rationales in `assessment_scores` so trends can be
   compared across dates in the caregiver view.
 
-## Included Example
+## Included Protocols
 - `word_recall_example.json`: A generic, synthetic 3-phase immediate free recall,
-  category-cued recall, and delayed recall template showing how CVLT-style or
-  FCSRT-style workflows can be expressed purely as JSON data.
+  category-cued recall, and delayed recall template showing the basic non-gated flow.
+- `cvlt_style_v1.json`: A custom, non-copyrighted 16-word CVLT-style protocol
+  (`phase_gated: true`) with 5 immediate learning trials, List B interference, short-delay
+  free/cued recall, a 20-minute cross-session delay checkpoint (`paused_for_delay`),
+  long-delay free/cued recall, and yes/no recognition. Scored deterministically by
+  `care_assistant/assessments/cvlt_scorer.py`.
+- `story_retell_exercise_v1.json`: A gentle conversational `mode: "exercise"` protocol
+  showing how everyday memory exercises reuse the exact same phase-gated runner.
