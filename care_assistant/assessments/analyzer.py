@@ -86,7 +86,8 @@ def _finalize_score(
             "highlights": [],
             "indicators": {},
             "analyzer_model": analyzer_model,
-        }
+        },
+        append_notice=True,
     )
     metrics = raw_parsed.get("metrics") if isinstance(raw_parsed.get("metrics"), dict) else {}
     rationale = raw_parsed.get("rationale") if isinstance(raw_parsed.get("rationale"), dict) else {}

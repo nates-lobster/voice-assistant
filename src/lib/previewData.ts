@@ -1,9 +1,11 @@
 import type {
   AssessmentRun,
   AssessmentScore,
+  GalleryItem,
   LiveSnapshot,
   MemoryCandidate,
   PatientFact,
+  ReviewItem,
   SessionDetail,
   SessionRecord,
 } from '../types';
@@ -146,7 +148,7 @@ export const PREVIEW_SESSIONS: SessionRecord[] = [
     summary: {
       session_id: 's-91b4c2',
       summary_text:
-        'Calm 11-minute conversation covering morning birdwatching, music preferences, and a brief word-recall activity. Speaker shared a food preference and mentioned expecting a childhood pet; both items were queued for caregiver review without modifying verified profile facts. (Non-diagnostic observational summary only.)',
+        'Calm 11-minute conversation covering morning birdwatching, music preferences, and a brief word-recall activity. Speaker shared a food preference and mentioned expecting a childhood pet; both items were queued for caregiver review without modifying verified profile facts.',
       highlights: [
         'Engaged warmly with songbird and classical piano topics',
         'Completed optional word-recall prompt smoothly',
@@ -168,7 +170,7 @@ export const PREVIEW_SESSIONS: SessionRecord[] = [
     summary: {
       session_id: 's-74e8a1',
       summary_text:
-        'Pleasant midday chat focused on garden hydrangeas, chamomile tea, and recalling three everyday words. Tone remained steady and unhurried throughout. (Non-diagnostic observational summary only.)',
+        'Pleasant midday chat focused on garden hydrangeas, chamomile tea, and recalling three everyday words. Tone remained steady and unhurried throughout.',
       highlights: [
         'Mentioned chamomile tea with honey preference',
         'Completed gentle orientation check-in',
@@ -189,7 +191,7 @@ export const PREVIEW_SESSIONS: SessionRecord[] = [
     summary: {
       session_id: 's-55d209',
       summary_text:
-        'Evening conversation began with mild restlessness around catching a train, then settled after discussing childhood memories and favorite folk songs. (Non-diagnostic observational summary only.)',
+        'Evening conversation began with mild restlessness around catching a train, then settled after discussing childhood memories and favorite folk songs.',
       highlights: [
         'Responded positively to empathetic reminiscence prompts',
         'Note queued for evening reassurance guidance',
@@ -376,3 +378,64 @@ export const PREVIEW_SCORES: AssessmentScore[] = [
     summary_text: '3 of 3 target words recalled calmly after a brief pause. Non-diagnostic observational record only.',
   },
 ];
+
+export const PREVIEW_REVIEW_ITEMS: ReviewItem[] = [
+  {
+    id: 1,
+    session_id: 's-91b4c2',
+    kind: 'concern',
+    urgency: 'urgent',
+    title: 'Felt slightly dizzy standing up this morning',
+    detail: 'Speaker mentioned feeling lightheaded briefly after getting up from the sunroom chair.',
+    suggested_action: 'Check in by phone today and confirm hydration.',
+    source: 'user_concern',
+    status: 'pending',
+    caregiver_note: '',
+    created_at: '2026-12-21T16:26:12Z',
+    reviewed_at: null,
+  },
+  {
+    id: 2,
+    session_id: 's-55d209',
+    kind: 'concern',
+    urgency: 'high',
+    title: 'Evening restlessness around catching a train',
+    detail: 'Asked twice whether the train to Ohio leaves at six; calmed after reminiscing about folk music.',
+    suggested_action: 'Add reassurance note to evening routine.',
+    source: 'assistant_concern',
+    status: 'pending',
+    caregiver_note: '',
+    created_at: '2026-12-18T00:08:15Z',
+    reviewed_at: null,
+  },
+  {
+    id: 3,
+    session_id: 's-91b4c2',
+    kind: 'fact_review',
+    urgency: 'medium',
+    title: 'Mentioned seeing cousins on the porch',
+    detail: 'Speaker said: "My cousins are sitting out on the porch right now waiting for supper."',
+    suggested_action: 'Verify if true, add companion guidance if a hallucination, or reject if misheard.',
+    source: 'fact_review',
+    status: 'pending',
+    caregiver_note: '',
+    created_at: '2026-12-21T16:24:30Z',
+    reviewed_at: null,
+  },
+  {
+    id: 4,
+    session_id: 's-91b4c2',
+    kind: 'fact_review',
+    urgency: 'medium',
+    title: 'New dinner preference mentioned',
+    detail: 'Speaker said: "Can you remember that I like eating cheese pizza on Fridays?"',
+    suggested_action: 'Verify as true, add guidance context, or reject if misheard.',
+    source: 'fact_review',
+    status: 'pending',
+    caregiver_note: '',
+    created_at: '2026-12-21T16:24:00Z',
+    reviewed_at: null,
+  },
+];
+
+export const PREVIEW_GALLERY: GalleryItem[] = [];

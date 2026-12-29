@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from care_assistant.core.events import SessionState, TranscriptTurn
+from care_assistant.voice.speech_text import normalize_for_speech
 
 TranscriptCallback = Callable[[TranscriptTurn], Awaitable[None]]
 NoticeCallback = Callable[[str], Awaitable[None]]
@@ -388,7 +389,7 @@ class TranscriptAndAudioTracker:
 
     async def record_assistant_turn_final(self, text: str) -> None:
         """Accept a finalized assistant message (e.g. aggregator hook) without duplicating."""
-        cleaned = " ".join(text.split())
+        cleaned = normalize_for_speech(text)
         if not cleaned:
             return
         if self._assistant_buffer.strip():
@@ -407,7 +408,7 @@ class TranscriptAndAudioTracker:
 
     async def flush_assistant_turn(self, *, return_to_listening: bool = True) -> None:
         """Emit any buffered assistant text and warn if a turn produced zero audio."""
-        text = " ".join(self._assistant_buffer.split())
+        text = normalize_for_speech(self._assistant_buffer)
         audio_in_turn = self.output_audio_chunks_in_turn
         self._assistant_buffer = ""
         self._last_assistant_chunk = ""

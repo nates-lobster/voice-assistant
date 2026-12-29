@@ -93,9 +93,31 @@ def build_assessment_tools(
         meta["accumulated_turns"].extend(current_entry["turns"])
         meta["phase_start_index"] = len(turns)
 
+    def _protocol_when_to_use(p: AssessmentProtocol) -> str:
+        pid = p.protocol_id.lower()
+        if "cvlt" in pid:
+            return (
+                "Formal structured memory test (16-word list learning and recall). "
+                "Use whenever the speaker asks for a 'memory test', 'cognitive test', or 'word list test'."
+            )
+        if "story_retell" in pid:
+            return (
+                "Optional short story recall exercise (Clara's bakery story). "
+                "Use ONLY when the speaker specifically asks for a 'story exercise' or 'story recall' — "
+                "NOT for general 'memory test' or casual memory chat."
+            )
+        if p.mode == "assessment":
+            return "Structured memory assessment. Use only when the speaker explicitly asks for a test."
+        return "Optional guided exercise. For casual open-ended memory chat, just converse naturally instead."
+
     async def _list_assessment_protocols(_args: dict[str, Any]) -> dict[str, Any]:
         return {
             "count": len(protocols),
+            "note": (
+                "For casual open-ended memory exercises (e.g. 'Tell me about yourself' or "
+                "'What did you eat for dinner yesterday?'), do NOT start a protocol — just chat warmly. "
+                "When the speaker asks for a 'memory test', pick cvlt_style_v1 (mode='assessment')."
+            ),
             "protocols": [
                 {
                     "protocol_id": p.protocol_id,
@@ -105,6 +127,7 @@ def build_assessment_tools(
                     "phase_gated": p.phase_gated,
                     "total_phases": len(p.phases),
                     "description": p.description,
+                    "when_to_use": _protocol_when_to_use(p),
                 }
                 for p in protocols.values()
             ],
@@ -455,8 +478,11 @@ def build_assessment_tools(
         LiveToolSpec(
             name="start_assessment_run",
             description=(
-                "Start administering a structured activity strictly according to its protocol "
-                "guidelines. Never score or judge the speaker during the live conversation."
+                "Start administering a structured protocol strictly according to its guidelines. "
+                "When the speaker asks for a 'memory test', use protocol_id='cvlt_style_v1'. "
+                "Use 'story_retell_exercise_v1' ONLY if they specifically ask for a story recall exercise. "
+                "Do NOT call this for casual open-ended memory conversation (such as talking about "
+                "their day or what they ate yesterday). Never score or judge live."
             ),
             properties={
                 "protocol_id": {

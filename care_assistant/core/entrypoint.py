@@ -28,6 +28,7 @@ from care_assistant.memory.sqlite_store import SQLiteMemoryStore
 from care_assistant.memory.tools import LiveToolSpec, build_memory_tools
 from care_assistant.scheduler import ProactivePolicyGate
 from care_assistant.sync import HttpSyncTransport, SyncWorker
+from care_assistant.tools.home_commands import build_home_command_tools
 from care_assistant.tools.web_lookup import build_web_lookup_tools
 from care_assistant.triggers.base import TriggerAdapter
 from care_assistant.triggers.composite import CompositeTriggerAdapter
@@ -296,7 +297,27 @@ def _create_orchestrator(
             )
         )
 
-    if settings.features.enable_web_search:
+    def _gallery_lookup(kind: str, query: str) -> list[dict[str, Any]]:
+        if memory is None or not settings.features.enable_memory:
+            return []
+        list_fn = getattr(memory, "list_gallery_items", None)
+        if not callable(list_fn):
+            return []
+        try:
+            return list(list_fn(kind=kind, query=query, limit=20))
+        except Exception:
+            return []
+
+    tools.extend(
+        build_home_command_tools(
+            display,
+            schedule_go_home=lambda: orchestrator.schedule_end_session(source="voice:go_home"),
+            gallery_lookup=_gallery_lookup,
+            brave_api_key=settings.brave_api_key,
+        )
+    )
+
+    if settings.features.enable_web_search or settings.brave_api_key or memory is not None:
         async def _on_weather_update(summary: str) -> None:
             setter = getattr(display, "set_weather", None)
             if callable(setter):
@@ -306,7 +327,32 @@ def _create_orchestrator(
             if callable(show_fn):
                 await show_fn("idle", {"weather": summary})
 
-        tools.extend(build_web_lookup_tools(on_weather_update=_on_weather_update))
+        async def _on_weather_card(payload: dict[str, Any]) -> None:
+            show_fn = getattr(display, "show_scene", None)
+            if callable(show_fn):
+                await show_fn("weather", payload)
+
+        async def _on_topic_card(payload: dict[str, Any]) -> None:
+            show_fn = getattr(display, "show_scene", None)
+            if callable(show_fn):
+                await show_fn("web_card", payload)
+
+        async def _on_images_card(payload: dict[str, Any]) -> None:
+            show_fn = getattr(display, "show_scene", None)
+            if callable(show_fn):
+                await show_fn("images", payload)
+
+        if settings.features.enable_web_search:
+            tools.extend(
+                build_web_lookup_tools(
+                    brave_api_key=settings.brave_api_key,
+                    gallery_lookup=_gallery_lookup,
+                    on_weather_update=_on_weather_update,
+                    on_weather_card=_on_weather_card,
+                    on_topic_card=_on_topic_card,
+                    on_images_card=_on_images_card,
+                )
+            )
 
     if settings.demo_mode or settings.features.enable_wakeword:
         async def _end_conversation(args: dict) -> dict:  # type: ignore[type-arg]
@@ -348,6 +394,8 @@ def _create_orchestrator(
 
 _TOOL_STATUS_CUES: dict[str, str] = {
     "lookup_web_topic": "Let me look that up for you…",
+    "search_images": "Finding pictures for you…",
+    "show_gallery": "Opening your saved gallery…",
     "get_local_weather": "Let me check the weather for you…",
     "get_patient_fact": "Let me check my notes…",
     "list_patient_facts": "Let me check my notes…",
@@ -362,6 +410,11 @@ _TOOL_STATUS_CUES: dict[str, str] = {
     "read_phase_words_timed": "Listening carefully — reading the list…",
     "resume_assessment_run": "Let me pull that back up…",
     "list_pending_assessment_runs": "Let me check what is paused…",
+    "go_home": "Heading back home…",
+    "play_music": "Queuing up some calming music…",
+    "show_videos": "Pulling up relaxing videos…",
+    "tell_joke": "Thinking of a good one…",
+    "set_timer": "Setting your timer…",
     "end_conversation": "Wrapping up…",
 }
 
@@ -600,6 +653,7 @@ def main(argv: list[str] | None = None) -> int:
             bridge_state=bridge_state,
             store=memory_store,
             static_dir=settings.web_static_dir,
+            gallery_dir=settings.sqlite_db_path.parent / "gallery",
             on_client_action=_dispatch_web_action,
         )
         web_server.start()

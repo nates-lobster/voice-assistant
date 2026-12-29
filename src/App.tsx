@@ -7,6 +7,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   BookmarkCheck,
+  Images,
   LayoutDashboard,
   MessageSquareText,
   MonitorSmartphone,
@@ -15,11 +16,13 @@ import {
 import type {
   AssessmentRun,
   AssessmentScore,
+  GalleryItem,
   KioskScene,
   LiveSnapshot,
   MemoryCandidate,
   OverviewPayload,
   PatientFact,
+  ReviewItem,
   ScenePayload,
   SessionDetail,
   SessionRecord,
@@ -30,14 +33,17 @@ import { bridgeApi, probeBridge, subscribeLiveEvents } from './lib/api';
 import {
   PREVIEW_CANDIDATES,
   PREVIEW_FACTS,
+  PREVIEW_GALLERY,
   PREVIEW_LIVE,
+  PREVIEW_REVIEW_ITEMS,
   PREVIEW_RUNS,
   PREVIEW_SCORES,
   PREVIEW_SESSIONS,
   PREVIEW_SESSION_DETAILS,
 } from './lib/previewData';
-import { OverviewView } from './components/OverviewView';
+import { OverviewView, type ReviewItemOutcome } from './components/OverviewView';
 import { MemoryReviewView } from './components/MemoryReviewView';
+import { GalleryView } from './components/GalleryView';
 import { SessionsView } from './components/SessionsView';
 import { AssessmentsView } from './components/AssessmentsView';
 import { TabletScreen } from './components/TabletScreen';
@@ -47,7 +53,13 @@ function getInitialRoute(): { view: ViewId; kiosk: boolean } {
   const params = new URLSearchParams(window.location.search);
   const viewParam = params.get('view');
   const kiosk = params.get('kiosk') === '1' || params.get('kiosk') === 'true';
-  if (viewParam === 'tablet' || viewParam === 'memory' || viewParam === 'sessions' || viewParam === 'assessments') {
+  if (
+    viewParam === 'tablet' ||
+    viewParam === 'memory' ||
+    viewParam === 'gallery' ||
+    viewParam === 'sessions' ||
+    viewParam === 'assessments'
+  ) {
     return { view: viewParam, kiosk };
   }
   return { view: 'overview', kiosk: false };
@@ -56,6 +68,7 @@ function getInitialRoute(): { view: ViewId; kiosk: boolean } {
 const NAV_ITEMS: Array<{ id: ViewId; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'memory', label: 'Memory Review', icon: BookmarkCheck },
+  { id: 'gallery', label: 'Gallery', icon: Images },
   { id: 'sessions', label: 'Sessions', icon: MessageSquareText },
   { id: 'assessments', label: 'Assessments', icon: Activity },
   { id: 'tablet', label: 'Tablet Screen', icon: MonitorSmartphone },
@@ -77,17 +90,21 @@ export default function App() {
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [candidates, setCandidates] = useState<MemoryCandidate[]>([]);
   const [facts, setFacts] = useState<PatientFact[]>([]);
+  const [galleryItems, setGalleryItems] = useState<GalleryItem[]>([]);
+  const [reviewItems, setReviewItems] = useState<ReviewItem[]>([]);
   const [scores, setScores] = useState<AssessmentScore[]>([]);
   const [runs, setRuns] = useState<AssessmentRun[]>([]);
   const [refreshing, setRefreshing] = useState(false);
 
   const loadLiveData = useCallback(async () => {
-    const [ov, sessRes, candRes, factsRes, assessRes] = await Promise.all([
+    const [ov, sessRes, candRes, factsRes, assessRes, galleryRes, reviewRes] = await Promise.all([
       bridgeApi.getOverview(),
       bridgeApi.getSessions(),
       bridgeApi.getCandidates(),
       bridgeApi.getFacts(),
       bridgeApi.getAssessments(),
+      bridgeApi.getGallery(),
+      bridgeApi.getReviewItems('pending'),
     ]);
     setAppName(ov.app_name || 'Care Assistant');
     setLive(ov.live);
@@ -96,6 +113,8 @@ export default function App() {
     setFacts(factsRes.facts);
     setScores(assessRes.scores);
     setRuns(assessRes.runs);
+    setGalleryItems(galleryRes.items);
+    setReviewItems(reviewRes.items);
     setSelectedSessionId((prev) => prev ?? sessRes.sessions[0]?.session_id ?? null);
   }, []);
 
@@ -105,6 +124,8 @@ export default function App() {
     setSessions(PREVIEW_SESSIONS);
     setCandidates(PREVIEW_CANDIDATES);
     setFacts(PREVIEW_FACTS);
+    setGalleryItems(PREVIEW_GALLERY);
+    setReviewItems(PREVIEW_REVIEW_ITEMS);
     setScores(PREVIEW_SCORES);
     setRuns(PREVIEW_RUNS);
     setSelectedSessionId((prev) => prev ?? PREVIEW_SESSIONS[0]?.session_id ?? null);
@@ -299,6 +320,179 @@ export default function App() {
     });
   };
 
+  const handleReviewItemAction = async (
+    itemId: number,
+    status: ReviewItemOutcome,
+    options?: { caregiver_note?: string; fact_value?: string }
+  ) => {
+    const note = options?.caregiver_note?.trim() ?? '';
+    if (mode === 'live') {
+      await bridgeApi.actOnReviewItem(itemId, {
+        status,
+        caregiver_note: note,
+        fact_value: options?.fact_value,
+      });
+      await loadLiveData();
+      return;
+    }
+    const now = new Date().toISOString();
+    const target = reviewItems.find((item) => item.id === itemId);
+    setReviewItems((prev) =>
+      prev.map((item) =>
+        item.id === itemId
+          ? { ...item, status, caregiver_note: note || item.caregiver_note, reviewed_at: now }
+          : item
+      )
+    );
+    if (target && status === 'verified') {
+      const cleaned = target.detail
+        .replace(/^Speaker (said|mentioned): "/i, '')
+        .replace(/"$/, '')
+        .trim();
+      const factKey = `reviewed_${target.id}`;
+      const factVal = options?.fact_value?.trim() || cleaned || target.title;
+      setFacts((prev) => [
+        ...prev.filter((f) => f.fact_key !== factKey),
+        {
+          fact_key: factKey,
+          category: 'personal',
+          fact_value: note ? `${factVal} (${note})` : factVal,
+          source: 'caregiver_verified',
+          updated_at: now,
+        },
+      ]);
+    } else if (target && status === 'contextualized') {
+      setCandidates((prev) => [
+        {
+          id: 9000 + target.id,
+          session_id: target.session_id,
+          proposed_key: `context_${target.id}`,
+          category: target.kind === 'fact_review' ? 'unverified_belief' : 'caregiver_guidance',
+          proposed_value: target.title,
+          confidence: 'needs_context',
+          speaker_context: target.detail,
+          status: 'contextualized',
+          caregiver_note: note,
+          created_at: now,
+          reviewed_at: now,
+        },
+        ...prev,
+      ]);
+    }
+  };
+
+  const handleUploadGallery = async (
+    file: File,
+    meta: { kind: 'image' | 'video' | 'music'; title: string; description: string; tags: string }
+  ) => {
+    if (mode === 'live') {
+      await bridgeApi.uploadGalleryItem(file, meta);
+      await loadLiveData();
+      return;
+    }
+    const tempItem: GalleryItem = {
+      id: `preview-${Date.now()}`,
+      kind: meta.kind,
+      title: meta.title,
+      description: meta.description,
+      tags: meta.tags,
+      mime_type: file.type || 'application/octet-stream',
+      file_name: file.name,
+      size_bytes: file.size,
+      created_at: new Date().toISOString(),
+      media_url: URL.createObjectURL(file),
+    };
+    setGalleryItems((prev) => [tempItem, ...prev]);
+  };
+
+  const handleDeleteGallery = async (itemId: string) => {
+    if (mode === 'live') {
+      await bridgeApi.deleteGalleryItem(itemId);
+      await loadLiveData();
+      return;
+    }
+    setGalleryItems((prev) => {
+      const target = prev.find((i) => i.id === itemId);
+      if (target?.media_url.startsWith('blob:')) {
+        URL.revokeObjectURL(target.media_url);
+      }
+      return prev.filter((i) => i.id !== itemId);
+    });
+  };
+
+  const handleShowGalleryOnTablet = (item: GalleryItem) => {
+    let nextScene: KioskScene = 'images';
+    let scenePayload: ScenePayload = {};
+
+    if (item.kind === 'image') {
+      const ordered = [item, ...galleryItems.filter((g) => g.kind === 'image' && g.id !== item.id)].slice(0, 6);
+      nextScene = 'images';
+      scenePayload = {
+        images: {
+          query: item.title,
+          source: 'Caregiver Gallery',
+          items: ordered.map((g) => ({
+            id: g.id,
+            title: g.title,
+            image_url: g.media_url,
+            full_url: g.media_url,
+            source: 'Caregiver Gallery',
+            caption: g.description,
+          })),
+        },
+      };
+    } else if (item.kind === 'video') {
+      const ordered = [item, ...galleryItems.filter((g) => g.kind === 'video' && g.id !== item.id)].slice(0, 6);
+      const videoItems = ordered.map((g) => ({
+        id: g.id,
+        title: g.title,
+        source: 'Caregiver Gallery',
+        local_url: g.media_url,
+        description: g.description,
+      }));
+      nextScene = 'video';
+      scenePayload = {
+        video: {
+          selected_id: item.id,
+          selected: videoItems[0],
+          items: videoItems,
+        },
+      };
+    } else {
+      const ordered = [item, ...galleryItems.filter((g) => g.kind === 'music' && g.id !== item.id)];
+      const tracks = ordered.map((g) => ({
+        id: g.id,
+        title: g.title,
+        artist: 'Caregiver Gallery',
+        mood: 'calm',
+        description: g.description || 'Uploaded by caregiver',
+        duration_s: 240,
+        audio_url: g.media_url,
+      }));
+      nextScene = 'media';
+      scenePayload = {
+        media: {
+          playing: true,
+          track_index: 0,
+          track: tracks[0],
+          tracks,
+        },
+      };
+    }
+
+    setLive((prev) => ({
+      ...prev,
+      state: prev.state === 'idle' || prev.state === 'ended' ? 'listening' : prev.state,
+      scene: nextScene,
+      scene_payload: { ...(prev.scene_payload?.weather ? { weather: prev.scene_payload.weather } : {}), ...scenePayload },
+      updated_at: new Date().toISOString(),
+    }));
+    if (mode === 'live') {
+      void bridgeApi.setTabletScene(nextScene, scenePayload).catch(() => {});
+    }
+    setView('tablet');
+  };
+
   const handleSimulateState = (
     nextState: SessionState,
     nextScene?: KioskScene,
@@ -371,6 +565,10 @@ export default function App() {
   };
 
   const pendingCandidates = candidates.filter((c) => c.status === 'pending');
+  const pendingReviewItems = reviewItems.filter((r) => r.status === 'pending');
+  const urgentReviewCount = pendingReviewItems.filter(
+    (r) => r.urgency === 'urgent' || r.urgency === 'high'
+  ).length;
   const overviewPayload: OverviewPayload = {
     app_name: appName,
     db_connected: mode === 'live',
@@ -380,9 +578,13 @@ export default function App() {
       pending_candidates: pendingCandidates.length,
       verified_facts: facts.length,
       assessment_scores: scores.length,
+      pending_review_items: pendingReviewItems.length,
+      urgent_review_items: urgentReviewCount,
+      gallery_items: galleryItems.length,
     },
     latest_summary: sessions.find((s) => s.summary)?.summary ?? null,
     pending_candidates: pendingCandidates.slice(0, 6),
+    review_items: pendingReviewItems,
     recent_sessions: sessions,
   };
 
@@ -476,13 +678,25 @@ export default function App() {
           {mode === 'loading' ? (
             <div className="py-12 text-sm text-slate-500">Connecting…</div>
           ) : view === 'overview' ? (
-            <OverviewView overview={overviewPayload} onNavigate={handleNavigate} />
+            <OverviewView
+              overview={overviewPayload}
+              onNavigate={handleNavigate}
+              onReviewItemAction={handleReviewItemAction}
+            />
           ) : view === 'memory' ? (
             <MemoryReviewView
               candidates={candidates}
               facts={facts}
               onReview={handleReviewCandidate}
               onUpsertFact={handleUpsertFact}
+            />
+          ) : view === 'gallery' ? (
+            <GalleryView
+              items={galleryItems}
+              previewMode={mode === 'preview'}
+              onUpload={handleUploadGallery}
+              onDelete={handleDeleteGallery}
+              onShowOnTablet={handleShowGalleryOnTablet}
             />
           ) : view === 'sessions' ? (
             <SessionsView

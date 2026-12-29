@@ -8,7 +8,7 @@ export type SessionState =
   | 'paused'
   | 'ended';
 
-export type ViewId = 'overview' | 'memory' | 'sessions' | 'assessments' | 'tablet';
+export type ViewId = 'overview' | 'memory' | 'gallery' | 'sessions' | 'assessments' | 'tablet';
 
 export interface TranscriptTurn {
   session_id: string;
@@ -28,6 +28,10 @@ export type KioskScene =
   | 'active'
   | 'choices'
   | 'timer'
+  | 'media'
+  | 'weather'
+  | 'video'
+  | 'images'
   | 'web_card'
   | 'search_results'
   | 'assessment_neutral'
@@ -54,6 +58,72 @@ export interface TimerPayload {
   ends_at?: string;
 }
 
+export interface MediaTrack {
+  id: string;
+  title: string;
+  artist?: string;
+  mood: string;
+  description?: string;
+  duration_s: number;
+  audio_url?: string;
+}
+
+export interface MediaPayload {
+  playing: boolean;
+  track_index?: number;
+  track: MediaTrack;
+  tracks?: MediaTrack[];
+}
+
+export interface WeatherPayload {
+  location: string;
+  temperature_f?: number | null;
+  feels_like_f?: number | null;
+  high_f?: number | null;
+  low_f?: number | null;
+  humidity_pct?: number | null;
+  wind_mph?: number | null;
+  precip_chance_pct?: number | null;
+  summary?: string;
+  spoken_summary?: string;
+}
+
+export interface VideoItem {
+  id: string;
+  title: string;
+  category?: string;
+  duration?: string;
+  source?: string;
+  creator?: string;
+  thumbnail_url?: string;
+  embed_url?: string;
+  local_url?: string;
+  watch_url?: string;
+  description?: string;
+}
+
+export interface VideoPayload {
+  selected_id?: string;
+  selected?: VideoItem;
+  items: VideoItem[];
+}
+
+export interface ImageGalleryItem {
+  id: string;
+  title: string;
+  image_url: string;
+  full_url?: string;
+  page_url?: string;
+  source?: string;
+  caption?: string;
+}
+
+export interface ImagesPayload {
+  query?: string;
+  source?: string;
+  items: ImageGalleryItem[];
+}
+
 export interface WebCardPayload {
   title: string;
   source?: string;
@@ -67,6 +137,10 @@ export interface ScenePayload {
   label?: string;
   prompt?: string;
   weather?: string;
+  weather_card?: WeatherPayload;
+  media?: MediaPayload;
+  video?: VideoPayload;
+  images?: ImagesPayload;
   caller?: string;
   options?: ChoiceOption[];
   phase_id?: string;
@@ -171,6 +245,42 @@ export interface PatientFact {
   updated_at: string;
 }
 
+export interface GalleryItem {
+  id: string;
+  kind: 'image' | 'video' | 'music';
+  title: string;
+  description: string;
+  tags: string;
+  mime_type: string;
+  file_name: string;
+  size_bytes: number;
+  created_at: string;
+  media_url: string;
+}
+
+export interface ReviewItem {
+  id: number;
+  session_id: string | null;
+  kind: 'concern' | 'fact_review' | 'follow_up' | 'wellness_note' | string;
+  urgency: 'urgent' | 'high' | 'medium' | 'low' | string;
+  title: string;
+  detail: string;
+  suggested_action: string;
+  source: string;
+  status:
+    | 'pending'
+    | 'acknowledged'
+    | 'resolved'
+    | 'verified'
+    | 'contextualized'
+    | 'rejected'
+    | 'dismissed'
+    | string;
+  caregiver_note: string;
+  created_at: string;
+  reviewed_at: string | null;
+}
+
 export interface OverviewPayload {
   app_name: string;
   db_connected: boolean;
@@ -180,8 +290,12 @@ export interface OverviewPayload {
     pending_candidates: number;
     verified_facts: number;
     assessment_scores: number;
+    pending_review_items?: number;
+    urgent_review_items?: number;
+    gallery_items?: number;
   };
   latest_summary: SessionSummary | null;
   pending_candidates: MemoryCandidate[];
+  review_items?: ReviewItem[];
   recent_sessions: SessionRecord[];
 }

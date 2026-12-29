@@ -1,10 +1,13 @@
 import type {
   AssessmentRun,
   AssessmentScore,
+  GalleryItem,
   LiveSnapshot,
   MemoryCandidate,
   OverviewPayload,
   PatientFact,
+  ReviewItem,
+  ScenePayload,
   SessionDetail,
   SessionRecord,
   TranscriptTurn,
@@ -65,10 +68,74 @@ export const bridgeApi = {
         ? `/api/assessments/scores?protocol_id=${encodeURIComponent(protocolId)}`
         : '/api/assessments/scores'
     ),
+  getReviewItems: (status?: string) =>
+    fetchJson<{ items: ReviewItem[] }>(
+      status ? `/api/review-items?status=${encodeURIComponent(status)}` : '/api/review-items'
+    ),
+  actOnReviewItem: (
+    itemId: number,
+    payload: {
+      status:
+        | 'acknowledged'
+        | 'resolved'
+        | 'dismissed'
+        | 'verified'
+        | 'contextualized'
+        | 'rejected'
+        | 'pending';
+      caregiver_note?: string;
+      fact_key?: string;
+      fact_value?: string;
+      category?: string;
+    }
+  ) =>
+    fetchJson<{ ok: boolean; promoted?: boolean }>(`/api/review-items/${itemId}/action`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getGallery: (kind?: string) =>
+    fetchJson<{ items: GalleryItem[] }>(
+      kind ? `/api/gallery?kind=${encodeURIComponent(kind)}` : '/api/gallery'
+    ),
+  uploadGalleryItem: async (
+    file: File,
+    meta: { kind: 'image' | 'video' | 'music'; title: string; description: string; tags: string }
+  ): Promise<{ ok: boolean; item: GalleryItem }> => {
+    const params = new URLSearchParams({
+      kind: meta.kind,
+      title: meta.title,
+      description: meta.description,
+      tags: meta.tags,
+      filename: file.name,
+    });
+    const res = await fetch(`/api/gallery/upload?${params.toString()}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+    });
+    if (!res.ok) {
+      throw new Error(`Upload failed (HTTP ${res.status})`);
+    }
+    return (await res.json()) as { ok: boolean; item: GalleryItem };
+  },
+  deleteGalleryItem: async (itemId: string): Promise<{ ok: boolean }> => {
+    const res = await fetch(`/api/gallery/${encodeURIComponent(itemId)}`, { method: 'DELETE' });
+    if (!res.ok) {
+      throw new Error(`Delete failed (HTTP ${res.status})`);
+    }
+    return (await res.json()) as { ok: boolean };
+  },
   setTabletPrompt: (visualPrompt: VisualPrompt | null) =>
     fetchJson<{ ok: boolean }>('/api/tablet/prompt', {
       method: 'POST',
       body: JSON.stringify({ visual_prompt: visualPrompt }),
+    }),
+  setTabletScene: (scene: string, scenePayload: ScenePayload) =>
+    fetchJson<{ ok: boolean }>('/api/tablet/scene', {
+      method: 'POST',
+      body: JSON.stringify({ scene, scene_payload: scenePayload }),
     }),
   sendAction: (payload: { type: string; paused?: boolean; id?: string; label?: string }) =>
     fetchJson<{ ok: boolean }>('/api/action', {

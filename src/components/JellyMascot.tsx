@@ -124,12 +124,14 @@ function drawMorphMouth(
   const f = Math.max(0, Math.min(1, fillAmt));
 
   if (f > 0.08) {
-    const effH = Math.max(2, h * f);
+    const effH = Math.max(3, h * f);
     const rx = halfW;
     const ry = effH / 2;
     const r = Math.min(rx, ry);
     ctx.save();
     ctx.globalAlpha *= f;
+    // Soft deep teal inner cavity makes mouth articulation read clearly on bright jelly bodies.
+    ctx.fillStyle = 'rgba(8, 32, 54, 0.72)';
     ctx.beginPath();
     ctx.moveTo(-rx + r, -ry);
     ctx.lineTo(rx - r, -ry);
@@ -142,6 +144,10 @@ function drawMorphMouth(
     ctx.quadraticCurveTo(-rx, -ry, -rx + r, -ry);
     ctx.closePath();
     ctx.fill();
+    // Subtle inner highlight lip so it still belongs to the glossy character.
+    ctx.lineWidth = Math.max(1.8, rx * 0.14);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+    ctx.stroke();
     ctx.restore();
   }
 
@@ -370,11 +376,11 @@ export function JellyMascot({
       // Gentle rhythmic state bounces (never stacking mid-air).
       if (!reducedMotion && !isNeutral && elapsed >= nextEnergeticHopAt) {
         if (activeState === 'responding' && liftY <= 1 && Math.abs(liftVy) < size * 0.05) {
-          liftVy = size * (0.28 + Math.random() * 0.1);
-          nextEnergeticHopAt = elapsed + 0.95 + Math.random() * 0.4;
+          liftVy = size * (0.36 + Math.random() * 0.14);
+          nextEnergeticHopAt = elapsed + 0.62 + Math.random() * 0.3;
         } else if (activeState === 'processing' && liftY <= 1 && Math.abs(liftVy) < size * 0.05) {
-          liftVy = size * (0.18 + Math.random() * 0.06);
-          nextEnergeticHopAt = elapsed + 2.0 + Math.random() * 0.8;
+          liftVy = size * (0.24 + Math.random() * 0.08);
+          nextEnergeticHopAt = elapsed + 1.05 + Math.random() * 0.35;
         } else if (activeState === 'connecting' && wakeProgress > 0.78 && liftY <= 1 && Math.abs(liftVy) < size * 0.05) {
           liftVy = size * 0.24;
           nextEnergeticHopAt = elapsed + 1.9;
@@ -521,8 +527,8 @@ export function JellyMascot({
       ctx.arc(cx, cy, baseR * 1.56, 0, Math.PI * 2);
       ctx.fill();
 
-      // Gentle expanding aura rings convey waking, hearing, and speaking without text labels.
-      if (!reducedMotion && (wakeRipple > 0.02 || activeState === 'hearing' || activeState === 'responding')) {
+      // Gentle expanding aura rings & orbiting thinking arc convey state without text labels.
+      if (!reducedMotion && (wakeRipple > 0.02 || activeState === 'hearing' || activeState === 'responding' || activeState === 'processing')) {
         if (wakeRipple > 0.02) {
           const rProg = 1 - wakeRipple;
           ctx.save();
@@ -533,15 +539,41 @@ export function JellyMascot({
           ctx.stroke();
           ctx.restore();
         }
+        if (activeState === 'processing') {
+          const orbitR = baseR * 1.24;
+          const headAngle = elapsed * 2.9;
+          ctx.save();
+          // Subtle base ring track
+          ctx.beginPath();
+          ctx.arc(cx, cy, orbitR, 0, Math.PI * 2);
+          ctx.strokeStyle = rgbStr(curLight, 0.14);
+          ctx.lineWidth = 3;
+          ctx.stroke();
+          // Smooth spinning thinking arc
+          ctx.beginPath();
+          ctx.arc(cx, cy, orbitR, headAngle, headAngle + Math.PI * 0.62);
+          ctx.strokeStyle = rgbStr(curLight, 0.72);
+          ctx.lineWidth = 4.5;
+          ctx.lineCap = 'round';
+          ctx.stroke();
+          // Orbiting luminous bead at arc tip
+          const beadX = cx + Math.cos(headAngle + Math.PI * 0.62) * orbitR;
+          const beadY = cy + Math.sin(headAngle + Math.PI * 0.62) * orbitR;
+          ctx.beginPath();
+          ctx.arc(beadX, beadY, Math.max(4, baseR * 0.055), 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+          ctx.fill();
+          ctx.restore();
+        }
         if (activeState === 'hearing' || activeState === 'responding') {
-          const rate = activeState === 'responding' ? 1.15 : 0.72;
+          const rate = activeState === 'responding' ? 1.3 : 0.72;
           for (let k = 0; k < 2; k++) {
             const p = ((elapsed * rate + k * 0.5) % 1 + 1) % 1;
             ctx.save();
             ctx.beginPath();
             ctx.arc(cx, cy, baseR * (1.02 + p * 0.44), 0, Math.PI * 2);
-            ctx.strokeStyle = rgbStr(curLight, Math.sin(p * Math.PI) * 0.22);
-            ctx.lineWidth = 2;
+            ctx.strokeStyle = rgbStr(curLight, Math.sin(p * Math.PI) * 0.28);
+            ctx.lineWidth = 2.4;
             ctx.stroke();
             ctx.restore();
           }
@@ -741,18 +773,28 @@ export function JellyMascot({
         ctx.restore();
       }
 
-      // Smoothly faded thinking dots.
+      // High-contrast bouncing thought bubbles clearly signal active thinking.
       if (pose.thinkDotsAlpha > 0.03 && !reducedMotion) {
-        const dotBaseX = cx + baseR * 0.62;
+        const dotBaseX = cx + baseR * 0.56;
         const dotBaseY = cy - baseR * 0.78;
         for (let i = 0; i < 3; i++) {
-          const wave = Math.sin(elapsed * 4.6 - i * 0.85);
-          const r = baseR * (0.042 + i * 0.015);
-          const alpha = (0.35 + (wave * 0.5 + 0.5) * 0.5) * pose.thinkDotsAlpha;
+          const wave = Math.sin(elapsed * 5.8 - i * 0.9);
+          const r = baseR * (0.068 + i * 0.026);
+          const alpha = (0.55 + (wave * 0.5 + 0.5) * 0.45) * pose.thinkDotsAlpha;
+          ctx.save();
           ctx.fillStyle = rgbStr(curLight, alpha);
+          ctx.shadowColor = rgbStr(curGlow, 0.55 * pose.thinkDotsAlpha);
+          ctx.shadowBlur = 10;
           ctx.beginPath();
-          ctx.arc(dotBaseX + i * baseR * 0.14, dotBaseY - i * baseR * 0.11 + wave * 3.5, r, 0, Math.PI * 2);
+          ctx.arc(
+            dotBaseX + i * baseR * 0.2,
+            dotBaseY - i * baseR * 0.14 + wave * 6.5,
+            r,
+            0,
+            Math.PI * 2
+          );
           ctx.fill();
+          ctx.restore();
         }
       }
 

@@ -362,6 +362,49 @@ class SessionOrchestrator:
                         label = f"{category} / {key}" if category and key else (key or category or "note")
                         lines.append(f"  - {label}: {value}")
 
+        if self.memory is not None and self.settings.features.enable_memory:
+            list_candidates = getattr(self.memory, "list_memory_candidates", None)
+            if callable(list_candidates):
+                try:
+                    guidance_items = list(list_candidates(status="contextualized", limit=8))
+                except Exception:
+                    guidance_items = []
+                active_guidance = [
+                    item
+                    for item in guidance_items
+                    if str(item.get("caregiver_note", "")).strip() or str(item.get("proposed_value", "")).strip()
+                ]
+                if active_guidance:
+                    lines.append(
+                        "- Caregiver guidance for recurring perceptions, hallucinations, or unverified beliefs "
+                        "(NOT confirmed facts — do NOT argue or refute harshly, do NOT pretend hallucinations are physically real, "
+                        "acknowledge feelings warmly and follow each note):"
+                    )
+                    for item in active_guidance:
+                        topic = str(item.get("proposed_value", "")).strip() or str(item.get("proposed_key", "note")).strip()
+                        note = str(item.get("caregiver_note", "")).strip()
+                        if note:
+                            lines.append(f"  - {topic} — Caregiver guidance: {note}")
+                        else:
+                            lines.append(f"  - {topic} — Respond gently without arguing or confirming as literal fact.")
+
+        if self.memory is not None and self.settings.features.enable_memory:
+            list_gallery = getattr(self.memory, "list_gallery_items", None)
+            if callable(list_gallery):
+                try:
+                    gallery_items = list(list_gallery(limit=12))
+                except Exception:
+                    gallery_items = []
+                if gallery_items:
+                    sample_titles = ", ".join(
+                        f"{i.get('title', 'item')} ({i.get('kind', 'media')})"
+                        for i in gallery_items[:6]
+                    )
+                    lines.append(
+                        f"- Caregiver gallery has {len(gallery_items)} saved item(s) available locally "
+                        f"(check before web search): {sample_titles}."
+                    )
+
         lines.append(
             "- Use these cues naturally when opening or continuing conversation "
             "(for example, time-of-day routines, outdoor weather, or favorite topics). "
@@ -417,6 +460,21 @@ class SessionOrchestrator:
                 summary = await self.analyzer.analyze(session_id, list(self._turns), checkins)
                 if self.memory is not None and self.settings.features.enable_memory:
                     self.memory.save_session_summary(summary)
+                    add_review = getattr(self.memory, "add_review_item", None)
+                    if callable(add_review):
+                        for item in summary.get("review_items") or []:
+                            try:
+                                add_review(
+                                    session_id=session_id,
+                                    kind=str(item.get("kind", "follow_up")),
+                                    urgency=str(item.get("urgency", "medium")),
+                                    title=str(item.get("title", "")),
+                                    detail=str(item.get("detail", "")),
+                                    suggested_action=str(item.get("suggested_action", "")),
+                                    source=str(item.get("source", "post_session")),
+                                )
+                            except Exception:
+                                continue
                 preview = str(summary.get("summary_text", "")).strip()
                 suffix = f" {preview}" if preview else ""
                 await self.display.show_notice(

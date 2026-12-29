@@ -170,7 +170,7 @@ class Phase5Tests(unittest.TestCase):
 
     def test_web_lookup_tools_declare_expected_schemas(self) -> None:
         tools = {t.name: t for t in build_web_lookup_tools()}
-        self.assertEqual(set(tools.keys()), {"get_local_weather", "lookup_web_topic"})
+        self.assertEqual(set(tools.keys()), {"get_local_weather", "lookup_web_topic", "search_images"})
         self.assertIn("location", tools["get_local_weather"].to_function_declaration()["parameters"]["properties"])
         self.assertIn("topic", tools["lookup_web_topic"].to_function_declaration()["parameters"]["properties"])
 

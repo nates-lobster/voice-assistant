@@ -53,6 +53,7 @@ from care_assistant.voice.piper_runtime import (
     build_piper_tts_service,
     get_default_piper_registry,
 )
+from care_assistant.voice.speech_text import normalize_for_speech
 from care_assistant.voice.timed_sequence import run_timed_word_sequence
 
 logger = logging.getLogger(__name__)
@@ -66,7 +67,9 @@ CASCADED_RESPONSE_STYLE_INSTRUCTION = (
     "- Speak in a relaxed, natural rhythm: usually 1 to 3 complete sentences, and "
     "longer when telling a story, reminiscing, or guiding an activity.\n"
     "- Use clear punctuation and avoid tiny clipped one- or two-word filler fragments "
-    "so spoken pace and tone stay calm and consistent."
+    "so spoken pace and tone stay calm and consistent.\n"
+    "- Output plain spoken words only: no emojis, markdown, or abbreviations "
+    "(spell out degrees Fahrenheit, miles per hour, and percent)."
 )
 
 
@@ -229,11 +232,14 @@ class PipecatCascadedAdapter:
         _register_aggregator_transcript_handlers(user_agg, assistant_agg, self._tracker)
 
         whole_turn_buffer: Any | None = None
+        speech_text_sanitizer: Any | None = None
         if (
             self.settings.tts_provider == "piper"
             and self.settings.piper_synthesis_mode == "turn"
         ):
             whole_turn_buffer = _build_whole_turn_text_buffer(mods)
+        if whole_turn_buffer is None:
+            speech_text_sanitizer = _build_speech_text_sanitizer(mods)
 
         filler_processor: Any | None = None
         if (
@@ -261,6 +267,8 @@ class PipecatCascadedAdapter:
         stages.append(llm)
         if whole_turn_buffer is not None:
             stages.append(whole_turn_buffer)
+        elif speech_text_sanitizer is not None:
+            stages.append(speech_text_sanitizer)
         stages.append(tts)
         if filler_processor is not None:
             stages.append(filler_processor)
@@ -693,6 +701,9 @@ def _import_cascaded_pipecat() -> dict[str, Any]:
         "TurnEndFrameTypes": _optional_frame_types(
             frames_mod, ("LLMFullResponseEndFrame", "BotStoppedSpeakingFrame")
         ),
+        "ToolCallStartFrameTypes": _optional_frame_types(
+            frames_mod, ("FunctionCallsStartedFrame", "FunctionCallInProgressFrame")
+        ),
         "ErrorFrameTypes": _optional_frame_types(frames_mod, ("ErrorFrame",)),
         "TTSSpeakFrame": getattr(frames_mod, "TTSSpeakFrame", None),
         "LLMContext": LLMContext,
@@ -860,7 +871,7 @@ def _build_whole_turn_text_buffer(mods: dict[str, Any]) -> Any | None:
                 return ""
             combined = "".join(self._chunks).strip()
             self._chunks.clear()
-            return combined
+            return normalize_for_speech(combined)
 
         async def process_frame(self, frame: Any, direction: Any) -> None:
             await super().process_frame(frame, direction)
@@ -908,6 +919,41 @@ def _build_whole_turn_text_buffer(mods: dict[str, Any]) -> Any | None:
     return _WholeTurnTextBufferProcessor()
 
 
+def _build_speech_text_sanitizer(mods: dict[str, Any]) -> Any | None:
+    """Sanitize streaming LLM text frames for spoken-only TTS output."""
+    frame_processor_cls = mods.get("FrameProcessor")
+    text_cls = mods.get("TextFrame")
+    llm_text_types = mods.get("LLMTextFrameTypes") or ()
+    tts_speak_cls = mods.get("TTSSpeakFrame")
+    if frame_processor_cls is None or not llm_text_types:
+        return None
+
+    class _SpeechTextSanitizerProcessor(frame_processor_cls):  # type: ignore[misc,valid-type]
+        async def process_frame(self, frame: Any, direction: Any) -> None:
+            await super().process_frame(frame, direction)
+            if tts_speak_cls is not None and isinstance(frame, tts_speak_cls):
+                await self.push_frame(frame, direction)
+                return
+            if isinstance(frame, llm_text_types):
+                raw_text = getattr(frame, "text", None)
+                if isinstance(raw_text, str):
+                    cleaned = normalize_for_speech(raw_text)
+                    if cleaned != raw_text:
+                        if not cleaned:
+                            return
+                        try:
+                            frame.text = cleaned
+                            await self.push_frame(frame, direction)
+                            return
+                        except Exception:
+                            if text_cls is not None:
+                                await self.push_frame(text_cls(cleaned), direction)
+                                return
+            await self.push_frame(frame, direction)
+
+    return _SpeechTextSanitizerProcessor()
+
+
 def _build_filler_processor(
     mods: dict[str, Any],
     *,
@@ -919,7 +965,7 @@ def _build_filler_processor(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Any] = asyncio.sleep,
 ) -> Any | None:
-    """Create a processor that emits a pre-rendered filler clip on UserStoppedSpeaking.
+    """Create a processor that emits a pre-rendered filler clip on speech stop or tool start.
 
     After emitting a filler clip, holds back the first frame of the real reply audio
     until ``clip_duration + min_reply_gap_s`` has elapsed so the filler is never cut
@@ -932,7 +978,10 @@ def _build_filler_processor(
     )
     started_types = mods.get("UserStartedSpeakingFrameTypes") or ()
     stopped_types = mods.get("UserStoppedSpeakingFrameTypes") or ()
-    if frame_processor_cls is None or output_audio_cls is None or not stopped_types:
+    tool_call_start_types = mods.get("ToolCallStartFrameTypes") or ()
+    if frame_processor_cls is None or output_audio_cls is None or (
+        not stopped_types and not tool_call_start_types
+    ):
         return None
 
     class _FillerAudioProcessor(frame_processor_cls):  # type: ignore[misc,valid-type]
@@ -943,6 +992,36 @@ def _build_filler_processor(
             self._waiting_for_reply_audio = False
             self._reply_earliest_at = 0.0
 
+        async def _maybe_emit_filler(
+            self,
+            direction: Any,
+            *,
+            allow_repeat_turn: bool = False,
+        ) -> None:
+            now = clock()
+            if (
+                (not allow_repeat_turn and self._fired_for_turn)
+                or (now - self._last_fired_at) < min_interval_s
+                or is_suppressed()
+                or tracker.is_bot_speaking
+            ):
+                return
+            clip = filler_bank.next_clip()
+            if clip is None:
+                return
+            self._fired_for_turn = True
+            self._last_fired_at = now
+            bytes_per_sec = max(1, clip.sample_rate * 2 * clip.num_channels)
+            clip_duration_s = len(clip.pcm_bytes) / bytes_per_sec
+            self._reply_earliest_at = now + clip_duration_s + max(0.0, min_reply_gap_s)
+            self._waiting_for_reply_audio = True
+            filler_frame = output_audio_cls(
+                audio=clip.pcm_bytes,
+                sample_rate=clip.sample_rate,
+                num_channels=clip.num_channels,
+            )
+            await self.push_frame(filler_frame, direction)
+
         async def process_frame(self, frame: Any, direction: Any) -> None:
             await super().process_frame(frame, direction)
             if started_types and isinstance(frame, started_types):
@@ -952,31 +1031,14 @@ def _build_filler_processor(
                 await self.push_frame(frame, direction)
                 return
 
-            if isinstance(frame, stopped_types):
-                now = clock()
+            if stopped_types and isinstance(frame, stopped_types):
                 await self.push_frame(frame, direction)
-                if (
-                    self._fired_for_turn
-                    or (now - self._last_fired_at) < min_interval_s
-                    or is_suppressed()
-                    or tracker.is_bot_speaking
-                ):
-                    return
-                clip = filler_bank.next_clip()
-                if clip is None:
-                    return
-                self._fired_for_turn = True
-                self._last_fired_at = now
-                bytes_per_sec = max(1, clip.sample_rate * 2 * clip.num_channels)
-                clip_duration_s = len(clip.pcm_bytes) / bytes_per_sec
-                self._reply_earliest_at = now + clip_duration_s + max(0.0, min_reply_gap_s)
-                self._waiting_for_reply_audio = True
-                filler_frame = output_audio_cls(
-                    audio=clip.pcm_bytes,
-                    sample_rate=clip.sample_rate,
-                    num_channels=clip.num_channels,
-                )
-                await self.push_frame(filler_frame, direction)
+                await self._maybe_emit_filler(direction)
+                return
+
+            if tool_call_start_types and isinstance(frame, tool_call_start_types):
+                await self.push_frame(frame, direction)
+                await self._maybe_emit_filler(direction, allow_repeat_turn=True)
                 return
 
             if (

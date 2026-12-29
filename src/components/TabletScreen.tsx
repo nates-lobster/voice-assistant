@@ -1,13 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  CloudSun,
+  Droplets,
   ExternalLink,
+  Music2,
   Pause,
   Phone,
   PhoneOff,
   Play,
+  Plus,
+  SkipBack,
+  SkipForward,
   SlidersHorizontal,
   Square,
+  Volume2,
+  Wind,
   X,
 } from 'lucide-react';
 import { JellyMascot } from './JellyMascot';
@@ -16,13 +24,20 @@ import {
   resolveMascotPalette,
   type MascotColorTheme,
 } from '../lib/mascotRig';
+import {
+  DEFAULT_AMBIENT_TRACKS,
+  ambientPlayer,
+  type AmbientTrack,
+} from '../lib/ambientPlayer';
 import type {
   ChoiceOption,
+  ImageGalleryItem,
   KioskScene,
   LiveSnapshot,
   ScenePayload,
   SessionState,
   TranscriptTurn,
+  VideoItem,
 } from '../types';
 
 interface TabletScreenProps {
@@ -89,6 +104,91 @@ const PREVIEW_PRESETS: PreviewPreset[] = [
         label: 'Tea steeping',
         duration_s: 180,
         remaining_s: 142,
+      },
+    },
+  },
+  {
+    label: 'Music',
+    state: 'listening',
+    scene: 'media',
+    scenePayload: {
+      media: {
+        playing: true,
+        track_index: 0,
+        track: DEFAULT_AMBIENT_TRACKS[0],
+        tracks: DEFAULT_AMBIENT_TRACKS,
+      },
+    },
+  },
+  {
+    label: 'Weather',
+    state: 'responding',
+    scene: 'weather',
+    scenePayload: {
+      weather: 'Portland · 47°F · H:52° L:39°',
+      weather_card: {
+        location: 'Portland, Oregon',
+        temperature_f: 47,
+        feels_like_f: 44,
+        high_f: 52,
+        low_f: 39,
+        humidity_pct: 68,
+        wind_mph: 7,
+        precip_chance_pct: 20,
+        spoken_summary:
+          'It is currently 47 degrees Fahrenheit in Portland, with a high of 52 and a low of 39 degrees Fahrenheit.',
+      },
+    },
+  },
+  {
+    label: 'Videos',
+    state: 'listening',
+    scene: 'video',
+    scenePayload: {
+      video: {
+        selected_id: 'forest_walk',
+        selected: {
+          id: 'forest_walk',
+          title: 'Peaceful Forest Walk',
+          category: 'nature',
+          duration: '30 minutes',
+          source: 'YouTube',
+          embed_url: 'https://www.youtube-nocookie.com/embed/xNN7iTA57jM',
+          watch_url: 'https://www.youtube.com/watch?v=xNN7iTA57jM',
+          description: 'Sunlight filtering through tall trees with soft birdsong.',
+        },
+        items: [
+          {
+            id: 'forest_walk',
+            title: 'Peaceful Forest Walk',
+            category: 'nature',
+            duration: '30 minutes',
+            source: 'YouTube',
+            embed_url: 'https://www.youtube-nocookie.com/embed/xNN7iTA57jM',
+            watch_url: 'https://www.youtube.com/watch?v=xNN7iTA57jM',
+            description: 'Sunlight filtering through tall trees with soft birdsong.',
+          },
+          {
+            id: 'ocean_waves',
+            title: 'Relaxing Ocean Waves',
+            category: 'nature',
+            duration: '20 minutes',
+            source: 'YouTube',
+            embed_url: 'https://www.youtube-nocookie.com/embed/bn9F19Hi1Lk',
+            watch_url: 'https://www.youtube.com/watch?v=bn9F19Hi1Lk',
+            description: 'Calm blue waves rolling onto a quiet sandy shore.',
+          },
+          {
+            id: 'garden_birds',
+            title: 'Backyard Songbirds',
+            category: 'birds',
+            duration: '15 minutes',
+            source: 'YouTube',
+            embed_url: 'https://www.youtube-nocookie.com/embed/Qm846KdZN_c',
+            watch_url: 'https://www.youtube.com/watch?v=Qm846KdZN_c',
+            description: 'Colorful songbirds visiting a sunny garden feeder.',
+          },
+        ],
       },
     },
   },
@@ -167,6 +267,15 @@ export function TabletScreen({
   const [selectedChoiceId, setSelectedChoiceId] = useState<string | null>(null);
   const [dismissedSceneKey, setDismissedSceneKey] = useState<string | null>(null);
   const [timerSecondsLeft, setTimerSecondsLeft] = useState<number | null>(null);
+  const [timerPaused, setTimerPaused] = useState(false);
+  const [mediaIndex, setMediaIndex] = useState(0);
+  const [mediaPlaying, setMediaPlaying] = useState(false);
+  const [mediaElapsed, setMediaElapsed] = useState(0);
+  const [mediaDuration, setMediaDuration] = useState(0);
+  const [mediaVolume, setMediaVolume] = useState(0.35);
+  const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<ImageGalleryItem | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -180,6 +289,9 @@ export function TabletScreen({
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
+  // Ensure ambient audio stops cleanly on unmount.
+  useEffect(() => () => ambientPlayer.stop(), []);
+
   const state: SessionState = live.state ?? 'idle';
   const scene: string = live.scene || (state === 'idle' || state === 'ended' ? 'idle' : 'active');
   const payload = live.scene_payload ?? {};
@@ -191,17 +303,41 @@ export function TabletScreen({
   );
 
   const timerPayload = scene === 'timer' ? payload.timer : undefined;
+  const mediaPayload = scene === 'media' ? payload.media : undefined;
+  const weatherCard = scene === 'weather' ? payload.weather_card : undefined;
+  const videoPayload = scene === 'video' ? payload.video : undefined;
+  const imagesPayload = scene === 'images' ? payload.images : undefined;
   const webCard =
     scene === 'web_card' || scene === 'search_results' ? payload.web_card : undefined;
   const hasVisualPrompt = Boolean(live.visual_prompt) && scene !== 'assessment_neutral';
 
-  const sceneKey = `${scene}:${payload.prompt ?? ''}:${timerPayload?.label ?? ''}:${webCard?.title ?? ''}:${live.visual_prompt?.title ?? ''}`;
+  const mediaTracks: AmbientTrack[] = useMemo(
+    () =>
+      mediaPayload?.tracks && mediaPayload.tracks.length > 0
+        ? mediaPayload.tracks
+        : DEFAULT_AMBIENT_TRACKS,
+    [mediaPayload?.tracks]
+  );
+  const currentTrack: AmbientTrack = mediaTracks[mediaIndex % mediaTracks.length] ?? DEFAULT_AMBIENT_TRACKS[0];
+  const isLocalAudio = Boolean(currentTrack.audio_url);
+
+  const activeVideo: VideoItem | undefined = useMemo(() => {
+    if (!videoPayload || !videoPayload.items?.length) return undefined;
+    const match = videoPayload.items.find((v) => v.id === (selectedVideoId ?? videoPayload.selected_id));
+    return match ?? videoPayload.selected ?? videoPayload.items[0];
+  }, [videoPayload, selectedVideoId]);
+
+  const sceneKey = `${scene}:${payload.prompt ?? ''}:${timerPayload?.label ?? ''}:${webCard?.title ?? ''}:${weatherCard?.location ?? ''}:${mediaPayload?.track?.id ?? ''}:${videoPayload?.selected_id ?? ''}:${imagesPayload?.query ?? ''}:${imagesPayload?.items?.length ?? 0}:${live.visual_prompt?.title ?? ''}`;
 
   const showSidePanel =
     !isIdle &&
     dismissedSceneKey !== sceneKey &&
     (options.length > 0 ||
       Boolean(timerPayload) ||
+      Boolean(mediaPayload) ||
+      Boolean(weatherCard) ||
+      Boolean(videoPayload && videoPayload.items?.length) ||
+      Boolean(imagesPayload && imagesPayload.items?.length) ||
       Boolean(webCard) ||
       hasVisualPrompt ||
       scene === 'incoming_call' ||
@@ -222,7 +358,95 @@ export function TabletScreen({
   useEffect(() => {
     setSelectedChoiceId(null);
     setDismissedSceneKey(null);
+    setTimerPaused(false);
+    setLightboxImage(null);
   }, [sceneKey]);
+
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightboxImage(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxImage]);
+
+  // Sync incoming media scene payload into local player state & Web Audio / HTMLAudio engine.
+  useEffect(() => {
+    if (scene !== 'media' || !mediaPayload || dismissedSceneKey === sceneKey) {
+      setMediaPlaying(false);
+      ambientPlayer.stop();
+      audioRef.current?.pause();
+      return;
+    }
+    if (typeof mediaPayload.track_index === 'number') {
+      setMediaIndex(mediaPayload.track_index);
+    } else if (mediaPayload.track?.id) {
+      const idx = mediaTracks.findIndex((t) => t.id === mediaPayload.track.id);
+      if (idx >= 0) setMediaIndex(idx);
+    }
+    setMediaPlaying(Boolean(mediaPayload.playing));
+    setMediaElapsed(0);
+    setMediaDuration(0);
+  }, [scene, mediaPayload, mediaTracks, dismissedSceneKey, sceneKey]);
+
+  useEffect(() => {
+    ambientPlayer.setVolume(mediaVolume);
+    if (audioRef.current) {
+      audioRef.current.volume = mediaVolume;
+    }
+  }, [mediaVolume]);
+
+  useEffect(() => {
+    const audioEl = audioRef.current;
+    if (scene !== 'media' || !mediaPlaying || isIdle || dismissedSceneKey === sceneKey) {
+      ambientPlayer.stop();
+      audioEl?.pause();
+      return;
+    }
+    if (isLocalAudio) {
+      ambientPlayer.stop();
+      if (audioEl) {
+        audioEl.volume = mediaVolume;
+        void audioEl.play().catch(() => {
+          setMediaPlaying(false);
+        });
+      }
+      return;
+    }
+    audioEl?.pause();
+    ambientPlayer.start(currentTrack.mood);
+    const tick = window.setInterval(() => {
+      setMediaElapsed((prev) => {
+        if (prev + 1 >= currentTrack.duration_s) {
+          setMediaIndex((idx) => (idx + 1) % mediaTracks.length);
+          return 0;
+        }
+        return prev + 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(tick);
+  }, [
+    scene,
+    mediaPlaying,
+    isLocalAudio,
+    currentTrack.audio_url,
+    currentTrack.mood,
+    currentTrack.duration_s,
+    mediaTracks.length,
+    mediaVolume,
+    isIdle,
+    dismissedSceneKey,
+    sceneKey,
+  ]);
+
+  useEffect(() => {
+    if (videoPayload) {
+      setSelectedVideoId(videoPayload.selected_id ?? videoPayload.items?.[0]?.id ?? null);
+    } else {
+      setSelectedVideoId(null);
+    }
+  }, [videoPayload]);
 
   // Local countdown tick for timer cards
   useEffect(() => {
@@ -238,6 +462,10 @@ export function TabletScreen({
       return Math.max(0, Math.floor(timerPayload.remaining_s ?? timerPayload.duration_s));
     };
     setTimerSecondsLeft(computeRemaining());
+  }, [timerPayload]);
+
+  useEffect(() => {
+    if (!timerPayload || timerPaused) return;
     const id = window.setInterval(() => {
       setTimerSecondsLeft((prev) => {
         if (prev === null) return null;
@@ -245,7 +473,7 @@ export function TabletScreen({
       });
     }, 1000);
     return () => window.clearInterval(id);
-  }, [timerPayload]);
+  }, [timerPayload, timerPaused]);
 
   // Smooth auto-scroll on rolling transcript updates
   const visibleTurns: TranscriptTurn[] = useMemo(
@@ -487,17 +715,414 @@ export function TabletScreen({
                       {timerPayload.label}
                     </h2>
                     <div className="text-sm text-slate-300/75">
-                      {timerSecondsLeft === 0 ? 'Time is up' : 'Counting down gently'}
+                      {timerSecondsLeft === 0
+                        ? 'Time is up'
+                        : timerPaused
+                          ? 'Paused'
+                          : 'Counting down gently'}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setDismissedSceneKey(sceneKey)}
-                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-white/14 bg-white/[0.05] px-5 py-2 text-sm font-medium text-slate-200 transition-colors hover:bg-white/[0.1]"
+                  <div className="flex flex-wrap justify-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setTimerPaused((p) => !p)}
+                      className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-sky-300/35 bg-sky-400/15 px-5 py-2 text-sm font-medium text-sky-100 transition-colors hover:bg-sky-400/25"
+                    >
+                      {timerPaused ? (
+                        <>
+                          <Play className="h-4 w-4" aria-hidden="true" />
+                          Resume
+                        </>
+                      ) : (
+                        <>
+                          <Pause className="h-4 w-4" aria-hidden="true" />
+                          Pause
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTimerSecondsLeft((prev) => (prev ?? 0) + 60)}
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-white/14 bg-white/[0.05] px-4 py-2 text-sm font-medium text-slate-200 transition-colors hover:bg-white/[0.1]"
+                    >
+                      <Plus className="h-4 w-4" aria-hidden="true" />1 min
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDismissedSceneKey(sceneKey)}
+                      className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-white/14 bg-white/[0.05] px-4 py-2 text-sm font-medium text-slate-300 transition-colors hover:bg-white/[0.1]"
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Calm Offline / Gallery Media Player Card */}
+              {mediaPayload && (
+                <div className="space-y-5">
+                  {currentTrack.audio_url && (
+                    <audio
+                      ref={audioRef}
+                      src={currentTrack.audio_url}
+                      preload="metadata"
+                      onLoadedMetadata={(e) => {
+                        const d = e.currentTarget.duration;
+                        if (Number.isFinite(d) && d > 0) setMediaDuration(d);
+                      }}
+                      onTimeUpdate={(e) => setMediaElapsed(e.currentTarget.currentTime)}
+                      onEnded={() => {
+                        setMediaElapsed(0);
+                        setMediaDuration(0);
+                        if (mediaTracks.length > 1) {
+                          setMediaIndex((idx) => (idx + 1) % mediaTracks.length);
+                        } else {
+                          setMediaPlaying(false);
+                        }
+                      }}
+                      className="hidden"
+                    />
+                  )}
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="flex items-center gap-3.5">
+                      <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-sky-400/30 via-teal-500/25 to-slate-800/80 ring-1 ring-white/15">
+                        <Music2 className="h-7 w-7 text-sky-200" aria-hidden="true" />
+                      </div>
+                      <div>
+                        <h2 className="font-display text-2xl font-semibold text-slate-50">
+                          {currentTrack.title}
+                        </h2>
+                        <div className="text-sm text-slate-300/75">
+                          {currentTrack.description || currentTrack.artist || 'Calm ambient audio'}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMediaPlaying(false);
+                        ambientPlayer.stop();
+                        audioRef.current?.pause();
+                        setDismissedSceneKey(sceneKey);
+                      }}
+                      aria-label="Close music player"
+                      className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] text-slate-300 transition-colors hover:bg-white/[0.1] hover:text-white"
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  </div>
+
+                  {/* Progress bar */}
+                  <div className="space-y-1.5">
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-sky-300 to-teal-300 transition-[width] duration-700 ease-linear"
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            (mediaElapsed / Math.max(1, mediaDuration || currentTrack.duration_s)) * 100
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                    <div className="flex justify-between text-xs text-slate-400 tabular-nums">
+                      <span>{formatCountdown(mediaElapsed)}</span>
+                      <span>{formatCountdown(mediaDuration || currentTrack.duration_s)}</span>
+                    </div>
+                  </div>
+
+                  {/* Transport controls */}
+                  <div className="flex items-center justify-center gap-4">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMediaIndex((idx) => (idx - 1 + mediaTracks.length) % mediaTracks.length);
+                        setMediaElapsed(0);
+                        setMediaPlaying(true);
+                      }}
+                      aria-label="Previous track"
+                      className="inline-flex h-12 w-12 items-center justify-center rounded-full border border-white/12 bg-white/[0.05] text-slate-100 transition-colors hover:bg-white/[0.12]"
+                    >
+                      <SkipBack className="h-5 w-5" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMediaPlaying((p) => !p)}
+                      aria-label={mediaPlaying ? 'Pause music' : 'Play music'}
+                      className="inline-flex h-16 w-16 items-center justify-center rounded-full bg-sky-300/90 text-slate-950 transition-transform hover:scale-105 hover:bg-sky-200 active:scale-95"
+                    >
+                      {mediaPlaying ? (
+                        <Pause className="h-7 w-7 fill-current" aria-hidden="true" />
+                      ) : (
+                        <Play className="ml-0.5 h-7 w-7 fill-current" aria-hidden="true" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMediaIndex((idx) => (idx + 1) % mediaTracks.length);
+                        setMediaElapsed(0);
+                        setMediaPlaying(true);
+                      }}
+                      aria-label="Next track"
+                      className="inline-flex h-12 w-12 items-center justify-center rounded-full border border-white/12 bg-white/[0.05] text-slate-100 transition-colors hover:bg-white/[0.12]"
+                    >
+                      <SkipForward className="h-5 w-5" aria-hidden="true" />
+                    </button>
+                  </div>
+
+                  {/* Volume + Track chips */}
+                  <div className="flex items-center gap-3 pt-1">
+                    <Volume2 className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={mediaVolume}
+                      onChange={(e) => setMediaVolume(parseFloat(e.target.value))}
+                      aria-label="Music volume"
+                      className="h-1.5 flex-1 cursor-pointer accent-sky-300"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 border-t border-white/10 pt-3">
+                    {mediaTracks.map((t, idx) => {
+                      const isCurrent = t.id === currentTrack.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => {
+                            setMediaIndex(idx);
+                            setMediaElapsed(0);
+                            setMediaPlaying(true);
+                          }}
+                          className={`rounded-xl border px-3 py-2 text-left text-sm transition-colors ${
+                            isCurrent
+                              ? 'border-sky-300/45 bg-sky-400/15 text-sky-100'
+                              : 'border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.08]'
+                          }`}
+                        >
+                          <div className="font-medium leading-tight">{t.title}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Rich Weather Card */}
+              {weatherCard && (
+                <div className="space-y-5">
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="flex items-center gap-3.5">
+                      <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-sky-400/15 ring-1 ring-sky-300/25">
+                        <CloudSun className="h-8 w-8 text-sky-200" aria-hidden="true" />
+                      </div>
+                      <div>
+                        <h2 className="font-display text-2xl font-semibold text-slate-50">
+                          {weatherCard.location}
+                        </h2>
+                        <div className="text-sm text-slate-300/75">Current local forecast</div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setDismissedSceneKey(sceneKey)}
+                      aria-label="Close weather card"
+                      className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] text-slate-300 transition-colors hover:bg-white/[0.1] hover:text-white"
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-baseline gap-6">
+                    {weatherCard.temperature_f != null && (
+                      <div className="font-display text-6xl font-semibold tracking-tight text-white tabular-nums">
+                        {Math.round(weatherCard.temperature_f)}°
+                      </div>
+                    )}
+                    <div className="space-y-1 text-sm text-slate-300/90 sm:text-base">
+                      {weatherCard.high_f != null && weatherCard.low_f != null && (
+                        <div>
+                          High {Math.round(weatherCard.high_f)}° · Low {Math.round(weatherCard.low_f)}°
+                        </div>
+                      )}
+                      {weatherCard.feels_like_f != null && (
+                        <div className="text-slate-400">
+                          Feels like {Math.round(weatherCard.feels_like_f)}°
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {weatherCard.spoken_summary && (
+                    <p className="text-base leading-relaxed text-slate-200/90">
+                      {weatherCard.spoken_summary}
+                    </p>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-3 border-t border-white/10 pt-4 text-sm text-slate-300">
+                    {weatherCard.wind_mph != null && (
+                      <div className="flex items-center gap-2">
+                        <Wind className="h-4 w-4 text-sky-300/80" aria-hidden="true" />
+                        <span>Wind {Math.round(weatherCard.wind_mph)} mph</span>
+                      </div>
+                    )}
+                    {weatherCard.precip_chance_pct != null && (
+                      <div className="flex items-center gap-2">
+                        <Droplets className="h-4 w-4 text-sky-300/80" aria-hidden="true" />
+                        <span>Rain chance {Math.round(weatherCard.precip_chance_pct)}%</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Curated Calm Video Player Card */}
+              {videoPayload && activeVideo && (
+                <div className="space-y-4">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <h2 className="font-display text-2xl font-semibold text-slate-50">
+                        {activeVideo.title}
+                      </h2>
+                      <div className="text-sm text-slate-300/75">
+                        {activeVideo.description || activeVideo.duration}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setDismissedSceneKey(sceneKey)}
+                      aria-label="Close video player"
+                      className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] text-slate-300 transition-colors hover:bg-white/[0.1] hover:text-white"
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  </div>
+
+                  {activeVideo.local_url ? (
+                    <div className="aspect-video w-full overflow-hidden rounded-2xl border border-white/10 bg-slate-950">
+                      <video
+                        key={activeVideo.local_url}
+                        src={activeVideo.local_url}
+                        controls
+                        autoPlay
+                        playsInline
+                        className="h-full w-full bg-slate-950"
+                      />
+                    </div>
+                  ) : activeVideo.embed_url ? (
+                    <div className="aspect-video w-full overflow-hidden rounded-2xl border border-white/10 bg-slate-950">
+                      <iframe
+                        src={activeVideo.embed_url}
+                        title={activeVideo.title}
+                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                        allowFullScreen
+                        className="h-full w-full"
+                      />
+                    </div>
+                  ) : null}
+
+                  {activeVideo.watch_url && !activeVideo.local_url && (
+                    <a
+                      href={activeVideo.watch_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-300 hover:text-sky-200"
+                    >
+                      Open in new window
+                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    </a>
+                  )}
+
+                  {videoPayload.items.length > 1 && (
+                    <div className="grid grid-cols-1 gap-2 border-t border-white/10 pt-3 sm:grid-cols-2">
+                      {videoPayload.items.map((item) => {
+                        const selected = item.id === activeVideo.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => setSelectedVideoId(item.id)}
+                            className={`rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
+                              selected
+                                ? 'border-sky-300/45 bg-sky-400/15 text-sky-100'
+                                : 'border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.08]'
+                            }`}
+                          >
+                            <div className="text-sm font-medium leading-tight">{item.title}</div>
+                            {(item.duration || item.creator || item.source) && (
+                              <div className="mt-0.5 text-xs text-slate-400">
+                                {[item.duration, item.creator || item.source].filter(Boolean).join(' · ')}
+                              </div>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Image Gallery / Brave Image Search Card */}
+              {imagesPayload && imagesPayload.items?.length > 0 && (
+                <div className="space-y-4">
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="space-y-1">
+                      {imagesPayload.source && (
+                        <div className="text-xs text-sky-200/75">{imagesPayload.source}</div>
+                      )}
+                      <h2 className="font-display text-[clamp(1.3rem,2.4vw,1.8rem)] font-semibold leading-snug text-slate-50">
+                        {imagesPayload.query || 'Pictures'}
+                      </h2>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setDismissedSceneKey(sceneKey)}
+                      aria-label="Close photos"
+                      className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] text-slate-300 transition-colors hover:bg-white/[0.1] hover:text-white"
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  </div>
+
+                  <div
+                    className={`grid gap-3 ${
+                      imagesPayload.items.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
+                    }`}
                   >
-                    <X className="h-4 w-4" aria-hidden="true" />
-                    Dismiss timer
-                  </button>
+                    {imagesPayload.items.map((img) => (
+                      <button
+                        key={img.id}
+                        type="button"
+                        onClick={() => setLightboxImage(img)}
+                        className="group overflow-hidden rounded-2xl border border-white/10 bg-slate-950/60 text-left transition-colors hover:border-sky-300/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-300/80"
+                      >
+                        <div className={imagesPayload.items.length === 1 ? 'aspect-[4/3]' : 'aspect-square'}>
+                          <img
+                            src={img.image_url}
+                            alt={img.title}
+                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                          />
+                        </div>
+                        {(img.title || img.caption || img.source) && (
+                          <div className="space-y-0.5 px-3 py-2">
+                            <div className="truncate text-sm font-medium text-slate-100">
+                              {img.title}
+                            </div>
+                            {(img.caption || img.source) && (
+                              <div className="truncate text-xs text-slate-400">
+                                {img.caption || img.source}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
 
@@ -733,6 +1358,10 @@ export function TabletScreen({
                   const active =
                     preset.scene === 'choices' ||
                     preset.scene === 'timer' ||
+                    preset.scene === 'media' ||
+                    preset.scene === 'weather' ||
+                    preset.scene === 'video' ||
+                    preset.scene === 'images' ||
                     preset.scene === 'search_results'
                       ? scene === preset.scene &&
                         (preset.scenePayload?.prompt ?? '') === (payload.prompt ?? '')
@@ -795,6 +1424,56 @@ export function TabletScreen({
             <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
             {previewOpen ? 'Hide preview' : 'Preview'}
           </button>
+        </div>
+      )}
+      {/* Fullscreen photo lightbox */}
+      {lightboxImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightboxImage.title}
+          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 p-5 backdrop-blur-md"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative flex max-h-[90vh] max-w-4xl flex-col items-center gap-3"
+          >
+            <button
+              type="button"
+              onClick={() => setLightboxImage(null)}
+              aria-label="Close enlarged photo"
+              className="absolute -top-2 -right-2 inline-flex h-10 w-10 items-center justify-center rounded-full border border-white/20 bg-slate-900/90 text-slate-100 hover:bg-slate-800"
+            >
+              <X className="h-5 w-5" aria-hidden="true" />
+            </button>
+            <img
+              src={lightboxImage.full_url || lightboxImage.image_url}
+              alt={lightboxImage.title}
+              className="max-h-[76vh] w-auto max-w-full rounded-2xl border border-white/15 object-contain"
+            />
+            <div className="text-center">
+              <div className="font-display text-xl font-semibold text-white">
+                {lightboxImage.title}
+              </div>
+              {(lightboxImage.caption || lightboxImage.source) && (
+                <div className="mt-0.5 text-sm text-slate-300">
+                  {lightboxImage.caption || lightboxImage.source}
+                </div>
+              )}
+              {lightboxImage.page_url && (
+                <a
+                  href={lightboxImage.page_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-1.5 inline-flex items-center gap-1 text-xs font-medium text-sky-300 hover:text-sky-200"
+                >
+                  Open source page
+                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>

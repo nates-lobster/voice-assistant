@@ -17,7 +17,7 @@ from typing import Any
 
 from care_assistant.core.events import TranscriptTurn, utc_now_iso
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -186,6 +186,40 @@ CREATE TABLE IF NOT EXISTS sync_state (
     last_pulled_cursor TEXT NOT NULL DEFAULT '',
     last_synced_at TEXT
 );
+
+CREATE TABLE IF NOT EXISTS gallery_items (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '',
+    mime_type TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    stored_name TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_gallery_items_kind
+    ON gallery_items(kind, created_at);
+
+CREATE TABLE IF NOT EXISTS caregiver_review_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT REFERENCES sessions(session_id) ON DELETE SET NULL,
+    kind TEXT NOT NULL,
+    urgency TEXT NOT NULL DEFAULT 'medium',
+    title TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    suggested_action TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'post_session',
+    status TEXT NOT NULL DEFAULT 'pending',
+    caregiver_note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    reviewed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_caregiver_review_items_status
+    ON caregiver_review_items(status, urgency, id);
 """
 
 
@@ -1349,5 +1383,335 @@ class SQLiteMemoryStore:
                 )
                 counts["schedule_rules"] += 1
         return counts
+
+    # --- Caregiver gallery (local pictures, videos, and music uploaded for direct playback) ---
+
+    def add_gallery_item(
+        self,
+        *,
+        item_id: str,
+        kind: str,
+        title: str,
+        description: str = "",
+        tags: str = "",
+        mime_type: str,
+        file_name: str,
+        stored_name: str,
+        size_bytes: int,
+    ) -> dict[str, Any]:
+        clean_kind = kind.strip().lower()
+        if clean_kind not in {"image", "video", "music"}:
+            raise ValueError(f"Invalid gallery kind: {kind!r} (expected image, video, or music).")
+        clean_title = title.strip() or Path(file_name).stem or "Untitled"
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO gallery_items (
+                    id, kind, title, description, tags, mime_type,
+                    file_name, stored_name, size_bytes, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item_id.strip(),
+                    clean_kind,
+                    clean_title,
+                    description.strip(),
+                    tags.strip(),
+                    mime_type.strip() or "application/octet-stream",
+                    file_name.strip(),
+                    stored_name.strip(),
+                    max(0, int(size_bytes)),
+                    now,
+                ),
+            )
+        return {
+            "id": item_id.strip(),
+            "kind": clean_kind,
+            "title": clean_title,
+            "description": description.strip(),
+            "tags": tags.strip(),
+            "mime_type": mime_type.strip() or "application/octet-stream",
+            "file_name": file_name.strip(),
+            "stored_name": stored_name.strip(),
+            "size_bytes": max(0, int(size_bytes)),
+            "created_at": now,
+            "media_url": f"/api/gallery/{item_id.strip()}/media",
+        }
+
+    def get_gallery_item(self, item_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, kind, title, description, tags, mime_type,
+                       file_name, stored_name, size_bytes, created_at
+                FROM gallery_items
+                WHERE id = ?
+                """,
+                (item_id.strip(),),
+            ).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["media_url"] = f"/api/gallery/{d['id']}/media"
+        return d
+
+    def list_gallery_items(
+        self,
+        *,
+        kind: str | None = None,
+        query: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if kind is not None and kind.strip():
+            clauses.append("kind = ?")
+            params.append(kind.strip().lower())
+        if query is not None and query.strip():
+            pattern = f"%{query.strip().lower()}%"
+            clauses.append(
+                "(LOWER(title) LIKE ? OR LOWER(description) LIKE ? OR LOWER(tags) LIKE ? OR LOWER(file_name) LIKE ?)"
+            )
+            params.extend([pattern, pattern, pattern, pattern])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT id, kind, title, description, tags, mime_type,
+                       file_name, stored_name, size_bytes, created_at
+                FROM gallery_items
+                {where_sql}
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            d = dict(row)
+            d["media_url"] = f"/api/gallery/{d['id']}/media"
+            items.append(d)
+        return items
+
+    def delete_gallery_item(self, item_id: str) -> dict[str, Any] | None:
+        item = self.get_gallery_item(item_id)
+        if item is None:
+            return None
+        with self._connect() as conn:
+            conn.execute("DELETE FROM gallery_items WHERE id = ?", (item_id.strip(),))
+        return item
+
+    # --- Prioritized caregiver review prompts / cards (urgent first) ---
+
+    def add_review_item(
+        self,
+        *,
+        session_id: str | None,
+        kind: str,
+        urgency: str = "medium",
+        title: str,
+        detail: str,
+        suggested_action: str = "",
+        source: str = "post_session",
+    ) -> int:
+        clean_kind = kind.strip().lower() or "follow_up"
+        if clean_kind not in {"concern", "fact_review", "follow_up", "wellness_note"}:
+            clean_kind = "follow_up"
+        clean_urgency = urgency.strip().lower() or "medium"
+        if clean_urgency not in {"urgent", "high", "medium", "low"}:
+            clean_urgency = "medium"
+        clean_title = title.strip()
+        clean_detail = detail.strip()
+        if not clean_title or not clean_detail:
+            raise ValueError("title and detail must be non-empty.")
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO caregiver_review_items (
+                    session_id, kind, urgency, title, detail,
+                    suggested_action, source, status, caregiver_note,
+                    created_at, reviewed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, NULL)
+                """,
+                (
+                    session_id,
+                    clean_kind,
+                    clean_urgency,
+                    clean_title,
+                    clean_detail,
+                    suggested_action.strip(),
+                    source.strip() or "post_session",
+                    utc_now_iso(),
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_review_items(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        where_sql = ""
+        params: list[Any] = []
+        if status is not None and status.strip():
+            where_sql = "WHERE status = ?"
+            params.append(status.strip().lower())
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT id, session_id, kind, urgency, title, detail,
+                       suggested_action, source, status, caregiver_note,
+                       created_at, reviewed_at
+                FROM caregiver_review_items
+                {where_sql}
+                ORDER BY
+                    CASE urgency
+                        WHEN 'urgent' THEN 0
+                        WHEN 'high' THEN 1
+                        WHEN 'medium' THEN 2
+                        WHEN 'low' THEN 3
+                        ELSE 4
+                    END ASC,
+                    id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    @staticmethod
+    def _clean_review_detail(detail: str) -> str:
+        text = detail.strip()
+        for prefix in ('Speaker said: "', 'Speaker mentioned: "', 'Companion noted: "'):
+            if text.startswith(prefix) and text.endswith('"') and len(text) > len(prefix) + 1:
+                return text[len(prefix) : -1].strip()
+        return text
+
+    @staticmethod
+    def _slug_review_key(title: str, item_id: int) -> str:
+        import re as _re
+
+        slug = _re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_")[:36]
+        return f"{slug or 'reviewed_note'}_{int(item_id)}"
+
+    def review_item_action(
+        self,
+        item_id: int,
+        status: str,
+        *,
+        caregiver_note: str = "",
+        fact_key: str = "",
+        fact_value: str = "",
+        category: str = "personal",
+    ) -> dict[str, Any]:
+        clean_status = status.strip().lower()
+        allowed = {
+            "pending",
+            "acknowledged",
+            "resolved",
+            "dismissed",
+            "verified",
+            "contextualized",
+            "rejected",
+        }
+        if clean_status not in allowed:
+            raise ValueError(
+                f"Invalid review item status: {status!r} "
+                f"(expected one of {', '.join(sorted(allowed))})."
+            )
+        now = utc_now_iso()
+        clean_note = caregiver_note.strip()
+        promoted = False
+        candidate_id: int | None = None
+
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, session_id, kind, title, detail
+                FROM caregiver_review_items
+                WHERE id = ?
+                """,
+                (int(item_id),),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Review item {item_id} not found.")
+
+            conn.execute(
+                """
+                UPDATE caregiver_review_items
+                SET status = ?, caregiver_note = ?, reviewed_at = ?
+                WHERE id = ?
+                """,
+                (clean_status, clean_note, now, int(item_id)),
+            )
+
+            cleaned_detail = self._clean_review_detail(str(row["detail"] or ""))
+            resolved_key = fact_key.strip() or self._slug_review_key(
+                str(row["title"] or ""), int(item_id)
+            )
+            resolved_category = category.strip() or (
+                "personal" if str(row["kind"]) == "fact_review" else "caregiver_guidance"
+            )
+
+            if clean_status == "verified":
+                resolved_val = fact_value.strip() or cleaned_detail or str(row["title"] or "")
+                if clean_note and not fact_value.strip() and clean_note.lower() not in resolved_val.lower():
+                    resolved_val = f"{resolved_val} ({clean_note})"
+                conn.execute(
+                    """
+                    INSERT INTO patient_facts (fact_key, category, fact_value, source, updated_at)
+                    VALUES (?, ?, ?, 'caregiver_verified', ?)
+                    ON CONFLICT(fact_key) DO UPDATE SET
+                        category = excluded.category,
+                        fact_value = excluded.fact_value,
+                        source = excluded.source,
+                        updated_at = excluded.updated_at
+                    """,
+                    (resolved_key, resolved_category, resolved_val, now),
+                )
+                promoted = True
+
+            elif clean_status == "contextualized":
+                proposed_val = fact_value.strip() or cleaned_detail or str(row["title"] or "")
+                cand_category = (
+                    "unverified_belief"
+                    if str(row["kind"]) == "fact_review"
+                    else "caregiver_guidance"
+                )
+                cur = conn.execute(
+                    """
+                    INSERT INTO memory_candidates (
+                        session_id, proposed_key, category, proposed_value,
+                        confidence, speaker_context, status, caregiver_note,
+                        created_at, reviewed_at
+                    )
+                    VALUES (?, ?, ?, ?, 'needs_context', ?, 'contextualized', ?, ?, ?)
+                    """,
+                    (
+                        row["session_id"],
+                        resolved_key,
+                        cand_category,
+                        proposed_val,
+                        str(row["detail"] or ""),
+                        clean_note,
+                        now,
+                        now,
+                    ),
+                )
+                candidate_id = int(cur.lastrowid or 0)
+
+        return {
+            "item_id": int(item_id),
+            "status": clean_status,
+            "promoted": promoted,
+            "candidate_id": candidate_id,
+        }
+
 
 

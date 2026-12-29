@@ -482,73 +482,79 @@ export function sampleStatePose(
   }
 
   if (state === 'processing') {
-    const tp = s(3.2);
-    p.scaleX = 1.03 + tp * 0.05;
-    p.scaleY = 0.97 - tp * 0.045;
-    p.flatBottom = 0.28;
-    p.eyeWL = 0.21;
-    p.eyeWR = 0.25;
+    const tp = s(3.8);
+    const wonder = Math.sin(t * 2.1);
+    p.scaleX = 1.04 + tp * 0.065;
+    p.scaleY = 0.96 - tp * 0.055;
+    p.flatBottom = 0.22;
+    p.leanX = wonder * 0.11;
+    p.eyeWL = 0.22;
+    p.eyeWR = 0.26;
     p.eyeHL = 0.24;
     p.eyeHR = 0.36;
-    p.eyeTiltL = 0.14;
-    p.eyeTiltR = -0.06;
-    p.mouthW = 0.13;
-    p.mouthH = 0.058;
+    p.eyeTiltL = 0.18;
+    p.eyeTiltR = -0.1;
+    p.faceY = -0.11 + s(2.4) * 0.025;
+    p.mouthW = 0.115 + Math.max(0, tp) * 0.02;
+    p.mouthH = 0.055 + Math.max(0, -tp) * 0.02;
     p.mouthFill = 0.85;
-    p.mouthX = s(1.1) * 0.08;
-    p.mouthTilt = -0.1;
-    p.wobbleAmp = 0.017;
-    p.wobbleFreq = 3.5;
+    p.mouthX = s(1.6) * 0.11;
+    p.mouthTilt = -0.14;
+    p.wobbleAmp = 0.02;
+    p.wobbleFreq = 4.2;
     p.thinkDotsAlpha = reducedMotion ? 0 : 1;
 
     if (v.id === 'side_scan') {
-      p.leanX = s(2.0) * 0.095;
-      p.eyeWL = 0.23;
-      p.eyeWR = 0.23;
-      p.eyeHL = 0.25;
-      p.eyeHR = 0.25;
+      p.leanX = s(2.5) * 0.125;
+      p.eyeWL = 0.24;
+      p.eyeWR = 0.24;
+      p.eyeHL = 0.26;
+      p.eyeHR = 0.26;
     } else if (v.id === 'idea_bounce') {
-      const pop = Math.max(0, c(3.6));
-      p.eyeWL = 0.26 + pop * 0.05;
-      p.eyeWR = 0.26 + pop * 0.05;
-      p.eyeHL = 0.28 + pop * 0.04;
-      p.eyeHR = 0.28 + pop * 0.04;
-      p.sparkAlpha = pop * 0.85;
+      const pop = Math.max(0, c(4.2));
+      p.eyeWL = 0.27 + pop * 0.055;
+      p.eyeWR = 0.27 + pop * 0.055;
+      p.eyeHL = 0.29 + pop * 0.045;
+      p.eyeHR = 0.29 + pop * 0.045;
+      p.sparkAlpha = pop * 0.9;
     }
     return p;
   }
 
   if (state === 'responding') {
-    const syllA = Math.max(0, Math.sin(t * 10.6));
-    const syllB = Math.max(0, Math.sin(t * 6.1 + 1.1));
-    const env = 0.48 + 0.52 * Math.sin(t * 2.6);
-    const talk = reducedMotion ? 0.55 : Math.min(1, (syllA * 0.7 + syllB * 0.52) * env);
+    // Multi-harmonic syllable envelope gives clear open/round/closed speech articulation.
+    const syllA = Math.max(0, Math.sin(t * 11.4));
+    const syllB = Math.max(0, Math.sin(t * 6.8 + 1.1));
+    const pauseGate = Math.max(0, Math.min(1, 0.58 + 0.55 * Math.sin(t * 2.4)));
+    const talk = reducedMotion ? 0.55 : Math.min(1, (syllA * 0.72 + syllB * 0.52) * pauseGate);
+    const vowelRound = reducedMotion ? 0 : Math.sin(t * 4.5);
 
-    p.scaleX = 0.96 - talk * 0.045;
-    p.scaleY = 1.04 + talk * 0.07;
-    p.flatBottom = 0.16;
-    p.leanX = s(2.3) * 0.06;
-    p.eyeWL = 0.22 + (1 - talk) * 0.04;
-    p.eyeWR = 0.22 + (1 - talk) * 0.04;
-    p.eyeHL = 0.32 - talk * 0.05;
-    p.eyeHR = 0.32 - talk * 0.05;
-    p.mouthW = 0.18 + talk * 0.15;
-    p.mouthH = 0.06 + talk * 0.16;
-    p.mouthFill = 1;
-    p.mouthCurve = 0.35;
-    p.mouthY = 0.28;
-    p.wobbleAmp = 0.016;
-    p.wobbleFreq = 7.4;
+    p.scaleX = 0.95 - talk * 0.065;
+    p.scaleY = 1.05 + talk * 0.095;
+    p.flatBottom = 0.13;
+    p.leanX = s(2.6) * 0.085;
+    p.faceY = -0.08 - talk * 0.03;
+    p.eyeWL = 0.21 + (1 - talk) * 0.035;
+    p.eyeWR = 0.21 + (1 - talk) * 0.035;
+    p.eyeHL = 0.34 - talk * 0.04;
+    p.eyeHR = 0.34 - talk * 0.04;
+    p.mouthW = 0.16 + talk * 0.22 - Math.max(0, vowelRound) * 0.06;
+    p.mouthH = 0.045 + talk * 0.24;
+    p.mouthFill = Math.max(0.25, Math.min(1, talk * 1.45));
+    p.mouthCurve = 0.4;
+    p.mouthY = 0.29 + talk * 0.025;
+    p.wobbleAmp = 0.019;
+    p.wobbleFreq = 8.0;
 
     if (v.id === 'warm_story') {
-      p.eyeCurveL = -0.2;
-      p.eyeCurveR = -0.2;
-      p.leanX = s(1.6) * 0.075;
+      p.eyeCurveL = -0.22;
+      p.eyeCurveR = -0.22;
+      p.leanX = s(1.9) * 0.095;
     } else if (v.id === 'excited_hop') {
-      p.eyeWL = 0.29;
-      p.eyeWR = 0.29;
-      p.eyeHL = 0.3;
-      p.eyeHR = 0.3;
+      p.eyeWL = 0.28;
+      p.eyeWR = 0.28;
+      p.eyeHL = 0.31;
+      p.eyeHR = 0.31;
       p.sparkAlpha = reducedMotion ? 0 : 0.45 + talk * 0.45;
     }
     return p;

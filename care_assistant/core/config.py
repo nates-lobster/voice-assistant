@@ -109,6 +109,7 @@ class Settings:
     web_host: str = "127.0.0.1"
     web_port: int = 8765
     web_static_dir: Path = Path("dist")
+    brave_api_key: str = ""
     sync_server_url: str = ""
     sync_device_id: str = ""
     sync_device_token: str = ""
@@ -240,6 +241,7 @@ class Settings:
             "gemini_live_voice": self.gemini_live_voice or "(default)",
             "voice_pipeline_mode": self.voice_pipeline_mode,
             "groq_api_key_configured": self.groq_api_key.strip() not in _PLACEHOLDER_KEYS,
+            "brave_api_key_configured": self.brave_api_key.strip() not in _PLACEHOLDER_KEYS,
             "stt_provider": self.stt_provider or "(unset)",
             "stt_model": self.stt_model or "(provider default)",
             "cascade_llm_provider": self.cascade_llm_provider or "(unset)",
@@ -752,6 +754,7 @@ def load_settings(
         web_host=source.get("WEB_HOST", "").strip() or "127.0.0.1",
         web_port=web_port,
         web_static_dir=Path(source.get("WEB_STATIC_DIR", "").strip() or "dist"),
+        brave_api_key=source.get("BRAVE_API_KEY", "").strip(),
         sync_server_url=sync_server_url,
         sync_device_id=sync_device_id,
         sync_device_token=sync_device_token,

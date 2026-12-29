@@ -19,7 +19,7 @@ interface MemoryReviewViewProps {
 const FILTER_TABS: Array<{ id: StatusFilter; label: string }> = [
   { id: 'pending', label: 'Pending' },
   { id: 'contextualized', label: 'Context Added' },
-  { id: 'approved', label: 'Approved' },
+  { id: 'approved', label: 'Verified' },
   { id: 'rejected', label: 'Rejected' },
   { id: 'all', label: 'All' },
 ];
@@ -55,10 +55,10 @@ export function MemoryReviewView({
       await onReview(item.id, decision, note, promote);
       setFeedback(
         decision === 'approved' && promote
-          ? `Approved and promoted "${item.proposed_key}" into verified profile facts.`
+          ? `Verified "${item.proposed_key}" and saved to profile facts.`
           : decision === 'contextualized'
-          ? `Saved empathetic caregiver context for "${item.proposed_key}" (kept out of verified facts).`
-          : `Marked "${item.proposed_key}" as ${decision}.`
+          ? `Saved companion guidance for "${item.proposed_key}" (kept out of verified facts).`
+          : `Rejected "${item.proposed_key}" (marked misheard or irrelevant).`
       );
     } finally {
       setBusyId(null);
@@ -174,7 +174,7 @@ export function MemoryReviewView({
                       type="text"
                       value={draftNote}
                       onChange={(e) => setNotes((prev) => ({ ...prev, [item.id]: e.target.value }))}
-                      placeholder="e.g. Validate warmly without correcting abruptly, or note who confirmed this preference"
+                      placeholder="e.g. Hallucination — sees visitors sometimes; validate calmly without refuting, then redirect"
                       className="mt-1.5 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none focus:ring-1 focus:ring-teal-600"
                     />
                   </label>
@@ -186,7 +186,7 @@ export function MemoryReviewView({
                       onClick={() => void handleAction(item, 'approved', true)}
                       className="rounded-md bg-teal-700 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-teal-800 disabled:opacity-50 whitespace-nowrap shrink-0"
                     >
-                      Approve & Promote
+                      Verify (True)
                     </button>
                     <button
                       type="button"
@@ -194,7 +194,7 @@ export function MemoryReviewView({
                       onClick={() => void handleAction(item, 'contextualized', false)}
                       className="rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
                     >
-                      Save Context Note
+                      Add Context
                     </button>
                     <button
                       type="button"
