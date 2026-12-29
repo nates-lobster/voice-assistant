@@ -650,3 +650,29 @@
   - None (all unit tests pass).
 - **Recommended next step:**
   - Use `VOICE_PIPELINE_MODE=unified` or `VOICE_PIPELINE_MODE=segmented` in local `.env` and install `uv sync --extra segmented-groq` for the Groq + Silero + Piper stack.
+
+---
+
+### 2026-12-28T21:00-08:00 — Agent B (Architect) — Completed 6-pillar Memory Assistant v7 upgrade & CVLT frontend alignment
+- **Branch:** `main` (current workspace)
+- **Files touched:**
+  - `.env.example`, `care_assistant/core/config.py`, `care_assistant/core/prompts.py`, `prompts/tier_coach.md`, `prompts/tier_helper.md`, `prompts/tier_caretaker.md`
+  - `care_assistant/memory/sqlite_store.py` (Schema v7: `app_settings`, `scheduled_checkins`, `care_checklists`, dynamic columns on `caregiver_review_items`)
+  - `care_assistant/analysis/post_session.py`, `care_assistant/assessments/cvlt_scorer.py`, `assessments/cvlt_style_v1.json`, `care_assistant/assessments/analyzer.py`, `care_assistant/assessments/tools.py`
+  - `care_assistant/scheduler/adaptive.py`, `care_assistant/tools/home_commands.py`, `care_assistant/voice/pipecat_gemini.py`, `care_assistant/voice/pipecat_cascaded.py`, `care_assistant/display/web.py`, `care_assistant/core/orchestrator.py`, `care_assistant/web/server.py`, `care_assistant/core/entrypoint.py`
+  - `index.html`, `src/types.ts`, `src/lib/api.ts`, `src/lib/previewData.ts`, `src/App.tsx`, `src/components/OverviewView.tsx`, `src/components/PersonalizationView.tsx`, `src/components/MemoryReviewView.tsx`, `src/components/CalendarView.tsx`, `src/components/CoachGamesPanel.tsx`, `src/components/AssessmentsView.tsx`, `src/components/TabletScreen.tsx`
+  - `tests/test_v7_features.py`, `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Grouped all provider API keys at the top of `.env.example` with `${VAR}` expansion and `CARE_TIER` + `TTS_PROVIDER=polly` support in `config.py`.
+  - Upgraded the caregiver dashboard to **Memory Assistant** with dynamic review containers (`fact_candidate`, `event_claim` without Reject, `observation_concern` with custom options + follow-up question), categorized **Personalization** tabs, and a **Calendar & Check-Ins** manager with 14-day frequency tracking, routine auto-adjustment, and live-context question/instruction injection.
+  - Added a distraction-free **Live Transcript Only** tablet view + manual **`Continue`** button (`assessment_continue`) gating CVLT recall turns cleanly, and aligned `AssessmentsView.tsx` + `previewData.ts` with canonical `cvlt_scorer.py` metrics (`trials_1_5_total`, `list_b_interference_count`, `long_delay_retention_pct`, `primacy_total`/`middle_total`/`recency_total`, and array `phase_breakdown`).
+  - Added **Coach**, **Helper**, and **Caretaker** selectable product tiers backed by SQLite `app_settings`, tier prompts, Coach brain games (`Number Span` & `N-Back` saved to `assessment_scores`), and Helper interactive checklists (`show_checklist`).
+- **Interface / `.env` / SQLite schema changes:**
+  - SQLite `SCHEMA_VERSION = 7` (`app_settings`, `scheduled_checkins`, `care_checklists`, and `item_type`/`follow_up_question`/`custom_options_json`/`caregiver_response_label` on `caregiver_review_items`).
+  - Added `.env` keys: `CARE_TIER`, centralized provider secrets (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, `ASSEMBLYAI_API_KEY`, `CARTESIA_API_KEY`, `ELEVENLABS_API_KEY`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`).
+  - Added API routes: `GET/POST /api/settings/tier`, `GET /api/calendar`, `POST /api/checkins`, `POST /api/checkins/<id>/update`, `DELETE /api/checkins/<id>`, `POST /api/calendar/auto-adjust`, `GET/POST /api/checklists`, `POST /api/checklists/<id>/toggle`, `DELETE /api/checklists/<id>`, `POST /api/games/score`.
+- **Errors / blockers / open questions:**
+  - Verified offline with `python3 -m unittest discover -s tests`, `python3 -m compileall`, `compile_applet`, and `lint_applet`. Live microphone/speaker hardware, third-party LLM/STT/TTS calls, and browser preview on tablet/desktop remain to be verified manually.
+- **Recommended next step:**
+  - Run `uv run pytest && uv run ruff check .` and preview the Memory Assistant dashboard + Tablet Screen (`npm run build && uv run care-assistant --dry-run`) on target hardware.
+

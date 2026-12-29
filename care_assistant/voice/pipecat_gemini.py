@@ -220,6 +220,30 @@ class PipecatGeminiLiveAdapter:
             await self._tracker.set_state(SessionState.LISTENING, "Audio resumed — listening.")
         logger.info("Voice session %s paused=%s", self._session_id, paused)
 
+    def set_assessment_hold(self, enabled: bool) -> None:
+        """Best-effort assessment pause flag (cascaded mode uses a full pipeline gate)."""
+        self._assessment_hold = bool(enabled)
+
+    async def release_assessment_turn(
+        self,
+        prompt_text: str = "I am finished with my answer. Please continue.",
+    ) -> None:
+        """Release any assessment hold and nudge Gemini Live if active."""
+        self._assessment_hold = False
+        task = self._task
+        if task is None:
+            return
+        try:
+            from pipecat.frames import frames as frames_mod
+
+            llm_ctx_frame = getattr(frames_mod, "LLMMessagesAppendFrame", None)
+            if llm_ctx_frame is not None:
+                await task.queue_frames(
+                    [llm_ctx_frame(messages=[{"role": "user", "content": prompt_text}], run_llm=True)]
+                )
+        except Exception:
+            logger.debug("Gemini Live manual assessment continue nudge skipped", exc_info=True)
+
     async def speak_timed_sequence(
         self,
         words: Sequence[str],

@@ -30,7 +30,13 @@ ClientActionCallback = Callable[[dict[str, Any]], Awaitable[None]]
 class WebBridgeState:
     """Thread-safe live snapshot and SSE fan-out hub for `LocalWebBridgeServer`."""
 
-    def __init__(self, *, app_name: str = "care-assistant", max_turns: int = 40) -> None:
+    def __init__(
+        self,
+        *,
+        app_name: str = "care-assistant",
+        max_turns: int = 40,
+        care_tier: str = "caretaker",
+    ) -> None:
         self.app_name = app_name
         self._lock = threading.Lock()
         self._state: SessionState = SessionState.IDLE
@@ -40,6 +46,8 @@ class WebBridgeState:
         self._scene: str = "idle"
         self._scene_payload: dict[str, Any] = {}
         self._visual_prompt: dict[str, Any] | None = None
+        clean_tier = care_tier.strip().lower()
+        self._care_tier: str = clean_tier if clean_tier in {"coach", "helper", "caretaker"} else "caretaker"
         self._recent_turns: deque[dict[str, Any]] = deque(maxlen=max(1, max_turns))
         self._updated_at: str = utc_now_iso()
         self._subscribers: set[queue.Queue[str]] = set()
@@ -66,6 +74,7 @@ class WebBridgeState:
         with self._lock:
             return {
                 "app_name": self.app_name,
+                "care_tier": self._care_tier,
                 "state": self._state.value,
                 "message": self._message,
                 "session_id": self._session_id,
@@ -180,6 +189,22 @@ class WebBridgeState:
                 },
             )
 
+    def set_care_tier(self, care_tier: str) -> None:
+        clean_tier = care_tier.strip().lower()
+        if clean_tier not in {"coach", "helper", "caretaker"}:
+            return
+        with self._lock:
+            self._care_tier = clean_tier
+            self._updated_at = utc_now_iso()
+            self._emit_locked(
+                "data_updated",
+                {
+                    "scope": "settings",
+                    "care_tier": self._care_tier,
+                    "updated_at": self._updated_at,
+                },
+            )
+
     def notify_data_updated(self, scope: str = "all") -> None:
         with self._lock:
             self._updated_at = utc_now_iso()
@@ -205,6 +230,8 @@ _RESERVED_SCENES = frozenset(
         "web_card",
         "search_results",
         "assessment_neutral",
+        "checklist",
+        "brain_game",
         "incoming_call",
         "in_call",
     }

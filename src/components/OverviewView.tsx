@@ -1,6 +1,22 @@
 import { useState } from 'react';
-import { AlertTriangle, ArrowRight, CheckCircle2, Info, MessageSquareWarning } from 'lucide-react';
-import type { MemoryCandidate, OverviewPayload, ReviewItem, SessionRecord, ViewId } from '../types';
+import {
+  AlertTriangle,
+  ArrowRight,
+  CalendarClock,
+  CheckCircle2,
+  Info,
+  ListChecks,
+  MessageSquareWarning,
+} from 'lucide-react';
+import type {
+  CareTier,
+  MemoryCandidate,
+  OverviewPayload,
+  ReviewCustomOption,
+  ReviewItem,
+  SessionRecord,
+  ViewId,
+} from '../types';
 import { formatDateTime, formatDuration, humanizeKey, stateLabel } from '../lib/format';
 
 export type ReviewItemOutcome =
@@ -13,11 +29,12 @@ export type ReviewItemOutcome =
 
 interface OverviewViewProps {
   overview: OverviewPayload;
+  careTier: CareTier;
   onNavigate: (view: ViewId, sessionId?: string) => void;
   onReviewItemAction?: (
     itemId: number,
     status: ReviewItemOutcome,
-    options?: { caregiver_note?: string; fact_value?: string }
+    options?: { caregiver_note?: string; fact_value?: string; selected_option_label?: string }
   ) => Promise<void>;
 }
 
@@ -26,6 +43,21 @@ const URGENCY_RANK: Record<string, number> = {
   high: 1,
   medium: 2,
   low: 3,
+};
+
+const TIER_SUMMARY_COPY: Record<CareTier, { label: string; detail: string }> = {
+  coach: {
+    label: 'Coach Mode',
+    detail: 'Casual buddy prompts plus Number Span & N-Back brain games on the tablet.',
+  },
+  helper: {
+    label: 'Helper Mode',
+    detail: 'Everyday organization, timers, music/video search, and interactive Leaving the House checklists.',
+  },
+  caretaker: {
+    label: 'Caretaker Mode',
+    detail: 'Full Memory Assistant alerts, Personalization guardrails, check-in scheduling, and simplified tablet UI.',
+  },
 };
 
 function urgencyStyles(urgency: string): { card: string; label: string; badge: string; icon: typeof AlertTriangle } {
@@ -61,7 +93,84 @@ function urgencyStyles(urgency: string): { card: string; label: string; badge: s
   };
 }
 
-export function OverviewView({ overview, onNavigate, onReviewItemAction }: OverviewViewProps) {
+function inferItemType(item: ReviewItem): 'fact_candidate' | 'event_claim' | 'observation_concern' | 'follow_up' {
+  if (
+    item.item_type === 'fact_candidate' ||
+    item.item_type === 'event_claim' ||
+    item.item_type === 'observation_concern' ||
+    item.item_type === 'follow_up'
+  ) {
+    return item.item_type;
+  }
+  if (item.kind === 'fact_review') {
+    return item.source === 'event_claim_review' ? 'event_claim' : 'fact_candidate';
+  }
+  if (item.kind === 'concern') return 'observation_concern';
+  return 'follow_up';
+}
+
+function itemTypeLabel(itemType: string): string {
+  switch (itemType) {
+    case 'event_claim':
+      return 'Event Claim';
+    case 'observation_concern':
+      return 'Observation / Concern';
+    case 'fact_candidate':
+      return 'Fact Candidate';
+    default:
+      return 'Follow-Up';
+  }
+}
+
+function resolveDefaultOptions(item: ReviewItem, itemType: string): ReviewCustomOption[] {
+  if (item.custom_options && item.custom_options.length > 0) {
+    return item.custom_options;
+  }
+  if (itemType === 'event_claim') {
+    return [
+      { id: 'event_true', label: 'Confirm Event Happened', action_status: 'verified', style: 'primary' },
+      {
+        id: 'event_hallucination',
+        label: 'Flag as Hallucination & Add Context',
+        action_status: 'contextualized',
+        style: 'amber',
+        prefill_note: 'Hallucination / false memory — validate gently without arguing, then redirect warmly.',
+      },
+    ];
+  }
+  if (itemType === 'fact_candidate') {
+    return [
+      { id: 'verify', label: 'Verify (True)', action_status: 'verified', style: 'primary' },
+      { id: 'context', label: 'Add Context', action_status: 'contextualized', style: 'amber' },
+      { id: 'reject', label: 'Reject', action_status: 'rejected', style: 'danger' },
+    ];
+  }
+  return [
+    { id: 'handled', label: 'Mark Handled', action_status: 'resolved', style: 'primary' },
+    { id: 'context', label: 'Add Context', action_status: 'contextualized', style: 'neutral' },
+    { id: 'dismiss', label: 'Dismiss', action_status: 'dismissed', style: 'neutral' },
+  ];
+}
+
+function optionButtonClass(style?: string): string {
+  switch (style) {
+    case 'primary':
+      return 'rounded-md bg-teal-700 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-teal-800 disabled:opacity-50 whitespace-nowrap shrink-0';
+    case 'amber':
+      return 'rounded-md border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-900 transition-colors hover:bg-amber-100 disabled:opacity-50 whitespace-nowrap shrink-0';
+    case 'danger':
+      return 'rounded-md px-2.5 py-1.5 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-50 disabled:opacity-50 whitespace-nowrap shrink-0';
+    default:
+      return 'rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0';
+  }
+}
+
+export function OverviewView({
+  overview,
+  careTier,
+  onNavigate,
+  onReviewItemAction,
+}: OverviewViewProps) {
   const [draftNotes, setDraftNotes] = useState<Record<number, string>>({});
   const [contextOpen, setContextOpen] = useState<Record<number, boolean>>({});
   const [noteErrors, setNoteErrors] = useState<Record<number, string>>({});
@@ -76,50 +185,53 @@ export function OverviewView({ overview, onNavigate, onReviewItemAction }: Overv
   const stats = [
     { label: 'Sessions logged', value: overview.counts.sessions },
     { label: 'Urgent / high alerts', value: overview.counts.urgent_review_items ?? urgentCount },
-    { label: 'Facts to review', value: overview.counts.pending_candidates },
-    { label: 'Gallery uploads', value: overview.counts.gallery_items ?? 0 },
+    { label: 'Personalization queue', value: overview.counts.pending_candidates },
+    { label: 'Scheduled check-ins due', value: overview.counts.due_checkins ?? overview.due_checkins?.length ?? 0 },
   ];
 
   const latest = overview.latest_summary;
   const pending: MemoryCandidate[] = overview.pending_candidates;
   const sessions: SessionRecord[] = overview.recent_sessions.slice(0, 6);
+  const dueCheckins = overview.due_checkins ?? [];
+  const tierInfo = TIER_SUMMARY_COPY[careTier] ?? TIER_SUMMARY_COPY.caretaker;
 
-  async function submitCardAction(item: ReviewItem, status: ReviewItemOutcome) {
+  async function submitDynamicOption(item: ReviewItem, option: ReviewCustomOption) {
     if (!onReviewItemAction) return;
-    const note = (draftNotes[item.id] ?? item.caregiver_note ?? '').trim();
+    const status = (option.action_status as ReviewItemOutcome) || 'acknowledged';
+    const currentNote = (draftNotes[item.id] ?? item.caregiver_note ?? '').trim();
 
-    if (status === 'contextualized') {
-      if (item.kind !== 'fact_review' && !contextOpen[item.id]) {
-        setContextOpen((prev) => ({ ...prev, [item.id]: true }));
-        setNoteErrors((prev) => ({ ...prev, [item.id]: '' }));
-        return;
-      }
-      if (!note) {
-        setContextOpen((prev) => ({ ...prev, [item.id]: true }));
-        setNoteErrors((prev) => ({
-          ...prev,
-          [item.id]:
-            'Add a short guidance note so the companion knows how to respond warmly without refuting.',
-        }));
-        return;
-      }
+    if (option.prefill_note && !currentNote && !contextOpen[item.id]) {
+      setDraftNotes((prev) => ({ ...prev, [item.id]: option.prefill_note ?? '' }));
+      setContextOpen((prev) => ({ ...prev, [item.id]: true }));
+      setNoteErrors((prev) => ({ ...prev, [item.id]: '' }));
+      return;
+    }
+
+    if (status === 'contextualized' && !currentNote && !option.label) {
+      setContextOpen((prev) => ({ ...prev, [item.id]: true }));
+      setNoteErrors((prev) => ({
+        ...prev,
+        [item.id]: 'Add a brief guidance note so the companion knows how to respond warmly.',
+      }));
+      return;
     }
 
     setBusyId(item.id);
     setFeedback('');
     setNoteErrors((prev) => ({ ...prev, [item.id]: '' }));
     try {
-      await onReviewItemAction(item.id, status, note ? { caregiver_note: note } : undefined);
+      await onReviewItemAction(item.id, status, {
+        caregiver_note: currentNote || option.prefill_note || '',
+        selected_option_label: option.label,
+      });
       if (status === 'verified') {
-        setFeedback(`Verified "${item.title}" and saved to profile facts.`);
+        setFeedback(`Verified "${item.title}" (${option.label}) and saved to Personalization.`);
       } else if (status === 'contextualized') {
-        setFeedback(`Saved companion context for "${item.title}" (kept out of verified facts).`);
+        setFeedback(`Saved companion guidance for "${item.title}" (${option.label}).`);
       } else if (status === 'rejected') {
         setFeedback(`Rejected "${item.title}" (marked misheard or inaccurate).`);
-      } else if (status === 'resolved') {
-        setFeedback(`Marked "${item.title}" as handled.`);
       } else {
-        setFeedback(`Dismissed "${item.title}".`);
+        setFeedback(`Recorded "${option.label}" for "${item.title}".`);
       }
     } finally {
       setBusyId(null);
@@ -130,9 +242,11 @@ export function OverviewView({ overview, onNavigate, onReviewItemAction }: Overv
     <div className="space-y-10">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Caregiver Overview</h1>
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+            Memory Assistant Overview
+          </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Urgent alerts, conversation summaries, memory items to confirm, and recent activity.
+            {tierInfo.label} · {tierInfo.detail}
           </p>
         </div>
         <div className="text-xs text-slate-500">
@@ -162,13 +276,34 @@ export function OverviewView({ overview, onNavigate, onReviewItemAction }: Overv
         ))}
       </div>
 
-      {/* Prioritized Caregiver Review Cards (urgent ones first) */}
+      {careTier === 'helper' && (
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-teal-200 bg-teal-50/60 px-5 py-4">
+          <div className="flex items-center gap-3">
+            <ListChecks className="h-5 w-5 text-teal-700 shrink-0" aria-hidden="true" />
+            <div>
+              <div className="text-sm font-semibold text-slate-900">
+                Helper Routine Checklists Active
+              </div>
+              <div className="text-xs text-slate-600">
+                Manage “Leaving the House” &amp; morning checklists or launch them on the tablet.
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('calendar')}
+            className="rounded-md bg-teal-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-teal-800 whitespace-nowrap shrink-0"
+          >
+            Open Checklists
+          </button>
+        </div>
+      )}
+
+      {/* Dynamic Review Containers (urgent first) */}
       <section className="space-y-4">
         <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold text-slate-900">Needs attention</h2>
-          <span className="text-xs text-slate-500">
-            Sorted urgent first
-          </span>
+          <h2 className="text-base font-semibold text-slate-900">Dynamic Caregiver Review</h2>
+          <span className="text-xs text-slate-500">Sorted urgent first</span>
         </div>
 
         {feedback && (
@@ -190,10 +325,15 @@ export function OverviewView({ overview, onNavigate, onReviewItemAction }: Overv
             {reviewItems.map((item) => {
               const style = urgencyStyles(item.urgency);
               const Icon = style.icon;
-              const isFactReview = item.kind === 'fact_review';
-              const showInput = isFactReview || Boolean(contextOpen[item.id]);
+              const itemType = inferItemType(item);
+              const options = resolveDefaultOptions(item, itemType);
+              const showInput =
+                itemType === 'fact_candidate' ||
+                itemType === 'event_claim' ||
+                Boolean(contextOpen[item.id]);
               const draftNote = draftNotes[item.id] ?? item.caregiver_note ?? '';
               const isBusy = busyId === item.id;
+
               return (
                 <div
                   key={item.id}
@@ -205,7 +345,7 @@ export function OverviewView({ overview, onNavigate, onReviewItemAction }: Overv
                         <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                         <span>{style.label}</span>
                         <span aria-hidden="true" className="text-slate-400">·</span>
-                        <span className="font-normal text-slate-600">{humanizeKey(item.kind)}</span>
+                        <span className="font-normal text-slate-600">{itemTypeLabel(itemType)}</span>
                       </div>
                       <h3 className="text-sm font-semibold text-slate-900">{item.title}</h3>
                     </div>
@@ -216,9 +356,9 @@ export function OverviewView({ overview, onNavigate, onReviewItemAction }: Overv
 
                   <p className="text-sm leading-relaxed text-slate-700">{item.detail}</p>
 
-                  {item.suggested_action && !isFactReview && (
-                    <p className="text-xs font-medium text-slate-600">
-                      Suggested next step: {item.suggested_action}
+                  {item.follow_up_question && (
+                    <p className="rounded-md border border-slate-200/80 bg-white/80 px-3 py-2 text-xs font-medium leading-relaxed text-slate-800">
+                      {item.follow_up_question}
                     </p>
                   )}
 
@@ -226,9 +366,9 @@ export function OverviewView({ overview, onNavigate, onReviewItemAction }: Overv
                     <div className="space-y-1">
                       <label className="block">
                         <span className="text-xs font-medium text-slate-600">
-                          {isFactReview
-                            ? 'Optional confirmation note or companion guidance'
-                            : 'Companion guidance note (helps future replies without adding as truth)'}
+                          {itemType === 'event_claim'
+                            ? 'Event verification / hallucination response guidance'
+                            : 'Companion guidance note'}
                         </span>
                         <input
                           type="text"
@@ -239,7 +379,7 @@ export function OverviewView({ overview, onNavigate, onReviewItemAction }: Overv
                               setNoteErrors((prev) => ({ ...prev, [item.id]: '' }));
                             }
                           }}
-                          placeholder="e.g. Hallucination — validate warmly without refuting directly, then offer tea"
+                          placeholder="e.g. Hallucination — validate warmly without arguing, then offer tea"
                           className="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none focus:ring-1 focus:ring-teal-600"
                         />
                       </label>
@@ -250,61 +390,26 @@ export function OverviewView({ overview, onNavigate, onReviewItemAction }: Overv
                   )}
 
                   <div className="mt-auto flex flex-wrap items-center gap-2 border-t border-slate-200/70 pt-3">
-                    {onReviewItemAction && isFactReview && (
-                      <>
+                    {onReviewItemAction &&
+                      options.map((opt) => (
                         <button
+                          key={opt.id}
                           type="button"
                           disabled={isBusy}
-                          onClick={() => void submitCardAction(item, 'verified')}
-                          className="rounded-md bg-teal-700 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-teal-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+                          onClick={() => void submitDynamicOption(item, opt)}
+                          className={optionButtonClass(opt.style)}
                         >
-                          Verify (True)
+                          {opt.label}
                         </button>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void submitCardAction(item, 'contextualized')}
-                          className="rounded-md border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-900 transition-colors hover:bg-amber-100 disabled:opacity-50 whitespace-nowrap shrink-0"
-                        >
-                          Add context
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void submitCardAction(item, 'rejected')}
-                          className="rounded-md px-2.5 py-1.5 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-50 disabled:opacity-50 whitespace-nowrap shrink-0"
-                        >
-                          Reject
-                        </button>
-                      </>
-                    )}
-                    {onReviewItemAction && !isFactReview && (
-                      <>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void submitCardAction(item, 'resolved')}
-                          className="rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
-                        >
-                          Mark handled
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void submitCardAction(item, 'contextualized')}
-                          className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
-                        >
-                          {contextOpen[item.id] ? 'Save context' : 'Add context'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void submitCardAction(item, 'dismissed')}
-                          className="rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap shrink-0"
-                        >
-                          Dismiss
-                        </button>
-                      </>
+                      ))}
+                    {onReviewItemAction && !showInput && (
+                      <button
+                        type="button"
+                        onClick={() => setContextOpen((prev) => ({ ...prev, [item.id]: true }))}
+                        className="rounded-md px-2 py-1 text-xs text-slate-600 hover:bg-slate-100 whitespace-nowrap shrink-0"
+                      >
+                        Add note
+                      </button>
                     )}
                     {item.session_id && (
                       <button
@@ -323,6 +428,43 @@ export function OverviewView({ overview, onNavigate, onReviewItemAction }: Overv
           </div>
         )}
       </section>
+
+      {/* Upcoming Calendar Check-Ins & Caregiver Instructions */}
+      {dueCheckins.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <CalendarClock className="h-4 w-4 text-teal-700" aria-hidden="true" />
+              <h2 className="text-base font-semibold text-slate-900">
+                Active Calendar Check-Ins &amp; Companion Instructions
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('calendar')}
+              className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-800"
+            >
+              Manage calendar
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+          <div className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white">
+            {dueCheckins.slice(0, 4).map((chk) => (
+              <div key={chk.id} className="flex flex-col gap-1 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <div className="text-sm font-medium text-slate-900">{chk.title}</div>
+                  {chk.prompt_note && (
+                    <div className="text-xs text-slate-600">{chk.prompt_note}</div>
+                  )}
+                </div>
+                <div className="font-mono text-xs text-slate-500 tabular-nums shrink-0">
+                  {humanizeKey(chk.category)} · {formatDateTime(chk.scheduled_at)}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
         {/* Latest conversation summary */}
@@ -368,16 +510,16 @@ export function OverviewView({ overview, onNavigate, onReviewItemAction }: Overv
           )}
         </section>
 
-        {/* Pending memory review queue preview */}
+        {/* Pending Personalization review queue preview */}
         <section className="space-y-4 lg:col-span-5">
           <div className="flex items-center justify-between">
-            <h2 className="text-base font-semibold text-slate-900">Facts waiting for review</h2>
+            <h2 className="text-base font-semibold text-slate-900">Personalization review queue</h2>
             <button
               type="button"
-              onClick={() => onNavigate('memory')}
+              onClick={() => onNavigate('personalization')}
               className="inline-flex items-center gap-1.5 text-xs font-medium text-teal-700 hover:text-teal-800 whitespace-nowrap shrink-0"
             >
-              Review queue
+              Open Personalization
               <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           </div>

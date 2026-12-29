@@ -1,6 +1,10 @@
 import type {
   AssessmentRun,
   AssessmentScore,
+  CalendarResponse,
+  CareChecklist,
+  CareTier,
+  CoachGameScoreInput,
   GalleryItem,
   LiveSnapshot,
   MemoryCandidate,
@@ -8,6 +12,7 @@ import type {
   PatientFact,
   ReviewItem,
   ScenePayload,
+  ScheduledCheckin,
   SessionDetail,
   SessionRecord,
   TranscriptTurn,
@@ -42,8 +47,15 @@ export async function probeBridge(): Promise<boolean> {
 export const bridgeApi = {
   getOverview: () => fetchJson<OverviewPayload>('/api/overview'),
   getState: () => fetchJson<LiveSnapshot>('/api/state'),
+  getTier: () => fetchJson<{ care_tier: CareTier }>('/api/settings/tier'),
+  setTier: (careTier: CareTier) =>
+    fetchJson<{ ok: boolean; care_tier: CareTier }>('/api/settings/tier', {
+      method: 'POST',
+      body: JSON.stringify({ care_tier: careTier }),
+    }),
   getSessions: () => fetchJson<{ sessions: SessionRecord[] }>('/api/sessions'),
-  getSessionDetail: (sessionId: string) => fetchJson<SessionDetail>(`/api/sessions/${encodeURIComponent(sessionId)}`),
+  getSessionDetail: (sessionId: string) =>
+    fetchJson<SessionDetail>(`/api/sessions/${encodeURIComponent(sessionId)}`),
   getCandidates: (status?: string) =>
     fetchJson<{ candidates: MemoryCandidate[] }>(
       status ? `/api/memory/candidates?status=${encodeURIComponent(status)}` : '/api/memory/candidates'
@@ -87,9 +99,78 @@ export const bridgeApi = {
       fact_key?: string;
       fact_value?: string;
       category?: string;
+      selected_option_label?: string;
     }
   ) =>
     fetchJson<{ ok: boolean; promoted?: boolean }>(`/api/review-items/${itemId}/action`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getCalendar: (date?: string) =>
+    fetchJson<CalendarResponse>(
+      date ? `/api/calendar?date=${encodeURIComponent(date)}` : '/api/calendar'
+    ),
+  addCheckin: (payload: {
+    title: string;
+    scheduled_at: string;
+    recurrence: string;
+    prompt_note?: string;
+    category: string;
+    priority: string;
+  }) =>
+    fetchJson<{ ok: boolean; checkin: ScheduledCheckin }>('/api/checkins', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateCheckin: (
+    checkinId: number,
+    payload: Partial<{
+      title: string;
+      scheduled_at: string;
+      recurrence: string;
+      prompt_note: string;
+      category: string;
+      priority: string;
+      status: string;
+    }>
+  ) =>
+    fetchJson<{ ok: boolean; checkin: ScheduledCheckin }>(`/api/checkins/${checkinId}/update`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteCheckin: (checkinId: number) =>
+    fetchJson<{ ok: boolean }>(`/api/checkins/${checkinId}`, { method: 'DELETE' }),
+  autoAdjustCalendar: () =>
+    fetchJson<{ ok: boolean; adjusted_count: number; preferred_hour?: number | null; rationale?: string }>(
+      '/api/calendar/auto-adjust',
+      { method: 'POST', body: '{}' }
+    ),
+  getChecklists: (seed = true) =>
+    fetchJson<{ checklists: CareChecklist[] }>(`/api/checklists?seed=${seed ? '1' : '0'}`),
+  upsertChecklist: (payload: {
+    id?: number;
+    title: string;
+    trigger_hint?: string;
+    items: Array<{ id: string; label: string; checked: boolean }>;
+    tier?: CareTier;
+    enabled?: boolean;
+  }) =>
+    fetchJson<{ ok: boolean; checklist: CareChecklist }>('/api/checklists', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  toggleChecklistItem: (
+    checklistId: number,
+    payload: { item_id?: string; checked?: boolean; reset_all?: boolean }
+  ) =>
+    fetchJson<{ ok: boolean; checklist: CareChecklist }>(`/api/checklists/${checklistId}/toggle`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteChecklist: (checklistId: number) =>
+    fetchJson<{ ok: boolean }>(`/api/checklists/${checklistId}`, { method: 'DELETE' }),
+  submitGameScore: (payload: CoachGameScoreInput) =>
+    fetchJson<{ ok: boolean; score_id: number; run_id: string }>('/api/games/score', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -137,7 +218,7 @@ export const bridgeApi = {
       method: 'POST',
       body: JSON.stringify({ scene, scene_payload: scenePayload }),
     }),
-  sendAction: (payload: { type: string; paused?: boolean; id?: string; label?: string }) =>
+  sendAction: (payload: { type: string; paused?: boolean; id?: string; label?: string; prompt_text?: string }) =>
     fetchJson<{ ok: boolean }>('/api/action', {
       method: 'POST',
       body: JSON.stringify(payload),

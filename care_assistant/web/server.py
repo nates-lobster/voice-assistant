@@ -19,6 +19,7 @@ import queue
 import re
 import threading
 import uuid
+from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,6 +28,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from care_assistant.display.web import WebBridgeState
 from care_assistant.memory.sqlite_store import SQLiteMemoryStore
+from care_assistant.scheduler.adaptive import AdaptiveSchedulePlanner
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +37,10 @@ _REVIEW_ITEM_RE = re.compile(r"^/api/review-items/(\d+)/action$")
 _SESSION_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]+)$")
 _GALLERY_ITEM_RE = re.compile(r"^/api/gallery/([A-Za-z0-9_-]+)$")
 _GALLERY_MEDIA_RE = re.compile(r"^/api/gallery/([A-Za-z0-9_-]+)/media$")
+_CHECKIN_ITEM_RE = re.compile(r"^/api/checkins/(\d+)$")
+_CHECKIN_UPDATE_RE = re.compile(r"^/api/checkins/(\d+)/update$")
+_CHECKLIST_ITEM_RE = re.compile(r"^/api/checklists/(\d+)$")
+_CHECKLIST_TOGGLE_RE = re.compile(r"^/api/checklists/(\d+)/toggle$")
 
 _MAX_GALLERY_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB safety cap
 
@@ -109,9 +115,11 @@ def _build_overview_payload(
     bridge_state: WebBridgeState,
 ) -> dict[str, Any]:
     live = bridge_state.snapshot()
+    default_tier = str(live.get("care_tier", "caretaker"))
     if store is None or not store.db_path.is_file():
         return {
             "app_name": bridge_state.app_name,
+            "care_tier": default_tier,
             "db_connected": False,
             "live": live,
             "counts": {
@@ -122,13 +130,17 @@ def _build_overview_payload(
                 "pending_review_items": 0,
                 "urgent_review_items": 0,
                 "gallery_items": 0,
+                "due_checkins": 0,
+                "checklists": 0,
             },
             "latest_summary": None,
             "pending_candidates": [],
             "review_items": [],
+            "due_checkins": [],
             "recent_sessions": [],
         }
 
+    active_tier = store.get_care_tier(default=default_tier)
     sessions = store.list_sessions(limit=10)
     summaries = store.list_session_summaries(limit=10)
     pending = store.list_memory_candidates(status="pending", limit=20)
@@ -136,6 +148,8 @@ def _build_overview_payload(
     scores = store.list_assessment_scores(limit=50)
     review_items = store.list_review_items(status="pending", limit=30)
     gallery_items = store.list_gallery_items(limit=200)
+    due_checkins = store.list_due_prompt_notes(limit=10)
+    checklists = store.list_checklists()
     urgent_count = sum(1 for item in review_items if item.get("urgency") in {"urgent", "high"})
     summary_by_id = {s["session_id"]: s for s in summaries}
 
@@ -151,6 +165,7 @@ def _build_overview_payload(
 
     return {
         "app_name": bridge_state.app_name,
+        "care_tier": active_tier,
         "db_connected": True,
         "live": live,
         "counts": {
@@ -161,10 +176,13 @@ def _build_overview_payload(
             "pending_review_items": len(review_items),
             "urgent_review_items": urgent_count,
             "gallery_items": len(gallery_items),
+            "due_checkins": len(due_checkins),
+            "checklists": len(checklists),
         },
         "latest_summary": summaries[0] if summaries else None,
         "pending_candidates": pending[:6],
         "review_items": review_items[:12],
+        "due_checkins": due_checkins[:8],
         "recent_sessions": recent_sessions,
     }
 
@@ -406,6 +424,84 @@ def _make_handler(
                     self._send_json(HTTPStatus.OK, {"scores": scores, "runs": runs})
                     return
 
+                if path == "/api/settings/tier":
+                    fallback = str(bridge_state.snapshot().get("care_tier", "caretaker"))
+                    active_tier = (
+                        store.get_care_tier(default=fallback)
+                        if store is not None and store.db_path.is_file()
+                        else fallback
+                    )
+                    self._send_json(HTTPStatus.OK, {"care_tier": active_tier})
+                    return
+
+                if path == "/api/calendar":
+                    target_date = (
+                        query.get("date", [None])[0]
+                        or datetime.now().astimezone().date().isoformat()
+                    ).strip()[:10]
+                    if store is None or not store.db_path.is_file():
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "date": target_date,
+                                "scheduled_checkins": [],
+                                "scheduled_jobs": [],
+                                "sessions_on_date": [],
+                                "frequency_14d": [],
+                                "total_sessions_7d": 0,
+                                "preferred_timing": None,
+                                "due_prompt_notes": [],
+                            },
+                        )
+                        return
+                    checkins = store.list_scheduled_checkins(date_prefix=target_date, limit=120)
+                    all_jobs = store.list_scheduled_jobs(limit=120)
+                    jobs_on_date = [
+                        j
+                        for j in all_jobs
+                        if str(j.get("run_at", "")).startswith(target_date)
+                    ]
+                    summaries = {
+                        s["session_id"]: s
+                        for s in store.list_session_summaries(limit=100)
+                    }
+                    all_sessions = store.list_sessions(limit=200)
+                    sessions_on_date = [
+                        {**s, "summary": summaries.get(s["session_id"])}
+                        for s in all_sessions
+                        if str(s.get("started_at", "")).startswith(target_date)
+                    ]
+                    freq_14d = store.get_interaction_frequency(days=14)
+                    total_7d = sum(int(d.get("sessions", 0)) for d in freq_14d[-7:])
+                    pref = store.get_interaction_preference("preferred_proactive_timing")
+                    due_notes = store.list_due_prompt_notes(limit=12)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "date": target_date,
+                            "scheduled_checkins": checkins,
+                            "scheduled_jobs": jobs_on_date,
+                            "sessions_on_date": sessions_on_date,
+                            "frequency_14d": freq_14d,
+                            "total_sessions_7d": total_7d,
+                            "preferred_timing": pref,
+                            "due_prompt_notes": due_notes,
+                        },
+                    )
+                    return
+
+                if path == "/api/checklists":
+                    if store is None or not store.db_path.is_file():
+                        self._send_json(HTTPStatus.OK, {"checklists": []})
+                        return
+                    tier_filter = query.get("tier", [None])[0] or None
+                    seed_flag = query.get("seed", ["0"])[0] == "1"
+                    items = store.list_checklists(tier=tier_filter)
+                    if seed_flag and not items:
+                        items = store.seed_default_checklists()
+                    self._send_json(HTTPStatus.OK, {"checklists": items})
+                    return
+
                 if path.startswith("/api/"):
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found."})
                     return
@@ -476,7 +572,8 @@ def _make_handler(
                     note = str(body.get("caregiver_note", "")).strip()
                     fact_key = str(body.get("fact_key", "")).strip()
                     fact_value = str(body.get("fact_value", "")).strip()
-                    category = str(body.get("category", "personal")).strip() or "personal"
+                    category = str(body.get("category", "")).strip()
+                    selected_label = str(body.get("selected_option_label", "")).strip()
                     try:
                         outcome = store.review_item_action(
                             item_id,
@@ -485,6 +582,7 @@ def _make_handler(
                             fact_key=fact_key,
                             fact_value=fact_value,
                             category=category,
+                            selected_option_label=selected_label,
                         )
                     except ValueError as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
@@ -652,6 +750,196 @@ def _make_handler(
                     self._send_json(HTTPStatus.OK, {"ok": True})
                     return
 
+                if path == "/api/settings/tier":
+                    body = self._read_json_body()
+                    if body is None:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body."})
+                        return
+                    requested_tier = str(body.get("care_tier", "")).strip().lower()
+                    if requested_tier not in {"coach", "helper", "caretaker"}:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "Field 'care_tier' must be coach, helper, or caretaker."},
+                        )
+                        return
+                    if store is not None:
+                        store.set_care_tier(requested_tier)
+                    bridge_state.set_care_tier(requested_tier)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "care_tier": requested_tier})
+                    return
+
+                if path == "/api/checkins":
+                    if store is None:
+                        self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Memory store is disabled."})
+                        return
+                    body = self._read_json_body()
+                    if body is None:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body."})
+                        return
+                    try:
+                        checkin = store.add_scheduled_checkin(
+                            title=str(body.get("title", "")),
+                            scheduled_at=str(body.get("scheduled_at", "")),
+                            recurrence=str(body.get("recurrence", "once")),
+                            prompt_note=str(body.get("prompt_note", "")),
+                            category=str(body.get("category", "checkin")),
+                            priority=str(body.get("priority", "medium")),
+                        )
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return
+                    bridge_state.notify_data_updated("calendar")
+                    self._send_json(HTTPStatus.CREATED, {"ok": True, "checkin": checkin})
+                    return
+
+                checkin_upd = _CHECKIN_UPDATE_RE.match(path)
+                if checkin_upd:
+                    if store is None:
+                        self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Memory store is disabled."})
+                        return
+                    body = self._read_json_body()
+                    if body is None:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body."})
+                        return
+                    cid = int(checkin_upd.group(1))
+                    try:
+                        updated = store.update_scheduled_checkin(
+                            cid,
+                            title=body.get("title"),
+                            scheduled_at=body.get("scheduled_at"),
+                            recurrence=body.get("recurrence"),
+                            prompt_note=body.get("prompt_note"),
+                            category=body.get("category"),
+                            priority=body.get("priority"),
+                            status=body.get("status"),
+                        )
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return
+                    if updated is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Check-in not found."})
+                        return
+                    bridge_state.notify_data_updated("calendar")
+                    self._send_json(HTTPStatus.OK, {"ok": True, "checkin": updated})
+                    return
+
+                if path == "/api/calendar/auto-adjust":
+                    if store is None:
+                        self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Memory store is disabled."})
+                        return
+                    planner = AdaptiveSchedulePlanner(store)
+                    outcome = planner.auto_adjust_checkins()
+                    bridge_state.notify_data_updated("calendar")
+                    self._send_json(HTTPStatus.OK, {"ok": True, **outcome})
+                    return
+
+                if path == "/api/checklists":
+                    if store is None:
+                        self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Memory store is disabled."})
+                        return
+                    body = self._read_json_body()
+                    if body is None:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body."})
+                        return
+                    raw_items = body.get("items")
+                    if not isinstance(raw_items, list):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Field 'items' must be a list."})
+                        return
+                    raw_id = body.get("id") or body.get("checklist_id")
+                    try:
+                        saved = store.upsert_checklist(
+                            checklist_id=int(raw_id) if raw_id is not None else None,
+                            title=str(body.get("title", "")),
+                            trigger_hint=str(body.get("trigger_hint", "")),
+                            items=raw_items,
+                            tier=str(body.get("tier", "helper")),
+                            enabled=bool(body.get("enabled", True)),
+                        )
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return
+                    bridge_state.notify_data_updated("checklists")
+                    self._send_json(HTTPStatus.OK, {"ok": True, "checklist": saved})
+                    return
+
+                chk_toggle = _CHECKLIST_TOGGLE_RE.match(path)
+                if chk_toggle:
+                    if store is None:
+                        self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Memory store is disabled."})
+                        return
+                    body = self._read_json_body() or {}
+                    updated = store.toggle_checklist_item(
+                        int(chk_toggle.group(1)),
+                        item_id=str(body["item_id"]) if body.get("item_id") is not None else None,
+                        checked=bool(body["checked"]) if isinstance(body.get("checked"), bool) else None,
+                        reset_all=bool(body.get("reset_all", False)),
+                    )
+                    if updated is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Checklist not found."})
+                        return
+                    snap = bridge_state.snapshot()
+                    if snap.get("scene") == "checklist":
+                        existing_chk = (snap.get("scene_payload") or {}).get("checklist") or {}
+                        if existing_chk.get("id") == updated.get("id"):
+                            bridge_state.set_scene("checklist", {"checklist": updated})
+                    bridge_state.notify_data_updated("checklists")
+                    self._send_json(HTTPStatus.OK, {"ok": True, "checklist": updated})
+                    return
+
+                if path == "/api/games/score":
+                    if store is None:
+                        self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Memory store is disabled."})
+                        return
+                    body = self._read_json_body()
+                    if body is None:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body."})
+                        return
+                    game_type = str(body.get("game_type", "")).strip().lower()
+                    if game_type not in {"number_span", "n_back"}:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "Field 'game_type' must be 'number_span' or 'n_back'."},
+                        )
+                        return
+                    sess_id = f"tablet-{datetime.now().astimezone().date().isoformat()}"
+                    if store.get_session(sess_id) is None:
+                        store.start_session(
+                            session_id=sess_id,
+                            trigger_source="tablet:coach_game",
+                            model_name="interactive-game",
+                        )
+                        store.end_session(sess_id, status="completed")
+                    run_id = f"game-{uuid.uuid4().hex[:10]}"
+                    store.start_assessment_run(
+                        run_id=run_id,
+                        session_id=sess_id,
+                        protocol_id=game_type,
+                        protocol_version="1.0",
+                    )
+                    store.finish_assessment_run(
+                        run_id=run_id,
+                        status="completed",
+                        exchange_transcript=[],
+                        adherence_notes="Completed on tablet Coach game panel.",
+                    )
+                    score_id = store.save_assessment_score(
+                        {
+                            "run_id": run_id,
+                            "protocol_id": game_type,
+                            "protocol_version": "1.0",
+                            "analyzer_model": "tablet-game-v1",
+                            "metrics": body.get("metrics") if isinstance(body.get("metrics"), dict) else {},
+                            "rationale": body.get("rationale") if isinstance(body.get("rationale"), dict) else {},
+                            "summary_text": str(body.get("summary_text", f"Completed {game_type} round.")),
+                        }
+                    )
+                    bridge_state.notify_data_updated("assessments")
+                    self._send_json(
+                        HTTPStatus.CREATED,
+                        {"ok": True, "score_id": score_id, "run_id": run_id, "protocol_id": game_type},
+                    )
+                    return
+
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found."})
             except Exception as exc:
                 logger.exception("Web bridge POST %s failed", path)
@@ -680,6 +968,32 @@ def _make_handler(
                             target.unlink(missing_ok=True)
                     bridge_state.notify_data_updated("gallery")
                     self._send_json(HTTPStatus.OK, {"ok": True, "deleted_id": deleted["id"]})
+                    return
+
+                checkin_del = _CHECKIN_ITEM_RE.match(path)
+                if checkin_del:
+                    if store is None:
+                        self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Memory store is disabled."})
+                        return
+                    ok = store.delete_scheduled_checkin(int(checkin_del.group(1)))
+                    if not ok:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Check-in not found."})
+                        return
+                    bridge_state.notify_data_updated("calendar")
+                    self._send_json(HTTPStatus.OK, {"ok": True})
+                    return
+
+                checklist_del = _CHECKLIST_ITEM_RE.match(path)
+                if checklist_del:
+                    if store is None:
+                        self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Memory store is disabled."})
+                        return
+                    ok = store.delete_checklist(int(checklist_del.group(1)))
+                    if not ok:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Checklist not found."})
+                        return
+                    bridge_state.notify_data_updated("checklists")
+                    self._send_json(HTTPStatus.OK, {"ok": True})
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found."})

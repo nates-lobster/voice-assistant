@@ -233,6 +233,7 @@ def build_home_command_tools(
     gallery_lookup: GalleryLookupFn | None = None,
     brave_api_key: str = "",
     video_searcher: VideoSearchFn | None = None,
+    checklists_lookup: Callable[[], list[dict[str, Any]]] | None = None,
 ) -> tuple[LiveToolSpec, ...]:
     """Build Nest/Alexa-style command tools backed by caregiver gallery, offline media, and optional Brave search."""
     joke_state = {"index": 0}
@@ -586,6 +587,39 @@ def build_home_command_tools(
             "note": f"Confirm aloud that a {spoken_dur} timer named {label} is now on screen.",
         }
 
+    async def _show_checklist(args: dict[str, Any]) -> dict[str, Any]:
+        query = str(args.get("title", "")).strip().lower()
+        items: list[dict[str, Any]] = []
+        if checklists_lookup is not None:
+            try:
+                items = [c for c in checklists_lookup() if c.get("enabled", True)]
+            except Exception:
+                items = []
+        if not items:
+            return {
+                "shown": False,
+                "note": "No saved checklists are configured yet. Caregivers can create checklists in the dashboard.",
+            }
+        chosen = items[0]
+        if query:
+            for item in items:
+                hay = f"{item.get('title', '')} {item.get('trigger_hint', '')}".lower()
+                if query in hay:
+                    chosen = item
+                    break
+        shown = await _show("checklist", {"checklist": chosen})
+        pending = [i["label"] for i in chosen.get("items", []) if not i.get("checked")]
+        return {
+            "shown": shown,
+            "title": chosen.get("title", "Checklist"),
+            "remaining_count": len(pending),
+            "remaining_items": pending,
+            "note": (
+                f"Displayed checklist '{chosen.get('title', 'Checklist')}' on screen with "
+                f"{len(pending)} item(s) left to check off."
+            ),
+        }
+
     return (
         LiveToolSpec(
             name="go_home",
@@ -681,5 +715,20 @@ def build_home_command_tools(
             },
             required=(),
             handler=_set_timer,
+        ),
+        LiveToolSpec(
+            name="show_checklist",
+            description=(
+                "Display an interactive daily or leaving-the-house checklist on the tablet screen "
+                "(useful in Helper mode when stepping out or doing a routine)."
+            ),
+            properties={
+                "title": {
+                    "type": "string",
+                    "description": "Optional checklist name or hint, such as 'Leaving the House' or 'Morning'.",
+                }
+            },
+            required=(),
+            handler=_show_checklist,
         ),
     )

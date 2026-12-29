@@ -271,6 +271,7 @@ def _create_orchestrator(
                 and hasattr(voice, "speak_timed_sequence")
                 else None
             )
+            hold_fn = getattr(voice, "set_assessment_hold", None)
             tools.extend(
                 build_assessment_tools(
                     protocols,
@@ -280,6 +281,7 @@ def _create_orchestrator(
                     on_delay_scheduled=on_delay,
                     on_phase_display=_on_phase_display,
                     speak_timed_sequence=speak_timed_fn,
+                    set_assessment_hold=hold_fn if callable(hold_fn) else None,
                 )
             )
             rubric_analyzer = (
@@ -308,12 +310,27 @@ def _create_orchestrator(
         except Exception:
             return []
 
+    def _checklists_lookup() -> list[dict[str, Any]]:
+        if memory is None or not settings.features.enable_memory:
+            return []
+        list_fn = getattr(memory, "list_checklists", None)
+        if not callable(list_fn):
+            return []
+        try:
+            items = list(list_fn())
+            if not items and callable(getattr(memory, "seed_default_checklists", None)):
+                items = list(memory.seed_default_checklists())
+            return items
+        except Exception:
+            return []
+
     tools.extend(
         build_home_command_tools(
             display,
             schedule_go_home=lambda: orchestrator.schedule_end_session(source="voice:go_home"),
             gallery_lookup=_gallery_lookup,
             brave_api_key=settings.brave_api_key,
+            checklists_lookup=_checklists_lookup,
         )
     )
 
@@ -445,6 +462,7 @@ def run_check(settings: Settings) -> int:
             settings.prompts_dir,
             include_checkins=settings.features.enable_checkins,
             app_name=settings.app_name,
+            care_tier=settings.care_tier,
         )
     except PromptLoadError as exc:
         print(f"Prompt check failed: {exc}", file=sys.stderr)
@@ -646,7 +664,12 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if settings.features.enable_web_dashboard:
-        bridge_state = WebBridgeState(app_name=settings.app_name)
+        initial_tier = (
+            memory_store.get_care_tier(default=settings.care_tier)
+            if memory_store is not None
+            else settings.care_tier
+        )
+        bridge_state = WebBridgeState(app_name=settings.app_name, care_tier=initial_tier)
         web_server = LocalWebBridgeServer(
             host=settings.web_host,
             port=settings.web_port,

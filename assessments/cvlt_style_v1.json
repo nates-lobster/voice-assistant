@@ -209,6 +209,8 @@
     {"metric_id": "trials_1_5_total", "label": "Trials 1–5 Total", "type": "count", "description": "Sum of unique List A words recalled across learning trials 1–5.", "guidelines": "Computed deterministically.", "scale": {"min": 0, "max": 80}},
     {"metric_id": "learning_slope", "label": "Learning Slope (T5 - T1)", "type": "count", "description": "Difference between Trial 5 and Trial 1 recall counts.", "guidelines": "Computed deterministically.", "scale": {}},
     {"metric_id": "semantic_clustering_pairs", "label": "Semantic Clustering Pairs", "type": "count", "description": "Adjacent recalled words sharing the same category across trials 1–5.", "guidelines": "Computed deterministically.", "scale": {"min": 0}},
+    {"metric_id": "serial_clustering_pairs", "label": "Serial Clustering Pairs", "type": "count", "description": "Adjacent recalled words following original presentation order across trials 1–5.", "guidelines": "Computed deterministically.", "scale": {"min": 0}},
+    {"metric_id": "recall_consistency_pct", "label": "Trial-to-Trial Consistency (%)", "type": "percentage", "description": "Percentage of words recalled on one trial also recalled on the next trial across trials 1–5.", "guidelines": "Computed deterministically.", "scale": {"min": 0, "max": 100}},
     {"metric_id": "list_b_interference_count", "label": "List B Recall", "type": "count", "description": "Unique List B words recalled.", "guidelines": "Computed deterministically from list_b_interference phase slice.", "scale": {"min": 0, "max": 16}},
     {"metric_id": "proactive_interference", "label": "Proactive Interference (B - T1)", "type": "count", "description": "List B recall minus List A Trial 1 recall.", "guidelines": "Computed deterministically.", "scale": {}},
     {"metric_id": "short_delay_free_count", "label": "Short-Delay Free Recall", "type": "count", "description": "Unique List A words recalled after List B.", "guidelines": "Computed deterministically.", "scale": {"min": 0, "max": 16}},
@@ -219,7 +221,9 @@
     {"metric_id": "long_delay_retention_pct", "label": "Long-Delay Retention (%)", "type": "percentage", "description": "Long-delay free recall as a percentage of Trial 5.", "guidelines": "Computed deterministically.", "scale": {"min": 0, "max": 100}},
     {"metric_id": "recognition_hits", "label": "Recognition Hits", "type": "count", "description": "Correctly recognized List A targets.", "guidelines": "Computed deterministically or extracted post-session.", "scale": {"min": 0, "max": 16}},
     {"metric_id": "recognition_false_positives", "label": "Recognition False Positives", "type": "count", "description": "Distractors mistakenly marked yes.", "guidelines": "Computed deterministically or extracted post-session.", "scale": {"min": 0}},
+    {"metric_id": "recognition_discriminability", "label": "Recognition Discriminability", "type": "count", "description": "Hits minus false positives.", "guidelines": "Computed deterministically.", "scale": {}},
     {"metric_id": "perseverations_count", "label": "Perseverations", "type": "count", "description": "Repeated target words within the same phase.", "guidelines": "Computed deterministically.", "scale": {"min": 0}},
-    {"metric_id": "cross_list_intrusions_count", "label": "Cross-List Intrusions", "type": "count", "description": "List A words recalled in List B or List B words recalled in delayed List A phases.", "guidelines": "Computed deterministically.", "scale": {"min": 0}}
+    {"metric_id": "cross_list_intrusions_count", "label": "Cross-List Intrusions", "type": "count", "description": "List A words recalled in List B or List B words recalled in delayed List A phases.", "guidelines": "Computed deterministically.", "scale": {"min": 0}},
+    {"metric_id": "intrusions_total", "label": "Total Intrusions", "type": "count", "description": "Cross-list and extra-list intrusion guesses combined.", "guidelines": "Computed deterministically.", "scale": {"min": 0}}
   ]
 }

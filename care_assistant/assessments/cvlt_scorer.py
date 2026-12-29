@@ -13,6 +13,21 @@ from typing import Any
 from care_assistant.analysis.post_session import NON_DIAGNOSTIC_NOTICE
 from care_assistant.assessments.registry import AssessmentPhase, AssessmentProtocol
 
+_CONVERSATIONAL_STOPWORDS = {
+    "a", "an", "the", "and", "or", "but", "uh", "um", "er", "ah", "oh", "well",
+    "hmm", "i", "remember", "think", "was", "were", "it", "there", "that", "this",
+    "these", "those", "one", "two", "three", "four", "five", "yes", "no", "yeah",
+    "nope", "okay", "ok", "ready", "done", "all", "can", "cant", "cannot", "dont",
+    "know", "what", "else", "maybe", "let", "me", "see", "like", "also", "then",
+    "next", "another", "word", "words", "list", "first", "second", "last", "please",
+    "thank", "you", "thanks", "uhh", "umm", "more", "anything", "nothing", "else",
+    "said", "before", "think", "just", "got", "had", "have", "were", "with", "for",
+    "from", "about", "some", "any", "my", "your", "they", "them", "she", "he", "we",
+    "are", "is", "be", "to", "of", "in", "on", "at", "by", "as", "if", "not", "only",
+    "items", "used", "kitchen", "musical", "instruments", "kinds", "trees", "types",
+    "weather", "categories", "category", "continue", "finished",
+}
+
 
 def _normalize_token(word: str) -> str:
     return re.sub(r"[^a-z]", "", word.lower())
@@ -39,6 +54,29 @@ def _extract_ordered_matches(
         elif tok.endswith("es") and tok[:-2] in vocabulary:
             extracted.append(vocabulary[tok[:-2]])
     return extracted
+
+
+def _extract_extra_list_intrusions(
+    user_text: str,
+    list_a_vocab: dict[str, str],
+    list_b_vocab: dict[str, str],
+) -> list[str]:
+    """Extract apparent off-list noun/content guesses that aren't conversational filler."""
+    tokens = re.findall(r"[a-zA-Z]+", user_text.lower())
+    intrusions: list[str] = []
+    seen: set[str] = set()
+    known = set(list_a_vocab.keys()) | set(list_b_vocab.keys())
+    for raw in tokens:
+        tok = _normalize_token(raw)
+        if len(tok) < 3 or tok in _CONVERSATIONAL_STOPWORDS:
+            continue
+        stem = tok[:-1] if tok.endswith("s") else tok
+        if tok in known or stem in known:
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            intrusions.append(tok)
+    return intrusions
 
 
 def _build_vocab(entries: list[dict[str, str]]) -> dict[str, str]:
@@ -82,6 +120,18 @@ def _semantic_clustering_pairs(ordered_unique: list[str], cat_map: dict[str, str
     return pairs
 
 
+def _serial_clustering_pairs(ordered_unique: list[str], ordered_list: list[str]) -> int:
+    """Count adjacent recalled words that appear consecutively in the presented word list."""
+    pos_map = {word: idx for idx, word in enumerate(ordered_list)}
+    pairs = 0
+    for idx in range(len(ordered_unique) - 1):
+        p1 = pos_map.get(ordered_unique[idx])
+        p2 = pos_map.get(ordered_unique[idx + 1])
+        if p1 is not None and p2 is not None and p2 == p1 + 1:
+            pairs += 1
+    return pairs
+
+
 def _serial_position_counts(
     unique_words: list[str],
     ordered_list: list[str],
@@ -115,11 +165,7 @@ def _score_recognition_phase(
     phase: AssessmentPhase,
     user_text: str,
 ) -> dict[str, Any]:
-    """Score simple yes/no recognition responses within local clauses.
-
-    Expects natural answers paired with item mentions (e.g. 'yes kettle, no canoe'
-    or 'kettle yes'). For free-flowing multi-turn speech, pair with an LLM extraction pass.
-    """
+    """Score simple yes/no recognition responses within local clauses."""
     hits = 0
     false_positives = 0
     misses = 0
@@ -178,6 +224,7 @@ def score_cvlt_run(
     list_a_entries = protocol.word_lists.get("list_a", [])
     list_b_entries = protocol.word_lists.get("list_b", [])
     list_a_words = [str(e["word"]).strip().lower() for e in list_a_entries if e.get("word")]
+    list_b_words = [str(e["word"]).strip().lower() for e in list_b_entries if e.get("word")]
     list_a_vocab = _build_vocab(list_a_entries)
     list_b_vocab = _build_vocab(list_b_entries)
     list_a_cats = _category_map(list_a_entries)
@@ -189,7 +236,6 @@ def score_cvlt_run(
         str(entry.get("phase_id", "")): entry for entry in phase_log if entry.get("phase_id")
     }
 
-    # If run had no explicit phase_log (legacy flat run), treat entire transcript as fallback.
     fallback_text = " ".join(
         str(t.get("text", ""))
         for t in (run.get("exchange_transcript") or [])
@@ -198,14 +244,18 @@ def score_cvlt_run(
 
     metrics: dict[str, Any] = {}
     rationale: dict[str, Any] = {}
+    phase_breakdown: list[dict[str, Any]] = []
 
     learning_counts: list[int] = []
+    trial_unique_sets: list[set[str]] = []
     total_perseverations = 0
     total_semantic_pairs = 0
+    total_serial_pairs = 0
     total_primacy = 0
     total_middle = 0
     total_recency = 0
     list_b_cross_intrusions = 0
+    extra_list_intrusions = 0
 
     # Immediate Learning Trials 1..5
     trial_phase_ids = [
@@ -219,16 +269,32 @@ def score_cvlt_run(
         ordered = _extract_ordered_matches(text, list_a_vocab)
         unique, persev = _count_unique_and_perseverations(ordered)
         cluster_pairs = _semantic_clustering_pairs(unique, list_a_cats)
+        serial_pairs = _serial_clustering_pairs(unique, list_a_words)
         serial = _serial_position_counts(unique, list_a_words)
+        ext_intr = _extract_extra_list_intrusions(text, list_a_vocab, list_b_vocab)
+        extra_list_intrusions += len(ext_intr)
 
         metrics[f"{pid}_count"] = len(unique)
         rationale[f"{pid}_count"] = (
             f"Matched {len(unique)}/{len(list_a_words)} List A words: {unique}."
             + (f" Perseverations={persev}." if persev else "")
         )
+        phase_breakdown.append(
+            {
+                "phase_id": pid,
+                "label": phase_defs[pid].label,
+                "recalled_words": unique,
+                "missed_words": [w for w in list_a_words if w not in unique],
+                "perseverations": persev,
+                "intrusions": ext_intr,
+                "target_total": len(list_a_words),
+            }
+        )
         learning_counts.append(len(unique))
+        trial_unique_sets.append(set(unique))
         total_perseverations += persev
         total_semantic_pairs += cluster_pairs
+        total_serial_pairs += serial_pairs
         total_primacy += serial["primacy"]
         total_middle += serial["middle"]
         total_recency += serial["recency"]
@@ -239,12 +305,31 @@ def score_cvlt_run(
         rationale["trials_1_5_total"] = f"Sum across {len(learning_counts)} trial(s): {learning_counts}."
         rationale["learning_slope"] = f"Last trial ({learning_counts[-1]}) - first trial ({learning_counts[0]})."
         metrics["semantic_clustering_pairs"] = total_semantic_pairs
+        metrics["serial_clustering_pairs"] = total_serial_pairs
         rationale["semantic_clustering_pairs"] = (
             "Total adjacent same-category recalls across immediate List A trials."
+        )
+        rationale["serial_clustering_pairs"] = (
+            "Total adjacent words recalled in original presentation sequence across Trials 1-5."
         )
         metrics["primacy_total"] = total_primacy
         metrics["middle_total"] = total_middle
         metrics["recency_total"] = total_recency
+
+        # Across-trial recall consistency (Trials 1->2..4->5)
+        repeated_across = 0
+        eligible_prev = 0
+        for t_idx in range(len(trial_unique_sets) - 1):
+            prev_set = trial_unique_sets[t_idx]
+            next_set = trial_unique_sets[t_idx + 1]
+            if prev_set:
+                eligible_prev += len(prev_set)
+                repeated_across += len(prev_set & next_set)
+        consistency_pct = round((repeated_across / eligible_prev) * 100.0, 1) if eligible_prev > 0 else 0.0
+        metrics["recall_consistency_pct"] = consistency_pct
+        rationale["recall_consistency_pct"] = (
+            f"{repeated_across}/{eligible_prev} prior-trial words consistently re-recalled across Trials 1-5."
+        )
 
     # List B Interference Trial
     for phase in protocol.phases:
@@ -253,9 +338,10 @@ def score_cvlt_run(
             text = _phase_user_text(entry) if entry is not None else ""
             ordered_b = _extract_ordered_matches(text, list_b_vocab)
             unique_b, persev_b = _count_unique_and_perseverations(ordered_b)
-            # Cross-list intrusions: List A words mistakenly recalled during List B.
             a_in_b = _extract_ordered_matches(text, list_a_vocab)
             unique_a_in_b, _ = _count_unique_and_perseverations(a_in_b)
+            ext_intr = _extract_extra_list_intrusions(text, list_a_vocab, list_b_vocab)
+            extra_list_intrusions += len(ext_intr)
             list_b_cross_intrusions += len(unique_a_in_b)
             total_perseverations += persev_b
 
@@ -263,6 +349,17 @@ def score_cvlt_run(
             rationale[f"{phase.phase_id}_count"] = (
                 f"Matched {len(unique_b)}/{len(list_b_vocab)} List B words: {unique_b}."
                 + (f" List A intrusions={unique_a_in_b}." if unique_a_in_b else "")
+            )
+            phase_breakdown.append(
+                {
+                    "phase_id": phase.phase_id,
+                    "label": phase.label,
+                    "recalled_words": unique_b,
+                    "missed_words": [w for w in list_b_words if w not in unique_b],
+                    "perseverations": persev_b,
+                    "intrusions": unique_a_in_b + ext_intr,
+                    "target_total": len(list_b_words),
+                }
             )
             if learning_counts:
                 metrics["proactive_interference"] = len(unique_b) - learning_counts[0]
@@ -287,10 +384,23 @@ def score_cvlt_run(
             f"Matched {len(unique)}/{len(list_a_words)} List A words: {unique}."
             + (f" Perseverations={persev}." if persev else "")
         )
-        # Track List B intrusions during List A delayed phases.
+        b_in_a: list[str] = []
         if list_b_vocab:
             b_in_a, _ = _count_unique_and_perseverations(_extract_ordered_matches(text, list_b_vocab))
             list_b_cross_intrusions += len(b_in_a)
+        ext_intr = _extract_extra_list_intrusions(text, list_a_vocab, list_b_vocab)
+        extra_list_intrusions += len(ext_intr)
+        phase_breakdown.append(
+            {
+                "phase_id": phase.phase_id,
+                "label": phase.label,
+                "recalled_words": unique,
+                "missed_words": [w for w in list_a_words if w not in unique],
+                "perseverations": persev,
+                "intrusions": b_in_a + ext_intr,
+                "target_total": len(list_a_words),
+            }
+        )
         if phase.phase_type == "short_delay_free":
             short_delay_free_count = len(unique)
         elif phase.phase_type == "long_delay_free":
@@ -323,9 +433,12 @@ def score_cvlt_run(
     metrics["perseverations_count"] = total_perseverations
     rationale["perseverations_count"] = "Total repeated target words within the same phase."
     metrics["cross_list_intrusions_count"] = list_b_cross_intrusions
+    metrics["extra_list_intrusions_count"] = extra_list_intrusions
+    metrics["intrusions_total"] = list_b_cross_intrusions + extra_list_intrusions
     rationale["cross_list_intrusions_count"] = (
         "Count of List A words recalled in List B or List B words recalled in delayed List A phases."
     )
+    rationale["phase_breakdown"] = phase_breakdown
 
     completed_phases = len(phase_by_id)
     summary_parts = [

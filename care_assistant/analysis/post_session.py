@@ -72,8 +72,13 @@ _HIGH_CONCERN_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
     ),
 )
 
+_EVENT_CLAIM_PATTERN = re.compile(
+    r"\b(saw someone|visitors?|came to visit|waiting on the porch|on the porch|at the window|in the yard|knocked on the|people outside|sitting outside|someone is here|cousins? (?:are|were) (?:here|waiting|outside))\b",
+    re.IGNORECASE,
+)
+
 _FACT_REVIEW_PATTERN = re.compile(
-    r"\b(my daughter|my son|my wife|my husband|my sister|my brother|my cousin|grandkid|grandson|granddaughter|moved to|used to live|used to work|remember that i|favorite|birthday|allergic|doctor appointment|new hobby|saw someone|visitors?|came to visit|waiting on the porch|at the window)\b",
+    r"\b(my daughter|my son|my wife|my husband|my sister|my brother|my cousin|grandkid|grandson|granddaughter|moved to|used to live|used to work|remember that i|favorite|love[ds]?|birthday|allergic|allergy|doctor appointment|new hobby|music|tea|coffee|routine)\b",
     re.IGNORECASE,
 )
 
@@ -82,18 +87,162 @@ STRICT RULES:
 - Strictly non-diagnostic: NEVER diagnose, interpret symptoms, predict disease progression, or recommend medication changes.
 - Only describe observable conversational themes, turn counts, mood cues as stated by the speaker, and logged check-in responses.
 - Do NOT append boilerplate disclaimer sentences to summary_text.
+- Carefully classify each item in "review_items" using "item_type":
+  1. "fact_candidate": stable personal facts/preferences/bio for Personalization (e.g. favorite foods, hobbies, family names, allergies).
+  2. "event_claim": time-bound events, visitor claims, or possible hallucinations (e.g. "Cousins waiting on the porch"). Include options to confirm the event happened OR flag as hallucination & add context (NO reject button needed).
+  3. "observation_concern": behavioral observations or wellness cues (e.g. "Wasn't very talkative today", "Seemed tired"). Generate a short "follow_up_question" (e.g. "They weren't very talkative today — is this normal?") and 2-4 concise "custom_options" buttons.
 - Return valid JSON with keys:
   - "summary_text": 2-4 concise, neutral, factual sentences
   - "highlights": array of short strings (max 5)
-  - "indicators": object of simple counts/observations (e.g. engagement_note, topics)
-  - "review_items": array of notable prompts/cards for the caregiver to review, sorted urgent first (max 6). Each item has:
+  - "indicators": object of simple counts/observations
+  - "review_items": array of notable prompts/cards sorted urgent first (max 6). Each item has:
       - "kind": "concern" | "fact_review" | "follow_up" | "wellness_note"
+      - "item_type": "fact_candidate" | "event_claim" | "observation_concern" | "follow_up"
       - "urgency": "urgent" | "high" | "medium" | "low"
       - "title": short clear headline
       - "detail": concise factual quote or summary from the conversation
+      - "follow_up_question": optional direct question to ask the caregiver
+      - "custom_options": optional array of {"id", "label", "status": "verified"|"contextualized"|"acknowledged"|"resolved"|"dismissed"|"rejected", "target_category": "basic_facts"|"medical_info"|"personality"|"routines"|"family"|"caregiver_guidance", "fact_value": "", "guidance_template": "", "requires_note": false, "tone": "primary"|"warn"|"neutral"}
       - "suggested_action": brief practical caregiver next step
       - "source": "user_concern" | "assistant_concern" | "fact_review" | "post_session"
 """
+
+
+def _default_options_for_item_type(item_type: str, title: str, detail: str) -> tuple[str, list[dict[str, Any]]]:
+    if item_type == "event_claim":
+        return (
+            "Did this event actually happen, or might it be a recurring hallucination or perception?",
+            [
+                {
+                    "id": "confirm_event",
+                    "label": "Confirm Event Happened",
+                    "status": "verified",
+                    "target_category": "family",
+                    "tone": "primary",
+                    "requires_note": False,
+                },
+                {
+                    "id": "flag_hallucination",
+                    "label": "Flag as Hallucination & Add Context",
+                    "status": "contextualized",
+                    "target_category": "unverified_belief",
+                    "tone": "warn",
+                    "requires_note": True,
+                    "guidance_template": "Recurring perception; validate feelings gently without arguing and redirect warmly.",
+                },
+            ],
+        )
+    if item_type == "observation_concern":
+        low_title = title.lower()
+        if "talkative" in low_title or "brief" in low_title or "quiet" in low_title:
+            return (
+                "They weren't very talkative during this chat — is this normal for them?",
+                [
+                    {
+                        "id": "normal_quiet",
+                        "label": "Normal — Usually Quiet",
+                        "status": "verified",
+                        "target_category": "personality",
+                        "fact_value": "Naturally quiet and prefers shorter, relaxed conversations.",
+                        "tone": "primary",
+                        "requires_note": False,
+                    },
+                    {
+                        "id": "unusual_checkin",
+                        "label": "Unusual — Keep an Eye Out",
+                        "status": "contextualized",
+                        "target_category": "caregiver_guidance",
+                        "guidance_template": "Noticeably quieter than usual; keep pressure low and check comfort gently.",
+                        "tone": "warn",
+                        "requires_note": False,
+                    },
+                    {
+                        "id": "just_tired",
+                        "label": "Just Tired Today",
+                        "status": "acknowledged",
+                        "tone": "neutral",
+                        "requires_note": False,
+                    },
+                ],
+            )
+        return (
+            "How should the assistant treat this observation going forward?",
+            [
+                {
+                    "id": "mark_resolved",
+                    "label": "Checked In — All Okay",
+                    "status": "resolved",
+                    "tone": "primary",
+                    "requires_note": False,
+                },
+                {
+                    "id": "add_guidance",
+                    "label": "Add Companion Guidance",
+                    "status": "contextualized",
+                    "target_category": "caregiver_guidance",
+                    "guidance_template": f"Check gently on: {title}.",
+                    "tone": "warn",
+                    "requires_note": True,
+                },
+                {
+                    "id": "note_personality",
+                    "label": "Normal Pattern (Save to Personality)",
+                    "status": "verified",
+                    "target_category": "personality",
+                    "tone": "neutral",
+                    "requires_note": False,
+                },
+            ],
+        )
+    if item_type == "fact_candidate":
+        return (
+            "Would you like to save this detail to their Personalization profile?",
+            [
+                {
+                    "id": "verify_fact",
+                    "label": "Verify (True)",
+                    "status": "verified",
+                    "target_category": "basic_facts",
+                    "tone": "primary",
+                    "requires_note": False,
+                },
+                {
+                    "id": "add_context",
+                    "label": "Add Context",
+                    "status": "contextualized",
+                    "target_category": "caregiver_guidance",
+                    "tone": "warn",
+                    "requires_note": True,
+                },
+                {
+                    "id": "reject_fact",
+                    "label": "Reject (Misheard)",
+                    "status": "rejected",
+                    "tone": "neutral",
+                    "requires_note": False,
+                },
+            ],
+        )
+    return (
+        "",
+        [
+            {
+                "id": "resolve",
+                "label": "Mark Handled",
+                "status": "resolved",
+                "tone": "primary",
+                "requires_note": False,
+            },
+            {
+                "id": "add_context",
+                "label": "Add Guidance",
+                "status": "contextualized",
+                "target_category": "caregiver_guidance",
+                "tone": "warn",
+                "requires_note": True,
+            },
+        ],
+    )
 
 
 def _redact_clinical_text(text: str, flagged_phrases: list[str]) -> str:
@@ -106,13 +255,47 @@ def _redact_clinical_text(text: str, flagged_phrases: list[str]) -> str:
     return sanitized
 
 
+def _sanitize_custom_options(raw_options: Any, flagged_phrases: list[str]) -> list[dict[str, Any]]:
+    if not isinstance(raw_options, list):
+        return []
+    allowed_statuses = {"acknowledged", "resolved", "dismissed", "verified", "contextualized", "rejected"}
+    cleaned: list[dict[str, Any]] = []
+    for idx, opt in enumerate(raw_options[:5]):
+        if not isinstance(opt, dict):
+            continue
+        label = _redact_clinical_text(str(opt.get("label", "")).strip(), flagged_phrases)
+        if not label:
+            continue
+        status = str(opt.get("status", "acknowledged")).strip().lower()
+        if status not in allowed_statuses:
+            status = "acknowledged"
+        tone = str(opt.get("tone", "neutral")).strip().lower()
+        if tone not in {"primary", "warn", "neutral"}:
+            tone = "neutral"
+        cleaned.append(
+            {
+                "id": str(opt.get("id", f"opt_{idx + 1}")).strip() or f"opt_{idx + 1}",
+                "label": label[:48],
+                "status": status,
+                "target_category": str(opt.get("target_category", "")).strip().lower(),
+                "fact_value": _redact_clinical_text(str(opt.get("fact_value", "")).strip(), flagged_phrases)[:200],
+                "guidance_template": _redact_clinical_text(
+                    str(opt.get("guidance_template", "")).strip(), flagged_phrases
+                )[:200],
+                "requires_note": bool(opt.get("requires_note", False)),
+                "tone": tone,
+            }
+        )
+    return cleaned
+
+
 def _sanitize_review_items(
     raw_items: Any,
     flagged_phrases: list[str],
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     if not isinstance(raw_items, list):
         return []
-    cleaned: list[dict[str, str]] = []
+    cleaned: list[dict[str, Any]] = []
     for entry in raw_items:
         if not isinstance(entry, dict):
             continue
@@ -123,6 +306,14 @@ def _sanitize_review_items(
         kind = str(entry.get("kind", "follow_up")).strip().lower()
         if kind not in {"concern", "fact_review", "follow_up", "wellness_note"}:
             kind = "follow_up"
+        item_type = str(entry.get("item_type", "")).strip().lower()
+        if item_type not in {"fact_candidate", "event_claim", "observation_concern", "follow_up"}:
+            if kind == "fact_review":
+                item_type = "fact_candidate"
+            elif kind == "concern":
+                item_type = "observation_concern"
+            else:
+                item_type = "follow_up"
         urgency = str(entry.get("urgency", "medium")).strip().lower()
         if urgency not in _URGENCY_RANK:
             urgency = "medium"
@@ -133,12 +324,26 @@ def _sanitize_review_items(
             str(entry.get("suggested_action", "")).strip(),
             flagged_phrases,
         )
+        question = _redact_clinical_text(
+            str(entry.get("follow_up_question", "")).strip(),
+            flagged_phrases,
+        )
+        custom_options = _sanitize_custom_options(entry.get("custom_options"), flagged_phrases)
+        default_q, default_opts = _default_options_for_item_type(item_type, title, detail)
+        if not question:
+            question = default_q
+        if not custom_options:
+            custom_options = default_opts
+
         cleaned.append(
             {
                 "kind": kind,
+                "item_type": item_type,
                 "urgency": urgency,
                 "title": title[:120],
                 "detail": detail[:320],
+                "follow_up_question": question[:200],
+                "custom_options": custom_options,
                 "suggested_action": action[:160],
                 "source": source,
             }
@@ -150,35 +355,43 @@ def _sanitize_review_items(
 def _extract_local_review_items(
     turns: Sequence[TranscriptTurn],
     checkins: Sequence[dict[str, Any]],
-) -> list[dict[str, str]]:
-    """Deterministically surface urgent concerns and facts to review without an LLM."""
-    items: list[dict[str, str]] = []
+) -> list[dict[str, Any]]:
+    """Deterministically surface urgent concerns, events, observations, and facts to review."""
+    items: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
 
     def _add(
         *,
         kind: str,
+        item_type: str,
         urgency: str,
         title: str,
         detail: str,
         suggested_action: str,
         source: str,
+        follow_up_question: str = "",
+        custom_options: list[dict[str, Any]] | None = None,
     ) -> None:
         key = (title.lower(), detail[:80].lower())
         if key in seen_keys:
             return
         seen_keys.add(key)
+        default_q, default_opts = _default_options_for_item_type(item_type, title, detail)
         items.append(
             {
                 "kind": kind,
+                "item_type": item_type,
                 "urgency": urgency,
                 "title": title,
                 "detail": detail[:280],
+                "follow_up_question": follow_up_question or default_q,
+                "custom_options": custom_options if custom_options is not None else default_opts,
                 "suggested_action": suggested_action,
                 "source": source,
             }
         )
 
+    user_turns = [t for t in turns if t.role.lower() == "user" and t.text.strip()]
     for turn in turns:
         text = turn.text.strip()
         if not text:
@@ -190,6 +403,7 @@ def _extract_local_review_items(
                 if pattern.search(text):
                     _add(
                         kind="concern",
+                        item_type="observation_concern",
                         urgency="urgent",
                         title=title,
                         detail=f'Speaker said: "{text}"',
@@ -206,6 +420,7 @@ def _extract_local_review_items(
                 if pattern.search(text):
                     _add(
                         kind="concern",
+                        item_type="observation_concern",
                         urgency="high",
                         title=title,
                         detail=f'Speaker said: "{text}"',
@@ -214,25 +429,54 @@ def _extract_local_review_items(
                     )
                     matched_high = True
                     break
-            if not matched_high and _FACT_REVIEW_PATTERN.search(text):
+            if matched_high:
+                continue
+
+            if _EVENT_CLAIM_PATTERN.search(text):
                 _add(
                     kind="fact_review",
+                    item_type="event_claim",
                     urgency="medium",
-                    title="Detail worth confirming",
+                    title="Event or visitor mention",
+                    detail=f'Speaker said: "{text}"',
+                    suggested_action="Confirm whether this happened or add guidance if it may be a hallucination.",
+                    source="fact_review",
+                )
+            elif _FACT_REVIEW_PATTERN.search(text):
+                _add(
+                    kind="fact_review",
+                    item_type="fact_candidate",
+                    urgency="medium",
+                    title="Personal detail worth confirming",
                     detail=f'Speaker mentioned: "{text}"',
-                    suggested_action="Confirm or update profile notes if helpful.",
+                    suggested_action="Verify to add to Personalization or reject if misheard.",
                     source="fact_review",
                 )
         elif role == "assistant":
             if re.search(r"\b(check with|caregiver|reach out|take a moment to rest|drink some water)\b", text, re.IGNORECASE):
                 _add(
                     kind="follow_up",
+                    item_type="follow_up",
                     urgency="medium",
                     title="Assistant suggested a follow-up",
                     detail=f'Companion noted: "{text}"',
                     suggested_action="Review context in the session transcript.",
                     source="assistant_concern",
                 )
+
+    # Detect behavioral observation when speaker gave multiple very brief turns
+    if len(user_turns) >= 2:
+        avg_words = sum(len(t.text.split()) for t in user_turns) / len(user_turns)
+        if avg_words <= 6.0:
+            _add(
+                kind="wellness_note",
+                item_type="observation_concern",
+                urgency="low",
+                title="Wasn't very talkative today",
+                detail=f"Averaged {avg_words:.1f} words across {len(user_turns)} spoken turns in this session.",
+                suggested_action="Confirm whether brief replies are their usual style or worth checking on.",
+                source="post_session",
+            )
 
     for checkin in checkins:
         category = str(checkin.get("category", "check-in")).strip()
@@ -242,6 +486,7 @@ def _extract_local_review_items(
         is_high = any(p.search(response_text) for p, _, _ in _HIGH_CONCERN_PATTERNS)
         _add(
             kind="wellness_note",
+            item_type="observation_concern",
             urgency="high" if is_high else "low",
             title=f"Check-in note ({category})",
             detail=response_text,
@@ -381,7 +626,7 @@ class AnthropicPostSessionAnalyzer:
         client = anthropic.AsyncAnthropic(api_key=self.api_key)
         response = await client.messages.create(
             model=self.model,
-            max_tokens=768,
+            max_tokens=1024,
             system=_ANALYZER_SYSTEM_PROMPT,
             messages=[{"role": "user", "content": user_payload}],
         )
@@ -508,14 +753,14 @@ def build_post_session_analyzer(settings: Settings) -> PostSessionAnalyzer:
     if provider in {"", "local"}:
         return LocalTranscriptSummaryAnalyzer()
     if provider == "gemini":
-        api_key = settings.post_session_api_key.strip() or settings.gemini_api_key.strip()
+        api_key = settings.resolve_post_session_api_key()
         return GeminiPostSessionAnalyzer(
             api_key=api_key,
             model=settings.post_session_model,
         )
     if provider == "anthropic":
         return AnthropicPostSessionAnalyzer(
-            api_key=settings.post_session_api_key,
+            api_key=settings.resolve_post_session_api_key(),
             model=settings.post_session_model,
         )
     raise ValueError(

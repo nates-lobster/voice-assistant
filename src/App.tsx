@@ -7,6 +7,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   BookmarkCheck,
+  Calendar,
   Images,
   LayoutDashboard,
   MessageSquareText,
@@ -16,6 +17,10 @@ import {
 import type {
   AssessmentRun,
   AssessmentScore,
+  CalendarResponse,
+  CareChecklist,
+  CareTier,
+  CoachGameScoreInput,
   GalleryItem,
   KioskScene,
   LiveSnapshot,
@@ -24,6 +29,7 @@ import type {
   PatientFact,
   ReviewItem,
   ScenePayload,
+  ScheduledCheckin,
   SessionDetail,
   SessionRecord,
   SessionState,
@@ -31,8 +37,11 @@ import type {
 } from './types';
 import { bridgeApi, probeBridge, subscribeLiveEvents } from './lib/api';
 import {
+  PREVIEW_CALENDAR_CHECKINS,
   PREVIEW_CANDIDATES,
+  PREVIEW_CHECKLISTS,
   PREVIEW_FACTS,
+  PREVIEW_FREQUENCY_14D,
   PREVIEW_GALLERY,
   PREVIEW_LIVE,
   PREVIEW_REVIEW_ITEMS,
@@ -42,11 +51,16 @@ import {
   PREVIEW_SESSION_DETAILS,
 } from './lib/previewData';
 import { OverviewView, type ReviewItemOutcome } from './components/OverviewView';
-import { MemoryReviewView } from './components/MemoryReviewView';
+import { PersonalizationView } from './components/PersonalizationView';
+import { CalendarView } from './components/CalendarView';
 import { GalleryView } from './components/GalleryView';
 import { SessionsView } from './components/SessionsView';
 import { AssessmentsView } from './components/AssessmentsView';
 import { TabletScreen } from './components/TabletScreen';
+
+function todayIsoDate(): string {
+  return new Date().toISOString().slice(0, 10);
+}
 
 function getInitialRoute(): { view: ViewId; kiosk: boolean } {
   if (typeof window === 'undefined') return { view: 'overview', kiosk: false };
@@ -55,23 +69,35 @@ function getInitialRoute(): { view: ViewId; kiosk: boolean } {
   const kiosk = params.get('kiosk') === '1' || params.get('kiosk') === 'true';
   if (
     viewParam === 'tablet' ||
+    viewParam === 'calendar' ||
+    viewParam === 'personalization' ||
     viewParam === 'memory' ||
     viewParam === 'gallery' ||
     viewParam === 'sessions' ||
     viewParam === 'assessments'
   ) {
-    return { view: viewParam, kiosk };
+    return {
+      view: viewParam === 'memory' ? 'personalization' : viewParam,
+      kiosk,
+    };
   }
   return { view: 'overview', kiosk: false };
 }
 
 const NAV_ITEMS: Array<{ id: ViewId; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-  { id: 'memory', label: 'Memory Review', icon: BookmarkCheck },
-  { id: 'gallery', label: 'Gallery', icon: Images },
-  { id: 'sessions', label: 'Sessions', icon: MessageSquareText },
+  { id: 'calendar', label: 'Calendar & Check-Ins', icon: Calendar },
+  { id: 'personalization', label: 'Personalization', icon: BookmarkCheck },
   { id: 'assessments', label: 'Assessments', icon: Activity },
+  { id: 'sessions', label: 'Sessions', icon: MessageSquareText },
+  { id: 'gallery', label: 'Gallery', icon: Images },
   { id: 'tablet', label: 'Tablet Screen', icon: MonitorSmartphone },
+];
+
+const TIER_OPTIONS: Array<{ id: CareTier; label: string; hint: string }> = [
+  { id: 'coach', label: 'Coach', hint: 'Buddy + Brain Games' },
+  { id: 'helper', label: 'Helper', hint: 'Tasks & Checklists' },
+  { id: 'caretaker', label: 'Caretaker', hint: 'Full Memory Care' },
 ];
 
 export default function App() {
@@ -82,7 +108,7 @@ export default function App() {
   const [mode, setMode] = useState<'loading' | 'live' | 'preview'>('loading');
   const [sseConnected, setSseConnected] = useState(false);
 
-  const [appName, setAppName] = useState('Care Assistant');
+  const [careTier, setCareTier] = useState<CareTier>('caretaker');
   const [live, setLive] = useState<LiveSnapshot>(PREVIEW_LIVE);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
@@ -94,32 +120,56 @@ export default function App() {
   const [reviewItems, setReviewItems] = useState<ReviewItem[]>([]);
   const [scores, setScores] = useState<AssessmentScore[]>([]);
   const [runs, setRuns] = useState<AssessmentRun[]>([]);
+  const [selectedDate, setSelectedDate] = useState<string>(todayIsoDate);
+  const [calendar, setCalendar] = useState<CalendarResponse>({
+    date: todayIsoDate(),
+    scheduled_checkins: PREVIEW_CALENDAR_CHECKINS,
+    scheduled_jobs: [],
+    sessions_on_date: [],
+    frequency_14d: PREVIEW_FREQUENCY_14D,
+    total_sessions_7d: 14,
+    preferred_timing: null,
+    due_prompt_notes: PREVIEW_CALENDAR_CHECKINS,
+  });
+  const [checklists, setChecklists] = useState<CareChecklist[]>(PREVIEW_CHECKLISTS);
   const [refreshing, setRefreshing] = useState(false);
 
-  const loadLiveData = useCallback(async () => {
-    const [ov, sessRes, candRes, factsRes, assessRes, galleryRes, reviewRes] = await Promise.all([
-      bridgeApi.getOverview(),
-      bridgeApi.getSessions(),
-      bridgeApi.getCandidates(),
-      bridgeApi.getFacts(),
-      bridgeApi.getAssessments(),
-      bridgeApi.getGallery(),
-      bridgeApi.getReviewItems('pending'),
-    ]);
-    setAppName(ov.app_name || 'Care Assistant');
-    setLive(ov.live);
-    setSessions(sessRes.sessions);
-    setCandidates(candRes.candidates);
-    setFacts(factsRes.facts);
-    setScores(assessRes.scores);
-    setRuns(assessRes.runs);
-    setGalleryItems(galleryRes.items);
-    setReviewItems(reviewRes.items);
-    setSelectedSessionId((prev) => prev ?? sessRes.sessions[0]?.session_id ?? null);
-  }, []);
+  const loadLiveData = useCallback(
+    async (dateOverride?: string) => {
+      const targetDate = dateOverride ?? selectedDate;
+      const [ov, sessRes, candRes, factsRes, assessRes, galleryRes, reviewRes, calRes, chkRes] =
+        await Promise.all([
+          bridgeApi.getOverview(),
+          bridgeApi.getSessions(),
+          bridgeApi.getCandidates(),
+          bridgeApi.getFacts(),
+          bridgeApi.getAssessments(),
+          bridgeApi.getGallery(),
+          bridgeApi.getReviewItems('pending'),
+          bridgeApi.getCalendar(targetDate),
+          bridgeApi.getChecklists(true),
+        ]);
+      const resolvedTier = (ov.care_tier ?? ov.live.care_tier ?? 'caretaker') as CareTier;
+      if (resolvedTier === 'coach' || resolvedTier === 'helper' || resolvedTier === 'caretaker') {
+        setCareTier(resolvedTier);
+      }
+      setLive(ov.live);
+      setSessions(sessRes.sessions);
+      setCandidates(candRes.candidates);
+      setFacts(factsRes.facts);
+      setScores(assessRes.scores);
+      setRuns(assessRes.runs);
+      setGalleryItems(galleryRes.items);
+      setReviewItems(reviewRes.items);
+      setCalendar(calRes);
+      setChecklists(chkRes.checklists);
+      setSelectedSessionId((prev) => prev ?? sessRes.sessions[0]?.session_id ?? null);
+    },
+    [selectedDate]
+  );
 
   const loadPreviewData = useCallback(() => {
-    setAppName('Care Assistant');
+    setCareTier('caretaker');
     setLive(PREVIEW_LIVE);
     setSessions(PREVIEW_SESSIONS);
     setCandidates(PREVIEW_CANDIDATES);
@@ -128,6 +178,22 @@ export default function App() {
     setReviewItems(PREVIEW_REVIEW_ITEMS);
     setScores(PREVIEW_SCORES);
     setRuns(PREVIEW_RUNS);
+    setCalendar({
+      date: todayIsoDate(),
+      scheduled_checkins: PREVIEW_CALENDAR_CHECKINS,
+      scheduled_jobs: [],
+      sessions_on_date: PREVIEW_SESSIONS.filter((s) => s.started_at.startsWith(todayIsoDate())),
+      frequency_14d: PREVIEW_FREQUENCY_14D,
+      total_sessions_7d: 14,
+      preferred_timing: {
+        pref_key: 'adaptive_proactive_timing',
+        pref_value: { preferred_hour: 9 },
+        rationale: 'Morning check-ins around 09:00 align with sunroom tea routine.',
+        updated_at: '2026-12-28T09:00:00Z',
+      },
+      due_prompt_notes: PREVIEW_CALENDAR_CHECKINS.filter((c) => c.status === 'scheduled'),
+    });
+    setChecklists(PREVIEW_CHECKLISTS);
     setSelectedSessionId((prev) => prev ?? PREVIEW_SESSIONS[0]?.session_id ?? null);
   }, []);
 
@@ -244,8 +310,17 @@ export default function App() {
   }, [mode, selectedSessionId]);
 
   const handleNavigate = (nextView: ViewId, sessionId?: string) => {
-    setView(nextView);
+    setView(nextView === 'memory' ? 'personalization' : nextView);
     if (sessionId) setSelectedSessionId(sessionId);
+  };
+
+  const handleSelectTier = async (nextTier: CareTier) => {
+    setCareTier(nextTier);
+    setLive((prev) => ({ ...prev, care_tier: nextTier }));
+    if (mode === 'live') {
+      await bridgeApi.setTier(nextTier);
+      await loadLiveData();
+    }
   };
 
   const handleRefresh = async () => {
@@ -256,6 +331,253 @@ export default function App() {
     } finally {
       setRefreshing(false);
     }
+  };
+
+  const handleSelectCalendarDate = async (nextDate: string) => {
+    setSelectedDate(nextDate);
+    if (mode === 'live') {
+      const cal = await bridgeApi.getCalendar(nextDate);
+      setCalendar(cal);
+    } else {
+      setCalendar((prev) => ({
+        ...prev,
+        date: nextDate,
+        sessions_on_date: sessions.filter((s) => s.started_at.startsWith(nextDate)),
+      }));
+    }
+  };
+
+  const handleAddCheckin = async (payload: {
+    title: string;
+    scheduled_at: string;
+    recurrence: string;
+    prompt_note: string;
+    category: string;
+    priority: string;
+  }) => {
+    if (mode === 'live') {
+      await bridgeApi.addCheckin(payload);
+      await loadLiveData();
+      return;
+    }
+    const now = new Date().toISOString();
+    const created: ScheduledCheckin = {
+      id: Date.now(),
+      ...payload,
+      status: 'scheduled',
+      auto_adjusted: false,
+      auto_reason: '',
+      created_by: 'caregiver',
+      created_at: now,
+      updated_at: now,
+    };
+    setCalendar((prev) => ({
+      ...prev,
+      scheduled_checkins: [...prev.scheduled_checkins, created],
+      due_prompt_notes: [...prev.due_prompt_notes, created],
+    }));
+  };
+
+  const handleUpdateCheckin = async (
+    checkinId: number,
+    status: 'scheduled' | 'completed' | 'skipped'
+  ) => {
+    if (mode === 'live') {
+      await bridgeApi.updateCheckin(checkinId, { status });
+      await loadLiveData();
+      return;
+    }
+    setCalendar((prev) => ({
+      ...prev,
+      scheduled_checkins: prev.scheduled_checkins.map((c) =>
+        c.id === checkinId ? { ...c, status } : c
+      ),
+      due_prompt_notes: prev.due_prompt_notes.filter((c) => c.id !== checkinId),
+    }));
+  };
+
+  const handleDeleteCheckin = async (checkinId: number) => {
+    if (mode === 'live') {
+      await bridgeApi.deleteCheckin(checkinId);
+      await loadLiveData();
+      return;
+    }
+    setCalendar((prev) => ({
+      ...prev,
+      scheduled_checkins: prev.scheduled_checkins.filter((c) => c.id !== checkinId),
+      due_prompt_notes: prev.due_prompt_notes.filter((c) => c.id !== checkinId),
+    }));
+  };
+
+  const handleAutoAdjustCalendar = async () => {
+    if (mode === 'live') {
+      const res = await bridgeApi.autoAdjustCalendar();
+      await loadLiveData();
+      return res;
+    }
+    setCalendar((prev) => ({
+      ...prev,
+      scheduled_checkins: prev.scheduled_checkins.map((c) =>
+        c.recurrence === 'routine_auto' && c.status === 'scheduled'
+          ? {
+              ...c,
+              auto_adjusted: true,
+              auto_reason: 'Shifted toward preferred 09:00 routine engagement window.',
+            }
+          : c
+      ),
+    }));
+    return { adjusted_count: 1, preferred_hour: 9, rationale: 'Adjusted toward 09:00 active window.' };
+  };
+
+  const handleSeedChecklists = async () => {
+    if (mode === 'live') {
+      const res = await bridgeApi.getChecklists(true);
+      setChecklists(res.checklists);
+      return;
+    }
+    setChecklists(PREVIEW_CHECKLISTS);
+  };
+
+  const handleUpsertChecklist = async (payload: {
+    title: string;
+    trigger_hint?: string;
+    items: Array<{ id: string; label: string; checked: boolean }>;
+    tier?: CareTier;
+  }) => {
+    if (mode === 'live') {
+      await bridgeApi.upsertChecklist(payload);
+      await loadLiveData();
+      return;
+    }
+    setChecklists((prev) => [
+      ...prev,
+      {
+        id: Date.now(),
+        title: payload.title,
+        trigger_hint: payload.trigger_hint ?? '',
+        items: payload.items,
+        tier: payload.tier ?? 'helper',
+        enabled: true,
+        last_completed_at: null,
+      },
+    ]);
+  };
+
+  const handleToggleChecklistItem = async (
+    checklistId: number,
+    itemId?: string,
+    resetAll = false
+  ) => {
+    if (mode === 'live') {
+      const res = await bridgeApi.toggleChecklistItem(checklistId, {
+        item_id: itemId,
+        reset_all: resetAll,
+      });
+      setChecklists((prev) => prev.map((c) => (c.id === checklistId ? res.checklist : c)));
+      setLive((prev) => {
+        if (prev.scene !== 'checklist') return prev;
+        return { ...prev, scene_payload: { ...prev.scene_payload, checklist: res.checklist } };
+      });
+      return;
+    }
+    setChecklists((prev) =>
+      prev.map((chk) => {
+        if (chk.id !== checklistId) return chk;
+        const nextItems = chk.items.map((it) =>
+          resetAll
+            ? { ...it, checked: false }
+            : it.id === itemId
+              ? { ...it, checked: !it.checked }
+              : it
+        );
+        const updated = { ...chk, items: nextItems };
+        setLive((livePrev) =>
+          livePrev.scene === 'checklist' && livePrev.scene_payload?.checklist?.id === checklistId
+            ? { ...livePrev, scene_payload: { ...livePrev.scene_payload, checklist: updated } }
+            : livePrev
+        );
+        return updated;
+      })
+    );
+  };
+
+  const handleDeleteChecklist = async (checklistId: number) => {
+    if (mode === 'live') {
+      await bridgeApi.deleteChecklist(checklistId);
+      await loadLiveData();
+      return;
+    }
+    setChecklists((prev) => prev.filter((c) => c.id !== checklistId));
+  };
+
+  const handleShowChecklistOnTablet = (checklist: CareChecklist) => {
+    const scenePayload: ScenePayload = { checklist };
+    setLive((prev) => ({
+      ...prev,
+      state: prev.state === 'idle' || prev.state === 'ended' ? 'listening' : prev.state,
+      scene: 'checklist',
+      scene_payload: { ...(prev.scene_payload ?? {}), ...scenePayload },
+      updated_at: new Date().toISOString(),
+    }));
+    if (mode === 'live') {
+      void bridgeApi.setTabletScene('checklist', scenePayload).catch(() => {});
+    }
+    setView('tablet');
+  };
+
+  const handleTriggerCallPreview = (callMode: 'voice' | 'video', caller: string) => {
+    const label = callMode === 'video' ? `${caller} (Video)` : caller;
+    const scenePayload: ScenePayload = { caller: label };
+    setLive((prev) => ({
+      ...prev,
+      state: 'listening',
+      scene: 'incoming_call',
+      scene_payload: { ...(prev.scene_payload ?? {}), ...scenePayload },
+      updated_at: new Date().toISOString(),
+    }));
+    if (mode === 'live') {
+      void bridgeApi.setTabletScene('incoming_call', scenePayload).catch(() => {});
+    }
+    setView('tablet');
+  };
+
+  const handleSaveGameScore = async (payload: CoachGameScoreInput) => {
+    if (mode === 'live') {
+      await bridgeApi.submitGameScore(payload);
+      await loadLiveData();
+      return;
+    }
+    const now = new Date().toISOString();
+    const runId = `game-${Date.now()}`;
+    setRuns((prev) => [
+      {
+        run_id: runId,
+        session_id: live.session_id ?? 'demo',
+        protocol_id: payload.game_type,
+        protocol_version: '1.0',
+        status: 'scored',
+        started_at: now,
+        ended_at: now,
+        exchange_transcript: [],
+        adherence_notes: 'Completed on tablet Coach game panel.',
+      },
+      ...prev,
+    ]);
+    setScores((prev) => [
+      {
+        id: Date.now(),
+        run_id: runId,
+        protocol_id: payload.game_type,
+        protocol_version: '1.0',
+        scored_at: now,
+        analyzer_model: 'tablet-game-v1',
+        metrics: payload.metrics,
+        rationale: payload.rationale,
+        summary_text: payload.summary_text,
+      },
+      ...prev,
+    ]);
   };
 
   const handleReviewCandidate = async (
@@ -323,14 +645,16 @@ export default function App() {
   const handleReviewItemAction = async (
     itemId: number,
     status: ReviewItemOutcome,
-    options?: { caregiver_note?: string; fact_value?: string }
+    options?: { caregiver_note?: string; fact_value?: string; selected_option_label?: string }
   ) => {
     const note = options?.caregiver_note?.trim() ?? '';
+    const selectedLabel = options?.selected_option_label?.trim() ?? '';
     if (mode === 'live') {
       await bridgeApi.actOnReviewItem(itemId, {
         status,
         caregiver_note: note,
         fact_value: options?.fact_value,
+        selected_option_label: selectedLabel,
       });
       await loadLiveData();
       return;
@@ -340,7 +664,13 @@ export default function App() {
     setReviewItems((prev) =>
       prev.map((item) =>
         item.id === itemId
-          ? { ...item, status, caregiver_note: note || item.caregiver_note, reviewed_at: now }
+          ? {
+              ...item,
+              status,
+              caregiver_note: note || item.caregiver_note,
+              caregiver_response_label: selectedLabel || item.caregiver_response_label,
+              reviewed_at: now,
+            }
           : item
       )
     );
@@ -355,7 +685,7 @@ export default function App() {
         ...prev.filter((f) => f.fact_key !== factKey),
         {
           fact_key: factKey,
-          category: 'personal',
+          category: target.item_type === 'event_claim' ? 'family' : 'basic_facts',
           fact_value: note ? `${factVal} (${note})` : factVal,
           source: 'caregiver_verified',
           updated_at: now,
@@ -367,12 +697,12 @@ export default function App() {
           id: 9000 + target.id,
           session_id: target.session_id,
           proposed_key: `context_${target.id}`,
-          category: target.kind === 'fact_review' ? 'unverified_belief' : 'caregiver_guidance',
+          category: target.item_type === 'event_claim' ? 'unverified_belief' : 'caregiver_guidance',
           proposed_value: target.title,
           confidence: 'needs_context',
           speaker_context: target.detail,
           status: 'contextualized',
-          caregiver_note: note,
+          caregiver_note: note || selectedLabel,
           created_at: now,
           reviewed_at: now,
         },
@@ -515,7 +845,12 @@ export default function App() {
               ],
             }
           : resolvedScene === 'assessment_neutral'
-            ? { weather, label: 'Take your time' }
+            ? {
+                weather,
+                phase_label: 'Trial 1 — Recall Words',
+                await_manual_continue: true,
+                instruction: 'Say every word you remember out loud, then tap Continue.',
+              }
             : { weather };
       return {
         ...prev,
@@ -533,6 +868,7 @@ export default function App() {
     paused?: boolean;
     id?: string;
     label?: string;
+    prompt_text?: string;
   }) => {
     if (mode === 'live') {
       void bridgeApi.sendAction(payload).catch(() => {});
@@ -545,6 +881,8 @@ export default function App() {
       handleSimulateState(payload.paused ? 'paused' : 'listening', 'active', '');
     } else if (payload.type === 'end_session') {
       handleSimulateState('idle', 'idle', '');
+    } else if (payload.type === 'assessment_continue') {
+      handleSimulateState('responding', 'active', '');
     } else if (payload.type === 'choice_selected') {
       setLive((prev) => ({
         ...prev,
@@ -570,7 +908,8 @@ export default function App() {
     (r) => r.urgency === 'urgent' || r.urgency === 'high'
   ).length;
   const overviewPayload: OverviewPayload = {
-    app_name: appName,
+    app_name: 'Memory Assistant',
+    care_tier: careTier,
     db_connected: mode === 'live',
     live,
     counts: {
@@ -581,10 +920,13 @@ export default function App() {
       pending_review_items: pendingReviewItems.length,
       urgent_review_items: urgentReviewCount,
       gallery_items: galleryItems.length,
+      due_checkins: calendar.due_prompt_notes.length,
+      checklists: checklists.length,
     },
     latest_summary: sessions.find((s) => s.summary)?.summary ?? null,
     pending_candidates: pendingCandidates.slice(0, 6),
     review_items: pendingReviewItems,
+    due_checkins: calendar.due_prompt_notes,
     recent_sessions: sessions,
   };
 
@@ -594,9 +936,12 @@ export default function App() {
         live={live}
         kiosk={kiosk}
         previewMode={mode === 'preview'}
+        careTier={careTier}
         onExit={() => setView('overview')}
         onAction={handleTabletAction}
         onSimulateState={mode === 'preview' ? handleSimulateState : undefined}
+        onToggleChecklistItem={handleToggleChecklistItem}
+        onSaveGameScore={handleSaveGameScore}
       />
     );
   }
@@ -604,20 +949,47 @@ export default function App() {
   return (
     <div className="flex min-h-screen flex-col bg-[#f8fafc] md:flex-row">
       {/* Sidebar navigation */}
-      <aside className="flex w-full flex-col border-b border-slate-200 bg-white md:w-60 md:shrink-0 md:border-b-0 md:border-r">
+      <aside className="flex w-full flex-col border-b border-slate-200 bg-white md:w-64 md:shrink-0 md:border-b-0 md:border-r">
         <div className="flex h-16 items-center px-6">
           <button
             type="button"
             onClick={() => setView('overview')}
             className="font-display text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
           >
-            Care Assistant
+            Memory Assistant
           </button>
+        </div>
+
+        {/* 3-Tier Switcher */}
+        <div className="px-4 pb-4">
+          <div className="mb-1.5 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+            Companion Tier
+          </div>
+          <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1" role="group" aria-label="Companion tier">
+            {TIER_OPTIONS.map((t) => {
+              const selected = careTier === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => void handleSelectTier(t.id)}
+                  title={t.hint}
+                  className={`rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    selected
+                      ? 'bg-white text-teal-800 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <nav className="flex gap-1 overflow-x-auto px-3 pb-3 md:flex-col md:overflow-visible md:pb-6" aria-label="Main navigation">
           {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
-            const active = view === id;
+            const active = view === id || (id === 'personalization' && view === 'memory');
             return (
               <button
                 key={id}
@@ -649,7 +1021,9 @@ export default function App() {
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-16 items-center justify-between gap-6 border-b border-slate-200 bg-white px-6 lg:px-10">
           <div className="truncate text-sm text-slate-500">
-            {mode === 'preview' ? 'Preview dataset · Connect local bridge for live SQLite records' : `${appName} · Local SQLite`}
+            {mode === 'preview'
+              ? 'Preview dataset · Connect local bridge for live SQLite records'
+              : `Memory Assistant · Local SQLite · ${careTier[0].toUpperCase()}${careTier.slice(1)} Tier`}
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
@@ -680,11 +1054,31 @@ export default function App() {
           ) : view === 'overview' ? (
             <OverviewView
               overview={overviewPayload}
+              careTier={careTier}
               onNavigate={handleNavigate}
               onReviewItemAction={handleReviewItemAction}
             />
-          ) : view === 'memory' ? (
-            <MemoryReviewView
+          ) : view === 'calendar' ? (
+            <CalendarView
+              calendar={calendar}
+              selectedDate={selectedDate}
+              careTier={careTier}
+              checklists={checklists}
+              onSelectDate={(d) => void handleSelectCalendarDate(d)}
+              onAddCheckin={handleAddCheckin}
+              onUpdateCheckin={handleUpdateCheckin}
+              onDeleteCheckin={handleDeleteCheckin}
+              onAutoAdjust={handleAutoAdjustCalendar}
+              onSeedChecklists={handleSeedChecklists}
+              onUpsertChecklist={handleUpsertChecklist}
+              onToggleChecklistItem={handleToggleChecklistItem}
+              onDeleteChecklist={handleDeleteChecklist}
+              onShowChecklistOnTablet={handleShowChecklistOnTablet}
+              onTriggerCallPreview={handleTriggerCallPreview}
+              onNavigate={handleNavigate}
+            />
+          ) : view === 'personalization' || view === 'memory' ? (
+            <PersonalizationView
               candidates={candidates}
               facts={facts}
               onReview={handleReviewCandidate}

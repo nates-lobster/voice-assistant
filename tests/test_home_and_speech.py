@@ -115,7 +115,7 @@ class HomeAndSpeechTests(unittest.TestCase):
             }
             self.assertEqual(
                 set(tools.keys()),
-                {"go_home", "play_music", "show_videos", "show_gallery", "tell_joke", "set_timer"},
+                {"go_home", "play_music", "show_videos", "show_gallery", "tell_joke", "set_timer", "show_checklist"},
             )
 
             # Jokes rotate without immediate repeat

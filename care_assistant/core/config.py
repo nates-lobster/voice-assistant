@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,16 +11,18 @@ from pathlib import Path
 _PLACEHOLDER_KEYS = {"", "MY_GEMINI_API_KEY", "YOUR_API_KEY_HERE"}
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
+_CARE_TIERS = {"coach", "helper", "caretaker"}
 _VOICE_PIPELINE_MODES = {"unified", "segmented"}
 _STT_PROVIDERS = {"deepgram", "assemblyai", "faster_whisper", "groq"}
 _CASCADE_LLM_PROVIDERS = {"gemini", "anthropic", "openai_compat", "groq"}
-_TTS_PROVIDERS = {"cartesia", "deepgram", "elevenlabs", "piper", "kokoro"}
+_TTS_PROVIDERS = {"cartesia", "deepgram", "elevenlabs", "piper", "kokoro", "polly"}
 _TURN_DETECTION_MODES = {"silence", "smart_turn"}
 _REASONING_EFFORT_VALUES = {"", "none", "default", "low", "medium", "high"}
 _KEYLESS_STT_PROVIDERS = {"faster_whisper"}
 _KEYLESS_TTS_PROVIDERS = {"piper", "kokoro"}
 _PIPER_SYNTHESIS_MODES = {"turn", "sentence"}
 _DEFAULT_FILLER_PHRASES = ("Got it.", "One sec.", "Let me check.")
+_ENV_REF_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 class ConfigError(ValueError):
@@ -50,11 +53,24 @@ class Settings:
     """Central runtime configuration loaded from `.env`."""
 
     app_name: str = "care-assistant"
+    care_tier: str = "caretaker"
+    # Central provider secrets
     gemini_api_key: str = ""
+    anthropic_api_key: str = ""
+    openai_api_key: str = ""
+    groq_api_key: str = ""
+    deepgram_api_key: str = ""
+    assemblyai_api_key: str = ""
+    cartesia_api_key: str = ""
+    elevenlabs_api_key: str = ""
+    brave_api_key: str = ""
+    aws_access_key_id: str = ""
+    aws_secret_access_key: str = ""
+    aws_region: str = "us-east-1"
+
     gemini_live_model: str = ""
     gemini_live_voice: str = ""
     voice_pipeline_mode: str = "unified"
-    groq_api_key: str = ""
     stt_provider: str = ""
     stt_api_key: str = ""
     stt_model: str = ""
@@ -109,7 +125,6 @@ class Settings:
     web_host: str = "127.0.0.1"
     web_port: int = 8765
     web_static_dir: Path = Path("dist")
-    brave_api_key: str = ""
     sync_server_url: str = ""
     sync_device_id: str = ""
     sync_device_token: str = ""
@@ -120,6 +135,50 @@ class Settings:
     scheduler_max_proactive_per_day: int = 3
     log_level: str = "INFO"
     environment: str = "dev"
+
+    def resolve_stt_api_key(self) -> str:
+        explicit = self.stt_api_key.strip()
+        if explicit not in _PLACEHOLDER_KEYS:
+            return explicit
+        return {
+            "groq": self.groq_api_key.strip(),
+            "deepgram": self.deepgram_api_key.strip(),
+            "assemblyai": self.assemblyai_api_key.strip(),
+        }.get(self.stt_provider, "")
+
+    def resolve_cascade_llm_api_key(self) -> str:
+        explicit = self.cascade_llm_api_key.strip()
+        if explicit not in _PLACEHOLDER_KEYS:
+            return explicit
+        return {
+            "gemini": self.gemini_api_key.strip(),
+            "groq": self.groq_api_key.strip(),
+            "anthropic": self.anthropic_api_key.strip(),
+            "openai_compat": self.openai_api_key.strip(),
+        }.get(self.cascade_llm_provider, "")
+
+    def resolve_tts_api_key(self) -> str:
+        explicit = self.tts_api_key.strip()
+        if explicit not in _PLACEHOLDER_KEYS:
+            return explicit
+        return {
+            "cartesia": self.cartesia_api_key.strip(),
+            "deepgram": self.deepgram_api_key.strip(),
+            "elevenlabs": self.elevenlabs_api_key.strip(),
+            "polly": self.aws_access_key_id.strip(),
+        }.get(self.tts_provider, "")
+
+    def resolve_post_session_api_key(self) -> str:
+        explicit = self.post_session_api_key.strip()
+        if explicit not in _PLACEHOLDER_KEYS:
+            return explicit
+        provider = self.post_session_provider.strip().lower()
+        return {
+            "gemini": self.gemini_api_key.strip(),
+            "anthropic": self.anthropic_api_key.strip(),
+            "openai": self.openai_api_key.strip(),
+            "groq": self.groq_api_key.strip(),
+        }.get(provider, "")
 
     def validate_for_live_voice(self) -> None:
         """Raise ConfigError with actionable guidance before opening a live session."""
@@ -151,17 +210,12 @@ class Settings:
                 "VOICE_PIPELINE_MODE=segmented requires STT_PROVIDER "
                 "(deepgram | assemblyai | faster_whisper | groq)."
             )
-        elif self.stt_provider == "groq":
-            resolved_stt = self.stt_api_key.strip() or self.groq_api_key.strip()
-            if resolved_stt in _PLACEHOLDER_KEYS:
-                errors.append(
-                    "Missing STT_API_KEY (or GROQ_API_KEY) for STT_PROVIDER=groq."
-                )
-        elif (
-            self.stt_provider not in _KEYLESS_STT_PROVIDERS
-            and self.stt_api_key.strip() in _PLACEHOLDER_KEYS
-        ):
-            errors.append(f"Missing STT_API_KEY for STT_PROVIDER={self.stt_provider}.")
+        elif self.stt_provider not in _KEYLESS_STT_PROVIDERS:
+            if self.resolve_stt_api_key() in _PLACEHOLDER_KEYS:
+                if self.stt_provider == "groq":
+                    errors.append("Missing STT_API_KEY (or GROQ_API_KEY) for STT_PROVIDER=groq.")
+                else:
+                    errors.append(f"Missing STT_API_KEY for STT_PROVIDER={self.stt_provider}.")
 
         if self.cascade_llm_provider not in _CASCADE_LLM_PROVIDERS:
             errors.append(
@@ -169,25 +223,25 @@ class Settings:
                 "(gemini | anthropic | openai_compat | groq)."
             )
         elif self.cascade_llm_provider == "gemini":
-            resolved = self.cascade_llm_api_key.strip() or self.gemini_api_key.strip()
-            if resolved in _PLACEHOLDER_KEYS:
+            if self.resolve_cascade_llm_api_key() in _PLACEHOLDER_KEYS:
                 errors.append(
                     "Missing CASCADE_LLM_API_KEY (or GOOGLE_API_KEY/GEMINI_API_KEY) "
                     "for CASCADE_LLM_PROVIDER=gemini."
                 )
         elif self.cascade_llm_provider == "groq":
-            resolved = self.cascade_llm_api_key.strip() or self.groq_api_key.strip()
-            if resolved in _PLACEHOLDER_KEYS:
+            if self.resolve_cascade_llm_api_key() in _PLACEHOLDER_KEYS:
                 errors.append(
                     "Missing CASCADE_LLM_API_KEY (or GROQ_API_KEY) "
                     "for CASCADE_LLM_PROVIDER=groq."
                 )
         elif self.cascade_llm_provider == "anthropic":
-            if self.cascade_llm_api_key.strip() in _PLACEHOLDER_KEYS:
-                errors.append("Missing CASCADE_LLM_API_KEY for CASCADE_LLM_PROVIDER=anthropic.")
+            if self.resolve_cascade_llm_api_key() in _PLACEHOLDER_KEYS:
+                errors.append(
+                    "Missing CASCADE_LLM_API_KEY (or ANTHROPIC_API_KEY) for CASCADE_LLM_PROVIDER=anthropic."
+                )
         elif self.cascade_llm_provider == "openai_compat":
             if (
-                self.cascade_llm_api_key.strip() in _PLACEHOLDER_KEYS
+                self.resolve_cascade_llm_api_key() in _PLACEHOLDER_KEYS
                 and not self.cascade_llm_base_url.strip()
             ):
                 errors.append(
@@ -204,11 +258,20 @@ class Settings:
         if self.tts_provider not in _TTS_PROVIDERS:
             errors.append(
                 "VOICE_PIPELINE_MODE=segmented requires TTS_PROVIDER "
-                "(cartesia | deepgram | elevenlabs | piper | kokoro)."
+                "(cartesia | deepgram | elevenlabs | piper | kokoro | polly)."
             )
+        elif self.tts_provider == "polly":
+            has_aws = (
+                self.aws_access_key_id.strip() not in _PLACEHOLDER_KEYS
+                and self.aws_secret_access_key.strip() not in _PLACEHOLDER_KEYS
+            )
+            if not has_aws and self.tts_api_key.strip() in _PLACEHOLDER_KEYS:
+                errors.append(
+                    "Missing AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (or TTS_API_KEY) for TTS_PROVIDER=polly."
+                )
         elif (
             self.tts_provider not in _KEYLESS_TTS_PROVIDERS
-            and self.tts_api_key.strip() in _PLACEHOLDER_KEYS
+            and self.resolve_tts_api_key() in _PLACEHOLDER_KEYS
         ):
             errors.append(f"Missing TTS_API_KEY for TTS_PROVIDER={self.tts_provider}.")
 
@@ -234,12 +297,28 @@ class Settings:
         """Return safe diagnostics without exposing any API keys or secrets."""
         return {
             "app_name": self.app_name,
+            "care_tier": self.care_tier,
             "environment": self.environment,
             "log_level": self.log_level,
             "api_key_configured": self.gemini_api_key.strip() not in _PLACEHOLDER_KEYS,
             "gemini_live_model": self.gemini_live_model or "(pipecat default)",
             "gemini_live_voice": self.gemini_live_voice or "(default)",
             "voice_pipeline_mode": self.voice_pipeline_mode,
+            "provider_keys_configured": {
+                "gemini": self.gemini_api_key.strip() not in _PLACEHOLDER_KEYS,
+                "anthropic": self.anthropic_api_key.strip() not in _PLACEHOLDER_KEYS,
+                "openai": self.openai_api_key.strip() not in _PLACEHOLDER_KEYS,
+                "groq": self.groq_api_key.strip() not in _PLACEHOLDER_KEYS,
+                "deepgram": self.deepgram_api_key.strip() not in _PLACEHOLDER_KEYS,
+                "assemblyai": self.assemblyai_api_key.strip() not in _PLACEHOLDER_KEYS,
+                "cartesia": self.cartesia_api_key.strip() not in _PLACEHOLDER_KEYS,
+                "elevenlabs": self.elevenlabs_api_key.strip() not in _PLACEHOLDER_KEYS,
+                "brave": self.brave_api_key.strip() not in _PLACEHOLDER_KEYS,
+                "aws": (
+                    self.aws_access_key_id.strip() not in _PLACEHOLDER_KEYS
+                    and self.aws_secret_access_key.strip() not in _PLACEHOLDER_KEYS
+                ),
+            },
             "groq_api_key_configured": self.groq_api_key.strip() not in _PLACEHOLDER_KEYS,
             "brave_api_key_configured": self.brave_api_key.strip() not in _PLACEHOLDER_KEYS,
             "stt_provider": self.stt_provider or "(unset)",
@@ -257,26 +336,11 @@ class Settings:
             "turn_detection_mode": self.turn_detection_mode,
             "vad_stop_secs": self.vad_stop_secs,
             "cascade_keys_configured": {
-                "stt": (
-                    self.stt_api_key.strip() not in _PLACEHOLDER_KEYS
-                    or (
-                        self.stt_provider == "groq"
-                        and self.groq_api_key.strip() not in _PLACEHOLDER_KEYS
-                    )
-                ),
-                "cascade_llm": (
-                    self.cascade_llm_api_key.strip() not in _PLACEHOLDER_KEYS
-                    or (
-                        self.cascade_llm_provider == "gemini"
-                        and self.gemini_api_key.strip() not in _PLACEHOLDER_KEYS
-                    )
-                    or (
-                        self.cascade_llm_provider == "groq"
-                        and self.groq_api_key.strip() not in _PLACEHOLDER_KEYS
-                    )
-                ),
+                "stt": self.stt_provider in _KEYLESS_STT_PROVIDERS
+                or self.resolve_stt_api_key() not in _PLACEHOLDER_KEYS,
+                "cascade_llm": self.resolve_cascade_llm_api_key() not in _PLACEHOLDER_KEYS,
                 "tts": self.tts_provider in _KEYLESS_TTS_PROVIDERS
-                or self.tts_api_key.strip() not in _PLACEHOLDER_KEYS,
+                or self.resolve_tts_api_key() not in _PLACEHOLDER_KEYS,
             },
             "silence_timeout_ms": self.silence_timeout_ms,
             "allow_barge_in": self.allow_barge_in,
@@ -353,6 +417,29 @@ def _fallback_parse_dotenv(env_path: Path) -> None:
             os.environ[key] = value
 
 
+def _expand_env_vars(raw: str, source: Mapping[str, str], *, _depth: int = 0) -> str:
+    """Expand `${VAR_NAME}` references cleanly using `source` without cyclic loops."""
+    if "${" not in raw or _depth >= 4:
+        return raw
+
+    def _replace(match: re.Match[str]) -> str:
+        ref_key = match.group(1)
+        ref_val = source.get(ref_key, "")
+        if ref_val and "${" in ref_val and ref_key != raw:
+            return _expand_env_vars(ref_val, source, _depth=_depth + 1)
+        return ref_val
+
+    return _ENV_REF_PATTERN.sub(_replace, raw)
+
+
+def _get_str(source: Mapping[str, str], key: str, default: str = "") -> str:
+    raw = source.get(key)
+    if raw is None:
+        return default
+    expanded = _expand_env_vars(raw, source).strip()
+    return expanded if expanded else default
+
+
 def _parse_bool(raw: str | None, *, default: bool, key: str) -> bool:
     if raw is None or raw.strip() == "":
         return default
@@ -401,13 +488,31 @@ def load_settings(
 
     source: Mapping[str, str] = os.environ if environ is None else environ
 
-    app_name = source.get("APP_NAME", "").strip() or "care-assistant"
-    google_key = source.get("GOOGLE_API_KEY", "").strip()
-    gemini_key = source.get("GEMINI_API_KEY", "").strip()
-    resolved_api_key = google_key if google_key not in _PLACEHOLDER_KEYS else gemini_key
+    app_name = _get_str(source, "APP_NAME", "care-assistant")
+    care_tier = _get_str(source, "CARE_TIER", "caretaker").lower()
+    if care_tier not in _CARE_TIERS:
+        raise ConfigError(
+            f"Invalid CARE_TIER: {care_tier!r} (expected 'coach', 'helper', or 'caretaker')."
+        )
+
+    google_key = _get_str(source, "GOOGLE_API_KEY", "")
+    gemini_key = _get_str(source, "GEMINI_API_KEY", "")
+    resolved_gemini_key = google_key if google_key not in _PLACEHOLDER_KEYS else gemini_key
+
+    anthropic_key = _get_str(source, "ANTHROPIC_API_KEY", "")
+    openai_key = _get_str(source, "OPENAI_API_KEY", "")
+    groq_key = _get_str(source, "GROQ_API_KEY", "")
+    deepgram_key = _get_str(source, "DEEPGRAM_API_KEY", "")
+    assemblyai_key = _get_str(source, "ASSEMBLYAI_API_KEY", "")
+    cartesia_key = _get_str(source, "CARTESIA_API_KEY", "")
+    elevenlabs_key = _get_str(source, "ELEVENLABS_API_KEY", "")
+    brave_key = _get_str(source, "BRAVE_API_KEY", "")
+    aws_access_key_id = _get_str(source, "AWS_ACCESS_KEY_ID", "")
+    aws_secret_access_key = _get_str(source, "AWS_SECRET_ACCESS_KEY", "")
+    aws_region = _get_str(source, "AWS_REGION", "us-east-1")
 
     silence_timeout_ms = _parse_int(
-        source.get("SILENCE_TIMEOUT_MS"),
+        _get_str(source, "SILENCE_TIMEOUT_MS", ""),
         default=1800,
         key="SILENCE_TIMEOUT_MS",
     )
@@ -415,12 +520,12 @@ def load_settings(
         raise ConfigError("SILENCE_TIMEOUT_MS must be >= 200 ms.")
 
     audio_in = _parse_int(
-        source.get("AUDIO_INPUT_SAMPLE_RATE"),
+        _get_str(source, "AUDIO_INPUT_SAMPLE_RATE", ""),
         default=16000,
         key="AUDIO_INPUT_SAMPLE_RATE",
     )
     audio_out = _parse_int(
-        source.get("AUDIO_OUTPUT_SAMPLE_RATE"),
+        _get_str(source, "AUDIO_OUTPUT_SAMPLE_RATE", ""),
         default=24000,
         key="AUDIO_OUTPUT_SAMPLE_RATE",
     )
@@ -428,56 +533,56 @@ def load_settings(
         raise ConfigError("AUDIO_INPUT_SAMPLE_RATE and AUDIO_OUTPUT_SAMPLE_RATE must be > 0.")
 
     features = FeatureFlags(
-        enable_memory=_parse_bool(source.get("ENABLE_MEMORY"), default=False, key="ENABLE_MEMORY"),
+        enable_memory=_parse_bool(_get_str(source, "ENABLE_MEMORY", ""), default=False, key="ENABLE_MEMORY"),
         enable_triggers=_parse_bool(
-            source.get("ENABLE_TRIGGERS"), default=True, key="ENABLE_TRIGGERS"
+            _get_str(source, "ENABLE_TRIGGERS", ""), default=True, key="ENABLE_TRIGGERS"
         ),
         enable_checkins=_parse_bool(
-            source.get("ENABLE_CHECKINS"), default=False, key="ENABLE_CHECKINS"
+            _get_str(source, "ENABLE_CHECKINS", ""), default=False, key="ENABLE_CHECKINS"
         ),
         enable_web_search=_parse_bool(
-            source.get("ENABLE_WEB_SEARCH"), default=False, key="ENABLE_WEB_SEARCH"
+            _get_str(source, "ENABLE_WEB_SEARCH", ""), default=False, key="ENABLE_WEB_SEARCH"
         ),
         enable_post_session_analysis=_parse_bool(
-            source.get("ENABLE_POST_SESSION_ANALYSIS"),
+            _get_str(source, "ENABLE_POST_SESSION_ANALYSIS", ""),
             default=False,
             key="ENABLE_POST_SESSION_ANALYSIS",
         ),
         enable_display_adapter=_parse_bool(
-            source.get("ENABLE_DISPLAY_ADAPTER"), default=True, key="ENABLE_DISPLAY_ADAPTER"
+            _get_str(source, "ENABLE_DISPLAY_ADAPTER", ""), default=True, key="ENABLE_DISPLAY_ADAPTER"
         ),
         enable_sensor_trigger=_parse_bool(
-            source.get("ENABLE_SENSOR_TRIGGER"), default=False, key="ENABLE_SENSOR_TRIGGER"
+            _get_str(source, "ENABLE_SENSOR_TRIGGER", ""), default=False, key="ENABLE_SENSOR_TRIGGER"
         ),
         enable_wakeword=_parse_bool(
-            source.get("ENABLE_WAKEWORD"), default=False, key="ENABLE_WAKEWORD"
+            _get_str(source, "ENABLE_WAKEWORD", ""), default=False, key="ENABLE_WAKEWORD"
         ),
         enable_assessments=_parse_bool(
-            source.get("ENABLE_ASSESSMENTS"), default=False, key="ENABLE_ASSESSMENTS"
+            _get_str(source, "ENABLE_ASSESSMENTS", ""), default=False, key="ENABLE_ASSESSMENTS"
         ),
         enable_web_display=_parse_bool(
-            source.get("ENABLE_WEB_DISPLAY"), default=False, key="ENABLE_WEB_DISPLAY"
+            _get_str(source, "ENABLE_WEB_DISPLAY", ""), default=False, key="ENABLE_WEB_DISPLAY"
         ),
         enable_scheduler=_parse_bool(
-            source.get("ENABLE_SCHEDULER"), default=False, key="ENABLE_SCHEDULER"
+            _get_str(source, "ENABLE_SCHEDULER", ""), default=False, key="ENABLE_SCHEDULER"
         ),
         enable_web_dashboard=_parse_bool(
-            source.get("ENABLE_WEB_DASHBOARD"), default=False, key="ENABLE_WEB_DASHBOARD"
+            _get_str(source, "ENABLE_WEB_DASHBOARD", ""), default=False, key="ENABLE_WEB_DASHBOARD"
         ),
         enable_sync=_parse_bool(
-            source.get("ENABLE_SYNC"), default=False, key="ENABLE_SYNC"
+            _get_str(source, "ENABLE_SYNC", ""), default=False, key="ENABLE_SYNC"
         ),
     )
 
-    vad_start = (source.get("VAD_START_SENSITIVITY", "").strip() or "LOW").upper()
-    vad_end = (source.get("VAD_END_SENSITIVITY", "").strip() or "LOW").upper()
+    vad_start = _get_str(source, "VAD_START_SENSITIVITY", "LOW").upper()
+    vad_end = _get_str(source, "VAD_END_SENSITIVITY", "LOW").upper()
     if vad_start not in {"LOW", "HIGH"}:
         raise ConfigError(f"Invalid VAD_START_SENSITIVITY: {vad_start!r} (expected LOW or HIGH).")
     if vad_end not in {"LOW", "HIGH"}:
         raise ConfigError(f"Invalid VAD_END_SENSITIVITY: {vad_end!r} (expected LOW or HIGH).")
 
     noise_gate_rms = _parse_int(
-        source.get("NOISE_GATE_RMS"),
+        _get_str(source, "NOISE_GATE_RMS", ""),
         default=0,
         key="NOISE_GATE_RMS",
     )
@@ -485,14 +590,14 @@ def load_settings(
         raise ConfigError("NOISE_GATE_RMS must be >= 0.")
 
     echo_tail_ms = _parse_int(
-        source.get("ECHO_TAIL_MS"),
+        _get_str(source, "ECHO_TAIL_MS", ""),
         default=300,
         key="ECHO_TAIL_MS",
     )
     if echo_tail_ms < 0:
         raise ConfigError("ECHO_TAIL_MS must be >= 0.")
 
-    sensor_type = source.get("SENSOR_TYPE", "").strip().lower()
+    sensor_type = _get_str(source, "SENSOR_TYPE", "").lower()
     if sensor_type and sensor_type not in {"pir", "ultrasonic"}:
         raise ConfigError(
             f"Invalid SENSOR_TYPE: {sensor_type!r} (expected 'pir', 'ultrasonic', or blank)."
@@ -501,7 +606,7 @@ def load_settings(
         raise ConfigError("ENABLE_SENSOR_TRIGGER=true requires SENSOR_TYPE=pir or ultrasonic.")
 
     sensor_distance_threshold_m = _parse_float(
-        source.get("SENSOR_DISTANCE_THRESHOLD_M"),
+        _get_str(source, "SENSOR_DISTANCE_THRESHOLD_M", ""),
         default=1.2,
         key="SENSOR_DISTANCE_THRESHOLD_M",
     )
@@ -509,13 +614,13 @@ def load_settings(
         raise ConfigError("SENSOR_DISTANCE_THRESHOLD_M must be > 0.")
 
     sensor_cooldown_s = _parse_float(
-        source.get("SENSOR_COOLDOWN_S"), default=15.0, key="SENSOR_COOLDOWN_S"
+        _get_str(source, "SENSOR_COOLDOWN_S", ""), default=15.0, key="SENSOR_COOLDOWN_S"
     )
     if sensor_cooldown_s < 0:
         raise ConfigError("SENSOR_COOLDOWN_S must be >= 0.")
 
     sensor_end_after_absence_s = _parse_float(
-        source.get("SENSOR_END_AFTER_ABSENCE_S"),
+        _get_str(source, "SENSOR_END_AFTER_ABSENCE_S", ""),
         default=0.0,
         key="SENSOR_END_AFTER_ABSENCE_S",
     )
@@ -523,19 +628,19 @@ def load_settings(
         raise ConfigError("SENSOR_END_AFTER_ABSENCE_S must be >= 0.")
 
     wakeword_threshold = _parse_float(
-        source.get("WAKEWORD_THRESHOLD"), default=0.5, key="WAKEWORD_THRESHOLD"
+        _get_str(source, "WAKEWORD_THRESHOLD", ""), default=0.5, key="WAKEWORD_THRESHOLD"
     )
     if not (0.0 < wakeword_threshold <= 1.0):
         raise ConfigError("WAKEWORD_THRESHOLD must be in (0.0, 1.0].")
 
     wakeword_cooldown_s = _parse_float(
-        source.get("WAKEWORD_COOLDOWN_S"), default=4.0, key="WAKEWORD_COOLDOWN_S"
+        _get_str(source, "WAKEWORD_COOLDOWN_S", ""), default=4.0, key="WAKEWORD_COOLDOWN_S"
     )
     if wakeword_cooldown_s < 0:
         raise ConfigError("WAKEWORD_COOLDOWN_S must be >= 0.")
 
     wakeword_release_delay_ms = _parse_int(
-        source.get("WAKEWORD_RELEASE_DELAY_MS"),
+        _get_str(source, "WAKEWORD_RELEASE_DELAY_MS", ""),
         default=200,
         key="WAKEWORD_RELEASE_DELAY_MS",
     )
@@ -543,28 +648,26 @@ def load_settings(
         raise ConfigError("WAKEWORD_RELEASE_DELAY_MS must be >= 0.")
 
     demo_idle_timeout_s = _parse_float(
-        source.get("DEMO_IDLE_TIMEOUT_S"), default=45.0, key="DEMO_IDLE_TIMEOUT_S"
+        _get_str(source, "DEMO_IDLE_TIMEOUT_S", ""), default=45.0, key="DEMO_IDLE_TIMEOUT_S"
     )
     if demo_idle_timeout_s < 0:
         raise ConfigError("DEMO_IDLE_TIMEOUT_S must be >= 0.")
 
-    voice_pipeline_mode = (
-        source.get("VOICE_PIPELINE_MODE", "").strip().lower() or "unified"
-    )
+    voice_pipeline_mode = _get_str(source, "VOICE_PIPELINE_MODE", "unified").lower()
     if voice_pipeline_mode not in _VOICE_PIPELINE_MODES:
         raise ConfigError(
             f"Invalid VOICE_PIPELINE_MODE: {voice_pipeline_mode!r} "
             "(expected 'unified' or 'segmented')."
         )
 
-    stt_provider = source.get("STT_PROVIDER", "").strip().lower()
+    stt_provider = _get_str(source, "STT_PROVIDER", "").lower()
     if stt_provider and stt_provider not in _STT_PROVIDERS:
         raise ConfigError(
             f"Invalid STT_PROVIDER: {stt_provider!r} "
             "(expected 'deepgram', 'assemblyai', 'faster_whisper', 'groq', or blank)."
         )
 
-    cascade_llm_provider = source.get("CASCADE_LLM_PROVIDER", "").strip().lower()
+    cascade_llm_provider = _get_str(source, "CASCADE_LLM_PROVIDER", "").lower()
     if cascade_llm_provider and cascade_llm_provider not in _CASCADE_LLM_PROVIDERS:
         raise ConfigError(
             f"Invalid CASCADE_LLM_PROVIDER: {cascade_llm_provider!r} "
@@ -575,23 +678,21 @@ def load_settings(
     if raw_reasoning_effort is None:
         cascade_llm_reasoning_effort = "low"
     else:
-        cascade_llm_reasoning_effort = raw_reasoning_effort.strip().lower()
+        cascade_llm_reasoning_effort = _expand_env_vars(raw_reasoning_effort, source).strip().lower()
     if cascade_llm_reasoning_effort not in _REASONING_EFFORT_VALUES:
         raise ConfigError(
             f"Invalid CASCADE_LLM_REASONING_EFFORT: {cascade_llm_reasoning_effort!r} "
             "(expected 'low', 'medium', 'high', 'none', 'default', or blank)."
         )
 
-    tts_provider = source.get("TTS_PROVIDER", "").strip().lower()
+    tts_provider = _get_str(source, "TTS_PROVIDER", "").lower()
     if tts_provider and tts_provider not in _TTS_PROVIDERS:
         raise ConfigError(
             f"Invalid TTS_PROVIDER: {tts_provider!r} "
-            "(expected 'cartesia', 'deepgram', 'elevenlabs', 'piper', 'kokoro', or blank)."
+            "(expected 'cartesia', 'deepgram', 'elevenlabs', 'piper', 'kokoro', 'polly', or blank)."
         )
 
-    turn_detection_mode = (
-        source.get("TURN_DETECTION_MODE", "").strip().lower() or "silence"
-    )
+    turn_detection_mode = _get_str(source, "TURN_DETECTION_MODE", "silence").lower()
     if turn_detection_mode not in _TURN_DETECTION_MODES:
         raise ConfigError(
             f"Invalid TURN_DETECTION_MODE: {turn_detection_mode!r} "
@@ -599,7 +700,7 @@ def load_settings(
         )
 
     vad_stop_secs = _parse_float(
-        source.get("VAD_STOP_SECS"),
+        _get_str(source, "VAD_STOP_SECS", ""),
         default=0.25,
         key="VAD_STOP_SECS",
     )
@@ -607,7 +708,7 @@ def load_settings(
         raise ConfigError("VAD_STOP_SECS must be > 0.")
 
     piper_length_scale = _parse_float(
-        source.get("PIPER_LENGTH_SCALE"),
+        _get_str(source, "PIPER_LENGTH_SCALE", ""),
         default=1.15,
         key="PIPER_LENGTH_SCALE",
     )
@@ -615,23 +716,21 @@ def load_settings(
         raise ConfigError("PIPER_LENGTH_SCALE must be > 0.")
 
     piper_sentence_silence = _parse_float(
-        source.get("PIPER_SENTENCE_SILENCE"),
+        _get_str(source, "PIPER_SENTENCE_SILENCE", ""),
         default=0.25,
         key="PIPER_SENTENCE_SILENCE",
     )
     if piper_sentence_silence < 0:
         raise ConfigError("PIPER_SENTENCE_SILENCE must be >= 0.")
 
-    piper_synthesis_mode = (
-        source.get("PIPER_SYNTHESIS_MODE", "").strip().lower() or "turn"
-    )
+    piper_synthesis_mode = _get_str(source, "PIPER_SYNTHESIS_MODE", "turn").lower()
     if piper_synthesis_mode not in _PIPER_SYNTHESIS_MODES:
         raise ConfigError(
             f"Invalid PIPER_SYNTHESIS_MODE: {piper_synthesis_mode!r} "
             "(expected 'turn' or 'sentence')."
         )
 
-    raw_filler_phrases = source.get("FILLER_PHRASES", "").strip()
+    raw_filler_phrases = _get_str(source, "FILLER_PHRASES", "")
     if raw_filler_phrases:
         parsed_fillers = tuple(
             phrase.strip() for phrase in raw_filler_phrases.split("|") if phrase.strip()
@@ -657,19 +756,19 @@ def load_settings(
                 + "."
             )
 
-    web_port = _parse_int(source.get("WEB_PORT"), default=8765, key="WEB_PORT")
+    web_port = _parse_int(_get_str(source, "WEB_PORT", ""), default=8765, key="WEB_PORT")
     if not (0 <= web_port <= 65535):
         raise ConfigError(f"Invalid WEB_PORT: {web_port} (expected 0-65535).")
 
     sync_interval_s = _parse_int(
-        source.get("SYNC_INTERVAL_S"), default=60, key="SYNC_INTERVAL_S"
+        _get_str(source, "SYNC_INTERVAL_S", ""), default=60, key="SYNC_INTERVAL_S"
     )
     if sync_interval_s < 5:
         raise ConfigError("SYNC_INTERVAL_S must be >= 5.")
 
-    sync_server_url = source.get("SYNC_SERVER_URL", "").strip().rstrip("/")
-    sync_device_id = source.get("SYNC_DEVICE_ID", "").strip()
-    sync_device_token = source.get("SYNC_DEVICE_TOKEN", "").strip()
+    sync_server_url = _get_str(source, "SYNC_SERVER_URL", "").rstrip("/")
+    sync_device_id = _get_str(source, "SYNC_DEVICE_ID", "")
+    sync_device_token = _get_str(source, "SYNC_DEVICE_TOKEN", "")
     if features.enable_sync and (not sync_server_url or not sync_device_id or not sync_device_token):
         raise ConfigError(
             "ENABLE_SYNC=true requires SYNC_SERVER_URL, SYNC_DEVICE_ID, and SYNC_DEVICE_TOKEN."
@@ -677,28 +776,39 @@ def load_settings(
 
     return Settings(
         app_name=app_name,
-        gemini_api_key=resolved_api_key,
-        gemini_live_model=source.get("GEMINI_LIVE_MODEL", "").strip(),
-        gemini_live_voice=source.get("GEMINI_LIVE_VOICE", "").strip(),
+        care_tier=care_tier,
+        gemini_api_key=resolved_gemini_key,
+        anthropic_api_key=anthropic_key,
+        openai_api_key=openai_key,
+        groq_api_key=groq_key,
+        deepgram_api_key=deepgram_key,
+        assemblyai_api_key=assemblyai_key,
+        cartesia_api_key=cartesia_key,
+        elevenlabs_api_key=elevenlabs_key,
+        brave_api_key=brave_key,
+        aws_access_key_id=aws_access_key_id,
+        aws_secret_access_key=aws_secret_access_key,
+        aws_region=aws_region,
+        gemini_live_model=_get_str(source, "GEMINI_LIVE_MODEL", ""),
+        gemini_live_voice=_get_str(source, "GEMINI_LIVE_VOICE", ""),
         voice_pipeline_mode=voice_pipeline_mode,
-        groq_api_key=source.get("GROQ_API_KEY", "").strip(),
         stt_provider=stt_provider,
-        stt_api_key=source.get("STT_API_KEY", "").strip(),
-        stt_model=source.get("STT_MODEL", "").strip(),
+        stt_api_key=_get_str(source, "STT_API_KEY", ""),
+        stt_model=_get_str(source, "STT_MODEL", ""),
         cascade_llm_provider=cascade_llm_provider,
-        cascade_llm_model=source.get("CASCADE_LLM_MODEL", "").strip(),
-        cascade_llm_api_key=source.get("CASCADE_LLM_API_KEY", "").strip(),
+        cascade_llm_model=_get_str(source, "CASCADE_LLM_MODEL", ""),
+        cascade_llm_api_key=_get_str(source, "CASCADE_LLM_API_KEY", ""),
         cascade_llm_reasoning_effort=cascade_llm_reasoning_effort,
-        cascade_llm_base_url=source.get("CASCADE_LLM_BASE_URL", "").strip(),
+        cascade_llm_base_url=_get_str(source, "CASCADE_LLM_BASE_URL", ""),
         tts_provider=tts_provider,
-        tts_api_key=source.get("TTS_API_KEY", "").strip(),
-        tts_voice=source.get("TTS_VOICE", "").strip(),
-        piper_model_dir=source.get("PIPER_MODEL_DIR", "").strip(),
+        tts_api_key=_get_str(source, "TTS_API_KEY", ""),
+        tts_voice=_get_str(source, "TTS_VOICE", ""),
+        piper_model_dir=_get_str(source, "PIPER_MODEL_DIR", ""),
         piper_length_scale=piper_length_scale,
         piper_sentence_silence=piper_sentence_silence,
         piper_synthesis_mode=piper_synthesis_mode,
         enable_filler_audio=_parse_bool(
-            source.get("ENABLE_FILLER_AUDIO"),
+            _get_str(source, "ENABLE_FILLER_AUDIO", ""),
             default=False,
             key="ENABLE_FILLER_AUDIO",
         ),
@@ -707,7 +817,7 @@ def load_settings(
         vad_stop_secs=vad_stop_secs,
         silence_timeout_ms=silence_timeout_ms,
         allow_barge_in=_parse_bool(
-            source.get("ALLOW_BARGE_IN"), default=False, key="ALLOW_BARGE_IN"
+            _get_str(source, "ALLOW_BARGE_IN", ""), default=False, key="ALLOW_BARGE_IN"
         ),
         vad_start_sensitivity=vad_start,
         vad_end_sensitivity=vad_end,
@@ -716,61 +826,60 @@ def load_settings(
         audio_input_sample_rate=audio_in,
         audio_output_sample_rate=audio_out,
         input_device_index=_parse_optional_int(
-            source.get("INPUT_DEVICE_INDEX"), key="INPUT_DEVICE_INDEX"
+            _get_str(source, "INPUT_DEVICE_INDEX", ""), key="INPUT_DEVICE_INDEX"
         ),
         output_device_index=_parse_optional_int(
-            source.get("OUTPUT_DEVICE_INDEX"), key="OUTPUT_DEVICE_INDEX"
+            _get_str(source, "OUTPUT_DEVICE_INDEX", ""), key="OUTPUT_DEVICE_INDEX"
         ),
-        prompts_dir=Path(source.get("PROMPTS_DIR", "").strip() or "prompts"),
-        assessments_dir=Path(source.get("ASSESSMENTS_DIR", "").strip() or "assessments"),
-        sqlite_db_path=Path(source.get("SQLITE_DB_PATH", "").strip() or "data/assistant.db"),
+        prompts_dir=Path(_get_str(source, "PROMPTS_DIR", "prompts")),
+        assessments_dir=Path(_get_str(source, "ASSESSMENTS_DIR", "assessments")),
+        sqlite_db_path=Path(_get_str(source, "SQLITE_DB_PATH", "data/assistant.db")),
         features=features,
-        demo_mode=_parse_bool(source.get("DEMO_MODE"), default=False, key="DEMO_MODE"),
+        demo_mode=_parse_bool(_get_str(source, "DEMO_MODE", ""), default=False, key="DEMO_MODE"),
         demo_idle_timeout_s=demo_idle_timeout_s,
         sensor_type=sensor_type,
         sensor_gpio_pin=_parse_int(
-            source.get("SENSOR_GPIO_PIN"), default=17, key="SENSOR_GPIO_PIN"
+            _get_str(source, "SENSOR_GPIO_PIN", ""), default=17, key="SENSOR_GPIO_PIN"
         ),
         sensor_echo_pin=_parse_optional_int(
-            source.get("SENSOR_ECHO_PIN"), key="SENSOR_ECHO_PIN"
+            _get_str(source, "SENSOR_ECHO_PIN", ""), key="SENSOR_ECHO_PIN"
         )
-        if source.get("SENSOR_ECHO_PIN") not in {None, ""}
+        if _get_str(source, "SENSOR_ECHO_PIN", "") != ""
         else 24,
         sensor_distance_threshold_m=sensor_distance_threshold_m,
         sensor_cooldown_s=sensor_cooldown_s,
         sensor_end_after_absence_s=sensor_end_after_absence_s,
-        wakeword_provider=source.get("WAKEWORD_PROVIDER", "").strip().lower() or "openwakeword",
-        wakeword_model=source.get("WAKEWORD_MODEL", "").strip() or "hey_jarvis",
+        wakeword_provider=_get_str(source, "WAKEWORD_PROVIDER", "openwakeword").lower(),
+        wakeword_model=_get_str(source, "WAKEWORD_MODEL", "hey_jarvis"),
         wakeword_threshold=wakeword_threshold,
         wakeword_cooldown_s=wakeword_cooldown_s,
         wakeword_release_delay_ms=wakeword_release_delay_ms,
-        post_session_provider=source.get("POST_SESSION_PROVIDER", "").strip(),
-        post_session_model=source.get("POST_SESSION_MODEL", "").strip(),
-        post_session_api_key=source.get("POST_SESSION_API_KEY", "").strip(),
-        web_display_host=source.get("WEB_DISPLAY_HOST", "").strip() or "127.0.0.1",
+        post_session_provider=_get_str(source, "POST_SESSION_PROVIDER", ""),
+        post_session_model=_get_str(source, "POST_SESSION_MODEL", ""),
+        post_session_api_key=_get_str(source, "POST_SESSION_API_KEY", ""),
+        web_display_host=_get_str(source, "WEB_DISPLAY_HOST", "127.0.0.1"),
         web_display_port=_parse_int(
-            source.get("WEB_DISPLAY_PORT"), default=8765, key="WEB_DISPLAY_PORT"
+            _get_str(source, "WEB_DISPLAY_PORT", ""), default=8765, key="WEB_DISPLAY_PORT"
         ),
-        web_host=source.get("WEB_HOST", "").strip() or "127.0.0.1",
+        web_host=_get_str(source, "WEB_HOST", "127.0.0.1"),
         web_port=web_port,
-        web_static_dir=Path(source.get("WEB_STATIC_DIR", "").strip() or "dist"),
-        brave_api_key=source.get("BRAVE_API_KEY", "").strip(),
+        web_static_dir=Path(_get_str(source, "WEB_STATIC_DIR", "dist")),
         sync_server_url=sync_server_url,
         sync_device_id=sync_device_id,
         sync_device_token=sync_device_token,
         sync_interval_s=sync_interval_s,
-        scheduler_quiet_start=source.get("SCHEDULER_QUIET_START", "").strip() or "21:00",
-        scheduler_quiet_end=source.get("SCHEDULER_QUIET_END", "").strip() or "08:00",
+        scheduler_quiet_start=_get_str(source, "SCHEDULER_QUIET_START", "21:00"),
+        scheduler_quiet_end=_get_str(source, "SCHEDULER_QUIET_END", "08:00"),
         scheduler_cooldown_minutes=_parse_int(
-            source.get("SCHEDULER_COOLDOWN_MINUTES"),
+            _get_str(source, "SCHEDULER_COOLDOWN_MINUTES", ""),
             default=90,
             key="SCHEDULER_COOLDOWN_MINUTES",
         ),
         scheduler_max_proactive_per_day=_parse_int(
-            source.get("SCHEDULER_MAX_PROACTIVE_PER_DAY"),
+            _get_str(source, "SCHEDULER_MAX_PROACTIVE_PER_DAY", ""),
             default=3,
             key="SCHEDULER_MAX_PROACTIVE_PER_DAY",
         ),
-        log_level=(source.get("LOG_LEVEL", "").strip() or "INFO").upper(),
-        environment=source.get("ENVIRONMENT", "").strip() or "dev",
+        log_level=_get_str(source, "LOG_LEVEL", "INFO").upper(),
+        environment=_get_str(source, "ENVIRONMENT", "dev"),
     )

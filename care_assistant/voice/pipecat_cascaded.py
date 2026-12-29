@@ -106,6 +106,7 @@ class PipecatCascadedAdapter:
         self._filler_bank: FillerAudioBank | None = filler_bank
         self._paused = False
         self._timed_sequence_active = False
+        self._assessment_hold = False
         self._stopping = False
         self._session_id: str | None = None
         self._task: Any | None = None
@@ -115,6 +116,7 @@ class PipecatCascadedAdapter:
         self._stt: Any | None = None
         self._llm: Any | None = None
         self._tts: Any | None = None
+        self._context: Any | None = None
         self._mods: dict[str, Any] | None = None
         self._sequence_baseline: tuple[int, float | None] | None = None
 
@@ -131,6 +133,7 @@ class PipecatCascadedAdapter:
         self._session_id = session_id
         self._paused = False
         self._timed_sequence_active = False
+        self._assessment_hold = False
         self._stopping = False
         self._sequence_baseline = None
 
@@ -221,7 +224,7 @@ class PipecatCascadedAdapter:
             if self.settings.cascade_llm_provider == "groq"
             else system_prompt
         )
-        user_agg, assistant_agg, _context = _build_cascaded_aggregators(
+        user_agg, assistant_agg, context = _build_cascaded_aggregators(
             mods,
             llm=llm,
             system_prompt=effective_prompt,
@@ -229,7 +232,13 @@ class PipecatCascadedAdapter:
             settings=self.settings,
             vad_analyzer=vad_analyzer if attach_vad_to_aggregator else None,
         )
+        self._context = context
         _register_aggregator_transcript_handlers(user_agg, assistant_agg, self._tracker)
+
+        assessment_hold_gate = _build_assessment_hold_gate(
+            mods,
+            is_held=lambda: self._assessment_hold,
+        )
 
         whole_turn_buffer: Any | None = None
         speech_text_sanitizer: Any | None = None
@@ -252,7 +261,10 @@ class PipecatCascadedAdapter:
                 filler_bank=self._filler_bank,
                 tracker=self._tracker,
                 is_suppressed=lambda: (
-                    self._paused or self._timed_sequence_active or self._stopping
+                    self._paused
+                    or self._timed_sequence_active
+                    or self._assessment_hold
+                    or self._stopping
                 ),
             )
 
@@ -264,6 +276,8 @@ class PipecatCascadedAdapter:
         stages.append(stt)
         if user_agg is not None:
             stages.append(user_agg)
+        if assessment_hold_gate is not None:
+            stages.append(assessment_hold_gate)
         stages.append(llm)
         if whole_turn_buffer is not None:
             stages.append(whole_turn_buffer)
@@ -349,6 +363,35 @@ class PipecatCascadedAdapter:
             )
         logger.info("Cascaded voice session %s paused=%s", self._session_id, paused)
 
+    def set_assessment_hold(self, enabled: bool) -> None:
+        """Suppress automatic LLM turn generation until the speaker taps Continue."""
+        self._assessment_hold = bool(enabled)
+        logger.info("Cascaded voice session %s assessment_hold=%s", self._session_id, self._assessment_hold)
+
+    async def release_assessment_turn(
+        self,
+        prompt_text: str = "I am finished with my answer. Please continue.",
+    ) -> None:
+        """Release assessment hold and trigger the LLM to advance once the user clicks Continue."""
+        self._assessment_hold = False
+        task = self._task
+        mods = self._mods or {}
+        if task is None:
+            return
+        append_cls = mods.get("LLMMessagesAppendFrame")
+        run_cls = mods.get("LLMRunFrame")
+        try:
+            if append_cls is not None:
+                await task.queue_frames(
+                    [append_cls(messages=[{"role": "user", "content": prompt_text}], run_llm=True)]
+                )
+                return
+            if self._context is not None and run_cls is not None and hasattr(self._context, "add_message"):
+                self._context.add_message({"role": "user", "content": prompt_text})
+                await task.queue_frames([run_cls()])
+        except Exception:
+            logger.debug("Could not enqueue manual assessment continue frame", exc_info=True)
+
     async def wait_for_speech_end(
         self,
         *,
@@ -383,9 +426,11 @@ class PipecatCascadedAdapter:
         self._stt = None
         self._llm = None
         self._tts = None
+        self._context = None
         self._mods = None
         self._paused = False
         self._timed_sequence_active = False
+        self._assessment_hold = False
         self._sequence_baseline = None
 
         if task is not None and hasattr(task, "cancel"):
@@ -706,6 +751,11 @@ def _import_cascaded_pipecat() -> dict[str, Any]:
         ),
         "ErrorFrameTypes": _optional_frame_types(frames_mod, ("ErrorFrame",)),
         "TTSSpeakFrame": getattr(frames_mod, "TTSSpeakFrame", None),
+        "LLMMessagesAppendFrame": getattr(frames_mod, "LLMMessagesAppendFrame", None),
+        "LLMRunFrame": getattr(frames_mod, "LLMRunFrame", None),
+        "LLMContextFrameTypes": _optional_frame_types(
+            frames_mod, ("LLMContextFrame", "OpenAILLMContextFrame", "LLMMessagesFrame")
+        ),
         "LLMContext": LLMContext,
         "LLMContextAggregatorPair": LLMContextAggregatorPair,
         "LLMUserAggregatorParams": LLMUserAggregatorParams,
@@ -917,6 +967,31 @@ def _build_whole_turn_text_buffer(mods: dict[str, Any]) -> Any | None:
             await self.push_frame(frame, direction)
 
     return _WholeTurnTextBufferProcessor()
+
+
+def _build_assessment_hold_gate(
+    mods: dict[str, Any],
+    *,
+    is_held: Callable[[], bool],
+) -> Any | None:
+    """Pause automatic LLM triggers while capturing live transcripts during recall."""
+    frame_processor_cls = mods.get("FrameProcessor")
+    run_cls = mods.get("LLMRunFrame")
+    ctx_types = tuple(mods.get("LLMContextFrameTypes") or ())
+    if run_cls is not None:
+        ctx_types = ctx_types + (run_cls,)
+    if frame_processor_cls is None or not ctx_types:
+        return None
+
+    class _AssessmentHoldGate(frame_processor_cls):  # type: ignore[misc,valid-type]
+        async def process_frame(self, frame: Any, direction: Any) -> None:
+            await super().process_frame(frame, direction)
+            if is_held() and isinstance(frame, ctx_types):
+                # User turns remain saved via STT + aggregator context/callbacks; wait for Continue button.
+                return
+            await self.push_frame(frame, direction)
+
+    return _AssessmentHoldGate()
 
 
 def _build_speech_text_sanitizer(mods: dict[str, Any]) -> Any | None:
@@ -1185,6 +1260,7 @@ def _build_pipecat_service(
 def _build_stt_service(settings: Settings) -> Any:
     provider = settings.stt_provider
     sample_rate = settings.audio_input_sample_rate
+    resolved_key = settings.resolve_stt_api_key()
     if provider == "deepgram":
         service_cls = _load_service_class(
             "pipecat.services.deepgram.stt",
@@ -1195,7 +1271,7 @@ def _build_stt_service(settings: Settings) -> Any:
         fields = {"model": settings.stt_model} if settings.stt_model else {}
         return _build_pipecat_service(
             service_cls,
-            base_kwargs={"api_key": settings.stt_api_key, "sample_rate": sample_rate},
+            base_kwargs={"api_key": resolved_key, "sample_rate": sample_rate},
             settings_fields=fields,
             legacy_kwargs=fields,
         )
@@ -1209,7 +1285,7 @@ def _build_stt_service(settings: Settings) -> Any:
         fields = {"model": settings.stt_model} if settings.stt_model else {}
         return _build_pipecat_service(
             service_cls,
-            base_kwargs={"api_key": settings.stt_api_key, "sample_rate": sample_rate},
+            base_kwargs={"api_key": resolved_key, "sample_rate": sample_rate},
             settings_fields=fields,
             legacy_kwargs=fields,
         )
@@ -1234,12 +1310,11 @@ def _build_stt_service(settings: Settings) -> Any:
             role="STT",
             provider=provider,
         )
-        api_key = settings.stt_api_key or settings.groq_api_key
         model = settings.stt_model or DEFAULT_GROQ_STT_MODEL
         fields = {"model": model, "language": "en"}
         return _build_pipecat_service(
             service_cls,
-            base_kwargs={"api_key": api_key},
+            base_kwargs={"api_key": resolved_key},
             settings_fields=fields,
             optional_settings_keys=("language",),
             legacy_kwargs={"model": model},
@@ -1249,7 +1324,7 @@ def _build_stt_service(settings: Settings) -> Any:
 
 def _build_llm_service(settings: Settings) -> Any:
     provider = settings.cascade_llm_provider
-    api_key = settings.cascade_llm_api_key
+    api_key = settings.resolve_cascade_llm_api_key()
     model = settings.cascade_llm_model
     fields = {"model": model} if model else {}
     legacy = {"model": model} if model else {}
@@ -1260,10 +1335,9 @@ def _build_llm_service(settings: Settings) -> Any:
             role="LLM",
             provider=provider,
         )
-        resolved_key = api_key or settings.gemini_api_key
         return _build_pipecat_service(
             service_cls,
-            base_kwargs={"api_key": resolved_key},
+            base_kwargs={"api_key": api_key},
             settings_fields=fields,
             legacy_kwargs=legacy,
         )
@@ -1303,14 +1377,13 @@ def _build_llm_service(settings: Settings) -> Any:
             role="LLM",
             provider=provider,
         )
-        resolved_key = api_key or settings.groq_api_key
         resolved_model = model or DEFAULT_GROQ_LLM_MODEL
         groq_fields: dict[str, Any] = {"model": resolved_model}
         if settings.cascade_llm_reasoning_effort:
             groq_fields["reasoning_effort"] = settings.cascade_llm_reasoning_effort
         return _build_pipecat_service(
             service_cls,
-            base_kwargs={"api_key": resolved_key},
+            base_kwargs={"api_key": api_key},
             settings_fields=groq_fields,
             optional_settings_keys=("reasoning_effort",),
             legacy_kwargs={"model": resolved_model},
@@ -1326,6 +1399,7 @@ def _build_tts_service(
     provider = settings.tts_provider
     sample_rate = settings.audio_output_sample_rate
     voice = settings.tts_voice
+    resolved_key = settings.resolve_tts_api_key()
     fields = {"voice": voice} if voice else {}
     if provider == "cartesia":
         service_cls = _load_service_class(
@@ -1336,7 +1410,7 @@ def _build_tts_service(
         )
         return _build_pipecat_service(
             service_cls,
-            base_kwargs={"api_key": settings.tts_api_key, "sample_rate": sample_rate},
+            base_kwargs={"api_key": resolved_key, "sample_rate": sample_rate},
             settings_fields=fields,
             legacy_kwargs={"voice_id": voice} if voice else {},
         )
@@ -1349,7 +1423,7 @@ def _build_tts_service(
         )
         return _build_pipecat_service(
             service_cls,
-            base_kwargs={"api_key": settings.tts_api_key, "sample_rate": sample_rate},
+            base_kwargs={"api_key": resolved_key, "sample_rate": sample_rate},
             settings_fields=fields,
             legacy_kwargs={"voice": voice} if voice else {},
         )
@@ -1362,7 +1436,28 @@ def _build_tts_service(
         )
         return _build_pipecat_service(
             service_cls,
-            base_kwargs={"api_key": settings.tts_api_key, "sample_rate": sample_rate},
+            base_kwargs={"api_key": resolved_key, "sample_rate": sample_rate},
+            settings_fields=fields,
+            legacy_kwargs={"voice_id": voice} if voice else {},
+        )
+    if provider == "polly":
+        service_cls = _load_service_class(
+            "pipecat.services.aws.tts",
+            "AWSPollyTTSService",
+            role="TTS",
+            provider=provider,
+        )
+        polly_kwargs: dict[str, Any] = {
+            "aws_access_key_id": settings.aws_access_key_id,
+            "aws_secret_access_key": settings.aws_secret_access_key,
+            "region": settings.aws_region or "us-east-1",
+            "sample_rate": sample_rate,
+        }
+        if voice:
+            polly_kwargs["voice_id"] = voice
+        return _build_pipecat_service(
+            service_cls,
+            base_kwargs=polly_kwargs,
             settings_fields=fields,
             legacy_kwargs={"voice_id": voice} if voice else {},
         )

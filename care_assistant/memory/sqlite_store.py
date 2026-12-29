@@ -17,7 +17,9 @@ from typing import Any
 
 from care_assistant.core.events import TranscriptTurn, utc_now_iso
 
-SCHEMA_VERSION = 6
+from datetime import datetime, timedelta, timezone
+
+SCHEMA_VERSION = 7
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -207,19 +209,61 @@ CREATE TABLE IF NOT EXISTS caregiver_review_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT REFERENCES sessions(session_id) ON DELETE SET NULL,
     kind TEXT NOT NULL,
+    item_type TEXT NOT NULL DEFAULT 'follow_up',
     urgency TEXT NOT NULL DEFAULT 'medium',
     title TEXT NOT NULL,
     detail TEXT NOT NULL,
+    follow_up_question TEXT NOT NULL DEFAULT '',
+    custom_options_json TEXT NOT NULL DEFAULT '[]',
     suggested_action TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT 'post_session',
     status TEXT NOT NULL DEFAULT 'pending',
     caregiver_note TEXT NOT NULL DEFAULT '',
+    caregiver_response_label TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     reviewed_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_caregiver_review_items_status
     ON caregiver_review_items(status, urgency, id);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    setting_key TEXT PRIMARY KEY,
+    setting_value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scheduled_checkins (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    scheduled_at TEXT NOT NULL,
+    recurrence TEXT NOT NULL DEFAULT 'once',
+    prompt_note TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'checkin',
+    priority TEXT NOT NULL DEFAULT 'medium',
+    status TEXT NOT NULL DEFAULT 'scheduled',
+    auto_adjusted INTEGER NOT NULL DEFAULT 0,
+    auto_reason TEXT NOT NULL DEFAULT '',
+    completed_session_id TEXT,
+    created_by TEXT NOT NULL DEFAULT 'caregiver',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_scheduled_checkins_date_status
+    ON scheduled_checkins(scheduled_at, status);
+
+CREATE TABLE IF NOT EXISTS care_checklists (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    trigger_hint TEXT NOT NULL DEFAULT '',
+    items_json TEXT NOT NULL DEFAULT '[]',
+    tier TEXT NOT NULL DEFAULT 'helper',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_completed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -242,6 +286,7 @@ class SQLiteMemoryStore:
         with self._connect() as conn:
             conn.executescript(_SCHEMA_SQL)
             self._migrate_assessment_runs_v3(conn)
+            self._migrate_review_items_v7(conn)
             conn.execute(
                 """
                 INSERT INTO schema_meta (key, value)
@@ -266,6 +311,23 @@ class SQLiteMemoryStore:
         for col_name, col_def in migrations:
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE assessment_runs ADD COLUMN {col_name} {col_def}")
+
+    @staticmethod
+    def _migrate_review_items_v7(conn: sqlite3.Connection) -> None:
+        """Idempotently add v7 dynamic review columns to pre-existing databases."""
+        existing_cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(caregiver_review_items)").fetchall()
+        }
+        migrations = (
+            ("item_type", "TEXT NOT NULL DEFAULT 'follow_up'"),
+            ("follow_up_question", "TEXT NOT NULL DEFAULT ''"),
+            ("custom_options_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("caregiver_response_label", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for col_name, col_def in migrations:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE caregiver_review_items ADD COLUMN {col_name} {col_def}")
 
     def get_schema_version(self) -> int:
         with self._connect() as conn:
@@ -1516,10 +1578,21 @@ class SQLiteMemoryStore:
         detail: str,
         suggested_action: str = "",
         source: str = "post_session",
+        item_type: str = "",
+        follow_up_question: str = "",
+        custom_options: list[dict[str, Any]] | None = None,
     ) -> int:
         clean_kind = kind.strip().lower() or "follow_up"
         if clean_kind not in {"concern", "fact_review", "follow_up", "wellness_note"}:
             clean_kind = "follow_up"
+        clean_item_type = item_type.strip().lower()
+        if clean_item_type not in {"fact_candidate", "event_claim", "observation_concern", "follow_up"}:
+            if clean_kind == "fact_review":
+                clean_item_type = "fact_candidate"
+            elif clean_kind == "concern":
+                clean_item_type = "observation_concern"
+            else:
+                clean_item_type = "follow_up"
         clean_urgency = urgency.strip().lower() or "medium"
         if clean_urgency not in {"urgent", "high", "medium", "low"}:
             clean_urgency = "medium"
@@ -1527,22 +1600,27 @@ class SQLiteMemoryStore:
         clean_detail = detail.strip()
         if not clean_title or not clean_detail:
             raise ValueError("title and detail must be non-empty.")
+        options_json = json.dumps(custom_options or [])
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO caregiver_review_items (
-                    session_id, kind, urgency, title, detail,
+                    session_id, kind, item_type, urgency, title, detail,
+                    follow_up_question, custom_options_json,
                     suggested_action, source, status, caregiver_note,
-                    created_at, reviewed_at
+                    caregiver_response_label, created_at, reviewed_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, NULL)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', '', ?, NULL)
                 """,
                 (
                     session_id,
                     clean_kind,
+                    clean_item_type,
                     clean_urgency,
                     clean_title,
                     clean_detail,
+                    follow_up_question.strip(),
+                    options_json,
                     suggested_action.strip(),
                     source.strip() or "post_session",
                     utc_now_iso(),
@@ -1565,9 +1643,10 @@ class SQLiteMemoryStore:
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT id, session_id, kind, urgency, title, detail,
+                SELECT id, session_id, kind, item_type, urgency, title, detail,
+                       follow_up_question, custom_options_json,
                        suggested_action, source, status, caregiver_note,
-                       created_at, reviewed_at
+                       caregiver_response_label, created_at, reviewed_at
                 FROM caregiver_review_items
                 {where_sql}
                 ORDER BY
@@ -1583,7 +1662,17 @@ class SQLiteMemoryStore:
                 """,
                 params,
             ).fetchall()
-        return [dict(row) for row in rows]
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            d = dict(row)
+            raw_opts = d.pop("custom_options_json", "[]")
+            try:
+                parsed_opts = json.loads(raw_opts or "[]")
+                d["custom_options"] = parsed_opts if isinstance(parsed_opts, list) else []
+            except json.JSONDecodeError:
+                d["custom_options"] = []
+            items.append(d)
+        return items
 
     @staticmethod
     def _clean_review_detail(detail: str) -> str:
@@ -1608,7 +1697,8 @@ class SQLiteMemoryStore:
         caregiver_note: str = "",
         fact_key: str = "",
         fact_value: str = "",
-        category: str = "personal",
+        category: str = "",
+        selected_option_label: str = "",
     ) -> dict[str, Any]:
         clean_status = status.strip().lower()
         allowed = {
@@ -1627,13 +1717,14 @@ class SQLiteMemoryStore:
             )
         now = utc_now_iso()
         clean_note = caregiver_note.strip()
+        clean_label = selected_option_label.strip()
         promoted = False
         candidate_id: int | None = None
 
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT id, session_id, kind, title, detail
+                SELECT id, session_id, kind, item_type, title, detail
                 FROM caregiver_review_items
                 WHERE id = ?
                 """,
@@ -1645,19 +1736,23 @@ class SQLiteMemoryStore:
             conn.execute(
                 """
                 UPDATE caregiver_review_items
-                SET status = ?, caregiver_note = ?, reviewed_at = ?
+                SET status = ?, caregiver_note = ?, caregiver_response_label = ?, reviewed_at = ?
                 WHERE id = ?
                 """,
-                (clean_status, clean_note, now, int(item_id)),
+                (clean_status, clean_note, clean_label, now, int(item_id)),
             )
 
             cleaned_detail = self._clean_review_detail(str(row["detail"] or ""))
+            item_type = str(row["item_type"] or "follow_up")
             resolved_key = fact_key.strip() or self._slug_review_key(
                 str(row["title"] or ""), int(item_id)
             )
-            resolved_category = category.strip() or (
-                "personal" if str(row["kind"]) == "fact_review" else "caregiver_guidance"
-            )
+            default_fact_cat = {
+                "fact_candidate": "basic_facts",
+                "event_claim": "family",
+                "observation_concern": "personality",
+            }.get(item_type, "basic_facts" if str(row["kind"]) == "fact_review" else "caregiver_guidance")
+            resolved_category = category.strip() or default_fact_cat
 
             if clean_status == "verified":
                 resolved_val = fact_value.strip() or cleaned_detail or str(row["title"] or "")
@@ -1679,11 +1774,15 @@ class SQLiteMemoryStore:
 
             elif clean_status == "contextualized":
                 proposed_val = fact_value.strip() or cleaned_detail or str(row["title"] or "")
-                cand_category = (
-                    "unverified_belief"
-                    if str(row["kind"]) == "fact_review"
-                    else "caregiver_guidance"
-                )
+                if category.strip():
+                    cand_category = category.strip()
+                elif item_type == "event_claim" or str(row["kind"]) == "fact_review":
+                    cand_category = "unverified_belief"
+                elif item_type == "observation_concern":
+                    cand_category = "caregiver_guidance"
+                else:
+                    cand_category = "caregiver_guidance"
+                note_text = clean_note or clean_label
                 cur = conn.execute(
                     """
                     INSERT INTO memory_candidates (
@@ -1699,7 +1798,7 @@ class SQLiteMemoryStore:
                         cand_category,
                         proposed_val,
                         str(row["detail"] or ""),
-                        clean_note,
+                        note_text,
                         now,
                         now,
                     ),
@@ -1711,7 +1810,488 @@ class SQLiteMemoryStore:
             "status": clean_status,
             "promoted": promoted,
             "candidate_id": candidate_id,
+            "selected_option_label": clean_label,
         }
+
+    # --- App settings & Product Tiers (Coach / Helper / Caretaker) ---
+
+    def set_setting(self, setting_key: str, value: Any) -> None:
+        clean_key = setting_key.strip()
+        if not clean_key:
+            raise ValueError("setting_key must be non-empty.")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings (setting_key, setting_value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(setting_key) DO UPDATE SET
+                    setting_value_json = excluded.setting_value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_key, json.dumps(value), utc_now_iso()),
+            )
+
+    def get_setting(self, setting_key: str, default: Any = None) -> Any:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT setting_value_json FROM app_settings WHERE setting_key = ?",
+                (setting_key.strip(),),
+            ).fetchone()
+        if row is None:
+            return default
+        try:
+            return json.loads(str(row["setting_value_json"]))
+        except json.JSONDecodeError:
+            return default
+
+    def get_care_tier(self, default: str = "caretaker") -> str:
+        val = str(self.get_setting("care_tier", default) or default).strip().lower()
+        return val if val in {"coach", "helper", "caretaker"} else "caretaker"
+
+    def set_care_tier(self, care_tier: str) -> str:
+        clean = care_tier.strip().lower()
+        if clean not in {"coach", "helper", "caretaker"}:
+            raise ValueError(f"Invalid care_tier: {care_tier!r} (expected coach, helper, or caretaker).")
+        self.set_setting("care_tier", clean)
+        return clean
+
+    # --- Daily Calendar, Timeline & Proactive Check-In Manager ---
+
+    def add_scheduled_checkin(
+        self,
+        *,
+        title: str,
+        scheduled_at: str,
+        recurrence: str = "once",
+        prompt_note: str = "",
+        category: str = "checkin",
+        priority: str = "medium",
+        status: str = "scheduled",
+        auto_adjusted: bool = False,
+        auto_reason: str = "",
+        created_by: str = "caregiver",
+    ) -> dict[str, Any]:
+        clean_title = title.strip()
+        clean_at = scheduled_at.strip()
+        if not clean_title or not clean_at:
+            raise ValueError("title and scheduled_at must be non-empty.")
+        clean_rec = recurrence.strip().lower() or "once"
+        if clean_rec not in {"once", "daily", "routine_auto", "weekly"}:
+            clean_rec = "once"
+        clean_cat = category.strip().lower() or "checkin"
+        if clean_cat not in {"checkin", "question", "concern", "instruction", "assessment", "call"}:
+            clean_cat = "checkin"
+        clean_prio = priority.strip().lower() or "medium"
+        if clean_prio not in {"urgent", "high", "medium", "low"}:
+            clean_prio = "medium"
+        clean_status = status.strip().lower() or "scheduled"
+        if clean_status not in {"scheduled", "completed", "skipped", "cancelled"}:
+            clean_status = "scheduled"
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO scheduled_checkins (
+                    title, scheduled_at, recurrence, prompt_note, category,
+                    priority, status, auto_adjusted, auto_reason,
+                    completed_session_id, created_by, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                """,
+                (
+                    clean_title,
+                    clean_at,
+                    clean_rec,
+                    prompt_note.strip(),
+                    clean_cat,
+                    clean_prio,
+                    clean_status,
+                    1 if auto_adjusted else 0,
+                    auto_reason.strip(),
+                    created_by.strip() or "caregiver",
+                    now,
+                    now,
+                ),
+            )
+            new_id = int(cur.lastrowid or 0)
+        return self.get_scheduled_checkin(new_id) or {}
+
+    def get_scheduled_checkin(self, checkin_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, title, scheduled_at, recurrence, prompt_note, category,
+                       priority, status, auto_adjusted, auto_reason,
+                       completed_session_id, created_by, created_at, updated_at
+                FROM scheduled_checkins
+                WHERE id = ?
+                """,
+                (int(checkin_id),),
+            ).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["auto_adjusted"] = bool(d["auto_adjusted"])
+        return d
+
+    def list_scheduled_checkins(
+        self,
+        *,
+        date_prefix: str | None = None,
+        status: str | None = None,
+        limit: int = 120,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if date_prefix is not None and date_prefix.strip():
+            # Include daily/routine_auto recurring items alongside date-matched items
+            clauses.append("(scheduled_at LIKE ? OR recurrence IN ('daily', 'routine_auto'))")
+            params.append(f"{date_prefix.strip()}%")
+        if status is not None and status.strip():
+            clauses.append("status = ?")
+            params.append(status.strip().lower())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT id, title, scheduled_at, recurrence, prompt_note, category,
+                       priority, status, auto_adjusted, auto_reason,
+                       completed_session_id, created_by, created_at, updated_at
+                FROM scheduled_checkins
+                {where_sql}
+                ORDER BY scheduled_at ASC, id ASC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            d = dict(row)
+            d["auto_adjusted"] = bool(d["auto_adjusted"])
+            results.append(d)
+        return results
+
+    def update_scheduled_checkin(
+        self,
+        checkin_id: int,
+        *,
+        title: str | None = None,
+        scheduled_at: str | None = None,
+        recurrence: str | None = None,
+        prompt_note: str | None = None,
+        category: str | None = None,
+        priority: str | None = None,
+        status: str | None = None,
+        auto_adjusted: bool | None = None,
+        auto_reason: str | None = None,
+        completed_session_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        sets = ["updated_at = ?"]
+        params: list[Any] = [utc_now_iso()]
+        if title is not None and title.strip():
+            sets.append("title = ?")
+            params.append(title.strip())
+        if scheduled_at is not None and scheduled_at.strip():
+            sets.append("scheduled_at = ?")
+            params.append(scheduled_at.strip())
+        if recurrence is not None and recurrence.strip():
+            clean_rec = recurrence.strip().lower()
+            if clean_rec in {"once", "daily", "routine_auto", "weekly"}:
+                sets.append("recurrence = ?")
+                params.append(clean_rec)
+        if prompt_note is not None:
+            sets.append("prompt_note = ?")
+            params.append(prompt_note.strip())
+        if category is not None and category.strip():
+            clean_cat = category.strip().lower()
+            if clean_cat in {"checkin", "question", "concern", "instruction", "assessment", "call"}:
+                sets.append("category = ?")
+                params.append(clean_cat)
+        if priority is not None and priority.strip():
+            clean_prio = priority.strip().lower()
+            if clean_prio in {"urgent", "high", "medium", "low"}:
+                sets.append("priority = ?")
+                params.append(clean_prio)
+        if status is not None and status.strip():
+            clean_status = status.strip().lower()
+            if clean_status not in {"scheduled", "completed", "skipped", "cancelled"}:
+                raise ValueError(f"Invalid scheduled check-in status: {status!r}")
+            sets.append("status = ?")
+            params.append(clean_status)
+        if auto_adjusted is not None:
+            sets.append("auto_adjusted = ?")
+            params.append(1 if auto_adjusted else 0)
+        if auto_reason is not None:
+            sets.append("auto_reason = ?")
+            params.append(auto_reason.strip())
+        if completed_session_id is not None:
+            sets.append("completed_session_id = ?")
+            params.append(completed_session_id)
+        params.append(int(checkin_id))
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE scheduled_checkins SET {', '.join(sets)} WHERE id = ?",
+                params,
+            )
+        return self.get_scheduled_checkin(checkin_id)
+
+    def delete_scheduled_checkin(self, checkin_id: int) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM scheduled_checkins WHERE id = ?", (int(checkin_id),))
+            return int(cur.rowcount or 0) > 0
+
+    def list_due_prompt_notes(self, *, reference_iso: str | None = None, limit: int = 12) -> list[dict[str, Any]]:
+        """Return active caregiver instructions/questions/scheduled check-ins for companion context."""
+        ref = reference_iso or utc_now_iso()
+        ref_date = ref[:10]
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, title, scheduled_at, recurrence, prompt_note, category,
+                       priority, status, auto_adjusted, auto_reason,
+                       completed_session_id, created_by, created_at, updated_at
+                FROM scheduled_checkins
+                WHERE status = 'scheduled'
+                  AND (scheduled_at <= ? OR substr(scheduled_at, 1, 10) = ? OR recurrence IN ('daily', 'routine_auto'))
+                ORDER BY
+                    CASE priority
+                        WHEN 'urgent' THEN 0
+                        WHEN 'high' THEN 1
+                        WHEN 'medium' THEN 2
+                        ELSE 3
+                    END ASC,
+                    scheduled_at ASC
+                LIMIT ?
+                """,
+                (ref, ref_date, max(1, int(limit))),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            d = dict(row)
+            d["auto_adjusted"] = bool(d["auto_adjusted"])
+            out.append(d)
+        return out
+
+    def get_interaction_frequency(self, *, days: int = 14) -> list[dict[str, Any]]:
+        """Return daily interaction and scheduled check-in counts for the last N days."""
+        span = max(1, min(60, int(days)))
+        today = datetime.now(timezone.utc).date()
+        start_date = (today - timedelta(days=span - 1)).isoformat()
+        with self._connect() as conn:
+            sess_rows = conn.execute(
+                """
+                SELECT substr(started_at, 1, 10) AS day, COUNT(*) AS cnt
+                FROM sessions
+                WHERE substr(started_at, 1, 10) >= ?
+                GROUP BY day
+                """,
+                (start_date,),
+            ).fetchall()
+            chk_rows = conn.execute(
+                """
+                SELECT substr(scheduled_at, 1, 10) AS day,
+                       SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_cnt,
+                       COUNT(*) AS scheduled_cnt
+                FROM scheduled_checkins
+                WHERE substr(scheduled_at, 1, 10) >= ?
+                GROUP BY day
+                """,
+                (start_date,),
+            ).fetchall()
+        sess_map = {str(r["day"]): int(r["cnt"] or 0) for r in sess_rows}
+        chk_map = {
+            str(r["day"]): (int(r["completed_cnt"] or 0), int(r["scheduled_cnt"] or 0))
+            for r in chk_rows
+        }
+        buckets: list[dict[str, Any]] = []
+        for offset in range(span):
+            day_str = (today - timedelta(days=span - 1 - offset)).isoformat()
+            completed_chk, scheduled_chk = chk_map.get(day_str, (0, 0))
+            buckets.append(
+                {
+                    "date": day_str,
+                    "sessions": sess_map.get(day_str, 0),
+                    "checkins_completed": completed_chk,
+                    "checkins_scheduled": scheduled_chk,
+                }
+            )
+        return buckets
+
+    # --- Helper Tier Checklists ---
+
+    def list_checklists(self, *, tier: str | None = None) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if tier is not None and tier.strip():
+            clauses.append("tier = ?")
+            params.append(tier.strip().lower())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT id, title, trigger_hint, items_json, tier, enabled,
+                       last_completed_at, created_at, updated_at
+                FROM care_checklists
+                {where_sql}
+                ORDER BY id ASC
+                """,
+                params,
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            d = dict(row)
+            try:
+                parsed = json.loads(d.pop("items_json", "[]") or "[]")
+                d["items"] = parsed if isinstance(parsed, list) else []
+            except json.JSONDecodeError:
+                d["items"] = []
+            d["enabled"] = bool(d["enabled"])
+            results.append(d)
+        return results
+
+    def upsert_checklist(
+        self,
+        *,
+        checklist_id: int | None = None,
+        title: str,
+        trigger_hint: str = "",
+        items: list[dict[str, Any]],
+        tier: str = "helper",
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        clean_title = title.strip()
+        if not clean_title:
+            raise ValueError("Checklist title must be non-empty.")
+        normalized_items: list[dict[str, Any]] = []
+        for idx, entry in enumerate(items):
+            if isinstance(entry, str):
+                label = entry.strip()
+                item_id = f"item_{idx + 1}"
+                checked = False
+            elif isinstance(entry, dict):
+                label = str(entry.get("label", "")).strip()
+                item_id = str(entry.get("id", f"item_{idx + 1}")).strip() or f"item_{idx + 1}"
+                checked = bool(entry.get("checked", False))
+            else:
+                continue
+            if label:
+                normalized_items.append({"id": item_id, "label": label, "checked": checked})
+        now = utc_now_iso()
+        clean_tier = tier.strip().lower() if tier.strip().lower() in {"coach", "helper", "caretaker"} else "helper"
+        with self._connect() as conn:
+            if checklist_id is not None:
+                conn.execute(
+                    """
+                    UPDATE care_checklists
+                    SET title = ?, trigger_hint = ?, items_json = ?, tier = ?, enabled = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        clean_title,
+                        trigger_hint.strip(),
+                        json.dumps(normalized_items),
+                        clean_tier,
+                        1 if enabled else 0,
+                        now,
+                        int(checklist_id),
+                    ),
+                )
+                target_id = int(checklist_id)
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO care_checklists (
+                        title, trigger_hint, items_json, tier, enabled,
+                        last_completed_at, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+                    """,
+                    (
+                        clean_title,
+                        trigger_hint.strip(),
+                        json.dumps(normalized_items),
+                        clean_tier,
+                        1 if enabled else 0,
+                        now,
+                        now,
+                    ),
+                )
+                target_id = int(cur.lastrowid or 0)
+        for row in self.list_checklists():
+            if row["id"] == target_id:
+                return row
+        return {}
+
+    def toggle_checklist_item(
+        self,
+        checklist_id: int,
+        *,
+        item_id: str | None = None,
+        checked: bool | None = None,
+        reset_all: bool = False,
+    ) -> dict[str, Any] | None:
+        items_list = self.list_checklists()
+        target = next((c for c in items_list if c["id"] == int(checklist_id)), None)
+        if target is None:
+            return None
+        updated_items: list[dict[str, Any]] = []
+        for entry in target["items"]:
+            eid = str(entry.get("id", ""))
+            new_checked = bool(entry.get("checked", False))
+            if reset_all:
+                new_checked = False
+            elif item_id is not None and eid == item_id:
+                new_checked = (not new_checked) if checked is None else bool(checked)
+            updated_items.append({"id": eid, "label": entry["label"], "checked": new_checked})
+        all_done = bool(updated_items) and all(item["checked"] for item in updated_items)
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE care_checklists
+                SET items_json = ?,
+                    last_completed_at = CASE WHEN ? THEN ? ELSE last_completed_at END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (json.dumps(updated_items), 1 if all_done else 0, now, now, int(checklist_id)),
+            )
+        return next((c for c in self.list_checklists() if c["id"] == int(checklist_id)), None)
+
+    def delete_checklist(self, checklist_id: int) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM care_checklists WHERE id = ?", (int(checklist_id),))
+            return int(cur.rowcount or 0) > 0
+
+    def seed_default_checklists(self) -> list[dict[str, Any]]:
+        existing = self.list_checklists()
+        if existing:
+            return existing
+        self.upsert_checklist(
+            title="Leaving the House",
+            trigger_hint="before heading out",
+            tier="helper",
+            items=[
+                {"id": "keys", "label": "House keys", "checked": False},
+                {"id": "phone", "label": "Phone charged & in pocket", "checked": False},
+                {"id": "wallet", "label": "Wallet or purse", "checked": False},
+                {"id": "stove", "label": "Stove & kettle turned off", "checked": False},
+                {"id": "lock", "label": "Front door locked", "checked": False},
+            ],
+        )
+        self.upsert_checklist(
+            title="Morning Routine",
+            trigger_hint="morning start",
+            tier="helper",
+            items=[
+                {"id": "water", "label": "Glass of water", "checked": False},
+                {"id": "breakfast", "label": "Morning meal", "checked": False},
+                {"id": "sunlight", "label": "Open curtains or step outside", "checked": False},
+            ],
+        )
+        return self.list_checklists()
+
 
 
 

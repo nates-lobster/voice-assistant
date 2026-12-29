@@ -263,15 +263,15 @@ def build_assessment_analyzer(settings: Settings) -> AssessmentRubricAnalyzer:
     provider = settings.post_session_provider.strip().lower()
     if provider in {"", "local"}:
         return LocalAssessmentRubricAnalyzer()
+    resolved_key = settings.resolve_post_session_api_key()
     if provider == "gemini":
-        api_key = settings.post_session_api_key.strip() or settings.gemini_api_key.strip()
         return GeminiAssessmentRubricAnalyzer(
-            api_key=api_key,
+            api_key=resolved_key,
             model=settings.post_session_model,
         )
     if provider == "anthropic":
         return AnthropicAssessmentRubricAnalyzer(
-            api_key=settings.post_session_api_key,
+            api_key=resolved_key,
             model=settings.post_session_model,
         )
     raise ValueError(

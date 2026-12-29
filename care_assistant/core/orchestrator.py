@@ -121,6 +121,21 @@ class SessionOrchestrator:
                 return
             self._pending_choice = None
             future.set_result(choice)
+        elif action_type == "assessment_continue":
+            hold_fn = getattr(self.voice, "set_assessment_hold", None)
+            if callable(hold_fn):
+                hold_fn(False)
+            release_fn = getattr(self.voice, "release_assessment_turn", None)
+            if callable(release_fn):
+                await release_fn(
+                    str(
+                        action.get(
+                            "prompt_text",
+                            "I am finished with my answer. Please continue to the next step.",
+                        )
+                    )
+                )
+            await self.display.show_notice("Continuing to next step…")
         else:
             logger.debug("Ignoring unknown kiosk action type %r", action_type)
 
@@ -231,12 +246,23 @@ class SessionOrchestrator:
             return
 
         session_id = uuid.uuid4().hex[:12]
+        active_tier = self.settings.care_tier
+        if self.memory is not None and callable(getattr(self.memory, "get_care_tier", None)):
+            try:
+                active_tier = str(self.memory.get_care_tier(default=self.settings.care_tier))
+            except Exception:
+                active_tier = self.settings.care_tier
+        bridge = getattr(self.display, "bridge_state", None)
+        if bridge is not None and callable(getattr(bridge, "set_care_tier", None)):
+            bridge.set_care_tier(active_tier)
+
         system_prompt = load_system_prompt(
             self.settings.prompts_dir,
             include_checkins=self.settings.features.enable_checkins,
             app_name=self.settings.app_name,
+            care_tier=active_tier,
         )
-        session_context = self._build_session_context()
+        session_context = self._build_session_context(care_tier=active_tier)
         if session_context:
             system_prompt = f"{system_prompt.rstrip()}\n\n---\n\n{session_context}"
 
@@ -322,7 +348,7 @@ class SessionOrchestrator:
             weather = (snap.get("scene_payload") or {}).get("weather")
             await show_scene("idle", {"weather": weather} if weather else {})
 
-    def _build_session_context(self) -> str:
+    def _build_session_context(self, *, care_tier: str | None = None) -> str:
         now = datetime.now().astimezone()
         hour = now.hour
         if 5 <= hour < 12:
@@ -334,9 +360,14 @@ class SessionOrchestrator:
         else:
             part_of_day = "night"
 
+        resolved_tier = (care_tier or self.settings.care_tier).strip().lower()
+        if resolved_tier not in {"coach", "helper", "caretaker"}:
+            resolved_tier = "caretaker"
+
         lines = [
             "## Current Context",
             "",
+            f"- Active assistant tier: {resolved_tier}.",
             f"- Local date and time: {now.strftime('%A, %B')} {now.day}, {now.year} "
             f"at {now.strftime('%I:%M %p').lstrip('0')} ({part_of_day}).",
         ]
@@ -389,6 +420,41 @@ class SessionOrchestrator:
                             lines.append(f"  - {topic} — Respond gently without arguing or confirming as literal fact.")
 
         if self.memory is not None and self.settings.features.enable_memory:
+            list_due_notes = getattr(self.memory, "list_due_prompt_notes", None)
+            if callable(list_due_notes):
+                try:
+                    due_notes = list(list_due_notes(limit=8))
+                except Exception:
+                    due_notes = []
+                active_notes = [
+                    n for n in due_notes
+                    if str(n.get("prompt_note", "")).strip() or str(n.get("title", "")).strip()
+                ]
+                if active_notes:
+                    lines.append(
+                        "- Caregiver Check-In Notes, Questions & Instructions for today (bring up naturally when appropriate):"
+                    )
+                    for item in active_notes:
+                        cat = str(item.get("category", "checkin")).strip()
+                        title = str(item.get("title", "")).strip()
+                        note = str(item.get("prompt_note", "")).strip()
+                        prio = str(item.get("priority", "medium")).strip()
+                        detail = f"{title} — {note}" if note and title else (note or title)
+                        lines.append(f"  - [{cat} / {prio}] {detail}")
+
+            if resolved_tier == "helper":
+                list_checklists = getattr(self.memory, "list_checklists", None)
+                if callable(list_checklists):
+                    try:
+                        checklists = [c for c in list_checklists() if c.get("enabled", True)]
+                    except Exception:
+                        checklists = []
+                    if checklists:
+                        titles = ", ".join(str(c.get("title", "Checklist")) for c in checklists[:5])
+                        lines.append(
+                            f"- Helper checklists available via show_checklist: {titles}."
+                        )
+
             list_gallery = getattr(self.memory, "list_gallery_items", None)
             if callable(list_gallery):
                 try:
@@ -467,9 +533,12 @@ class SessionOrchestrator:
                                 add_review(
                                     session_id=session_id,
                                     kind=str(item.get("kind", "follow_up")),
+                                    item_type=str(item.get("item_type", "")),
                                     urgency=str(item.get("urgency", "medium")),
                                     title=str(item.get("title", "")),
                                     detail=str(item.get("detail", "")),
+                                    follow_up_question=str(item.get("follow_up_question", "")),
+                                    custom_options=item.get("custom_options") if isinstance(item.get("custom_options"), list) else None,
                                     suggested_action=str(item.get("suggested_action", "")),
                                     source=str(item.get("source", "post_session")),
                                 )

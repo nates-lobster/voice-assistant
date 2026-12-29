@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Brain,
+  Check,
   CloudSun,
   Droplets,
   ExternalLink,
@@ -10,6 +12,7 @@ import {
   PhoneOff,
   Play,
   Plus,
+  RotateCcw,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
@@ -19,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { JellyMascot } from './JellyMascot';
+import { CoachGamesPanel } from './CoachGamesPanel';
 import {
   MASCOT_COLOR_THEMES,
   resolveMascotPalette,
@@ -30,7 +34,9 @@ import {
   type AmbientTrack,
 } from '../lib/ambientPlayer';
 import type {
+  CareTier,
   ChoiceOption,
+  CoachGameScoreInput,
   ImageGalleryItem,
   KioskScene,
   LiveSnapshot,
@@ -44,14 +50,23 @@ interface TabletScreenProps {
   live: LiveSnapshot;
   kiosk: boolean;
   previewMode: boolean;
+  careTier?: CareTier;
   onExit: () => void;
-  onAction?: (payload: { type: string; paused?: boolean; id?: string; label?: string }) => void;
+  onAction?: (payload: {
+    type: string;
+    paused?: boolean;
+    id?: string;
+    label?: string;
+    prompt_text?: string;
+  }) => void;
   onSimulateState?: (
     state: SessionState,
     scene?: KioskScene,
     message?: string,
     scenePayload?: ScenePayload
   ) => void;
+  onToggleChecklistItem?: (checklistId: number, itemId?: string, resetAll?: boolean) => Promise<void> | void;
+  onSaveGameScore?: (payload: CoachGameScoreInput) => Promise<void>;
 }
 
 interface PreviewPreset {
@@ -216,6 +231,47 @@ const PREVIEW_PRESETS: PreviewPreset[] = [
       },
     },
   },
+  {
+    label: 'Assessment Wait',
+    state: 'listening',
+    scene: 'assessment_neutral',
+    scenePayload: {
+      phase_id: 'trial_1',
+      phase_label: 'Trial 1 — Recall Words',
+      await_manual_continue: true,
+      instruction: 'Say every word you remember out loud. Take all the time you need, then tap Continue.',
+      phase_started_at: '2020-01-01T00:00:00Z',
+    },
+  },
+  {
+    label: 'Checklist',
+    state: 'listening',
+    scene: 'checklist',
+    scenePayload: {
+      checklist: {
+        id: 1,
+        title: 'Leaving the House',
+        trigger_hint: 'before heading out',
+        tier: 'helper',
+        enabled: true,
+        last_completed_at: null,
+        items: [
+          { id: 'keys', label: 'House keys', checked: true },
+          { id: 'phone', label: 'Phone charged & in pocket', checked: false },
+          { id: 'wallet', label: 'Wallet or purse', checked: false },
+          { id: 'stove', label: 'Stove & kettle turned off', checked: false },
+        ],
+      },
+    },
+  },
+  {
+    label: 'Brain Game',
+    state: 'listening',
+    scene: 'brain_game',
+    scenePayload: {
+      brain_game: { game: 'number_span' },
+    },
+  },
 ];
 
 const COLOR_THEME_OPTIONS: Array<{ id: MascotColorTheme; label: string; dot: string }> = [
@@ -256,9 +312,12 @@ export function TabletScreen({
   live,
   kiosk,
   previewMode,
+  careTier = 'caretaker',
   onExit,
   onAction,
   onSimulateState,
+  onToggleChecklistItem,
+  onSaveGameScore,
 }: TabletScreenProps) {
   const [now, setNow] = useState(() => new Date());
   const [viewportTick, setViewportTick] = useState(0);
@@ -309,6 +368,9 @@ export function TabletScreen({
   const imagesPayload = scene === 'images' ? payload.images : undefined;
   const webCard =
     scene === 'web_card' || scene === 'search_results' ? payload.web_card : undefined;
+  const checklistPayload = scene === 'checklist' ? payload.checklist : undefined;
+  const brainGamePayload = scene === 'brain_game' ? payload.brain_game : undefined;
+  const isAssessmentHold = scene === 'assessment_neutral';
   const hasVisualPrompt = Boolean(live.visual_prompt) && scene !== 'assessment_neutral';
 
   const mediaTracks: AmbientTrack[] = useMemo(
@@ -327,7 +389,7 @@ export function TabletScreen({
     return match ?? videoPayload.selected ?? videoPayload.items[0];
   }, [videoPayload, selectedVideoId]);
 
-  const sceneKey = `${scene}:${payload.prompt ?? ''}:${timerPayload?.label ?? ''}:${webCard?.title ?? ''}:${weatherCard?.location ?? ''}:${mediaPayload?.track?.id ?? ''}:${videoPayload?.selected_id ?? ''}:${imagesPayload?.query ?? ''}:${imagesPayload?.items?.length ?? 0}:${live.visual_prompt?.title ?? ''}`;
+  const sceneKey = `${scene}:${payload.prompt ?? ''}:${payload.phase_id ?? ''}:${timerPayload?.label ?? ''}:${webCard?.title ?? ''}:${weatherCard?.location ?? ''}:${mediaPayload?.track?.id ?? ''}:${videoPayload?.selected_id ?? ''}:${imagesPayload?.query ?? ''}:${imagesPayload?.items?.length ?? 0}:${checklistPayload?.id ?? ''}:${brainGamePayload?.game ?? ''}:${live.visual_prompt?.title ?? ''}`;
 
   const showSidePanel =
     !isIdle &&
@@ -339,6 +401,9 @@ export function TabletScreen({
       Boolean(videoPayload && videoPayload.items?.length) ||
       Boolean(imagesPayload && imagesPayload.items?.length) ||
       Boolean(webCard) ||
+      Boolean(checklistPayload) ||
+      Boolean(brainGamePayload) ||
+      isAssessmentHold ||
       hasVisualPrompt ||
       scene === 'incoming_call' ||
       scene === 'in_call');
@@ -486,6 +551,18 @@ export function TabletScreen({
     transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [visibleTurns.length, isIdle]);
 
+  const assessmentUserTurns = useMemo(() => {
+    const userOnly = live.recent_turns.filter((t) => t.role === 'user' && t.text.trim());
+    if (!payload.phase_started_at) return userOnly.slice(-8);
+    const cutoff = Date.parse(payload.phase_started_at);
+    if (Number.isNaN(cutoff)) return userOnly.slice(-8);
+    const filtered = userOnly.filter((t) => {
+      const ts = Date.parse(t.timestamp);
+      return Number.isNaN(ts) || ts >= cutoff;
+    });
+    return (filtered.length > 0 ? filtered : userOnly).slice(-8);
+  }, [live.recent_turns, payload.phase_started_at]);
+
   const activePalette = resolveMascotPalette(state, colorTheme);
   const timeStr = now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   const dateStr = now.toLocaleDateString([], {
@@ -500,7 +577,13 @@ export function TabletScreen({
     scene === 'incoming_call' ||
     scene === 'in_call';
 
-  const send = (action: { type: string; paused?: boolean; id?: string; label?: string }) => {
+  const send = (action: {
+    type: string;
+    paused?: boolean;
+    id?: string;
+    label?: string;
+    prompt_text?: string;
+  }) => {
     if (onAction) {
       onAction(action);
       return;
@@ -512,7 +595,7 @@ export function TabletScreen({
       onSimulateState(action.paused ? 'paused' : 'listening', 'active', '');
     } else if (action.type === 'end_session') {
       onSimulateState('idle', 'idle', '');
-    } else if (action.type === 'choice_selected') {
+    } else if (action.type === 'choice_selected' || action.type === 'assessment_continue') {
       onSimulateState('responding', 'active', '');
     }
   };
@@ -1256,6 +1339,130 @@ export function TabletScreen({
                   </button>
                 </div>
               )}
+
+              {/* Neutral Assessment Capture Box (Live User Transcript Only + Manual Continue Gate) */}
+              {isAssessmentHold && (
+                <div className="space-y-5">
+                  <div>
+                    <div className="text-xs font-medium tracking-[0.06em] text-sky-200/75 uppercase">
+                      {payload.phase_label || payload.label || 'Memory Check-In'}
+                    </div>
+                    <h2 className="mt-1 font-display text-2xl font-semibold text-slate-50">
+                      Take your time speaking
+                    </h2>
+                    <p className="mt-1.5 text-sm leading-relaxed text-slate-300/85">
+                      {payload.instruction ||
+                        'Your words appear below as you speak. When you are ready to move on, tap Continue.'}
+                    </p>
+                  </div>
+
+                  <div
+                    aria-live="polite"
+                    className="min-h-[132px] max-h-[240px] overflow-y-auto rounded-2xl border border-white/12 bg-slate-950/60 p-4"
+                  >
+                    <div className="mb-2 text-[11px] font-medium tracking-[0.06em] text-sky-200/60 uppercase">
+                      Live Transcript (What we heard)
+                    </div>
+                    {assessmentUserTurns.length === 0 ? (
+                      <p className="text-base text-slate-400">
+                        Listening quietly… speak whenever you are ready.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {assessmentUserTurns.map((turn, idx) => (
+                          <p
+                            key={`${turn.timestamp}-${idx}`}
+                            className="text-lg leading-relaxed text-sky-100"
+                          >
+                            {turn.text}
+                          </p>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => send({ type: 'assessment_continue' })}
+                    className="inline-flex min-h-[58px] w-full items-center justify-center rounded-2xl bg-sky-300 px-6 py-3.5 text-lg font-semibold text-slate-950 transition-colors hover:bg-sky-200 active:scale-[0.99]"
+                  >
+                    Continue
+                  </button>
+                </div>
+              )}
+
+              {/* Helper Tier Interactive Checklist */}
+              {checklistPayload && (
+                <div className="space-y-4">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <h2 className="font-display text-2xl font-semibold text-slate-50">
+                        {checklistPayload.title}
+                      </h2>
+                      <div className="text-sm text-slate-300/75">
+                        Tap each item when finished
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void onToggleChecklistItem?.(checklistPayload.id, undefined, true)}
+                        aria-label="Reset checklist"
+                        className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/[0.1] hover:text-white"
+                      >
+                        <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDismissedSceneKey(sceneKey)}
+                        aria-label="Close checklist"
+                        className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/[0.1] hover:text-white"
+                      >
+                        <X className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    {checklistPayload.items.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => void onToggleChecklistItem?.(checklistPayload.id, item.id, false)}
+                        className={`flex min-h-[56px] w-full items-center gap-3.5 rounded-2xl border px-4 py-3 text-left transition-colors ${
+                          item.checked
+                            ? 'border-emerald-300/40 bg-emerald-500/15 text-emerald-100'
+                            : 'border-white/12 bg-white/[0.04] text-slate-100 hover:bg-white/[0.09]'
+                        }`}
+                      >
+                        <span
+                          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${
+                            item.checked
+                              ? 'border-emerald-300 bg-emerald-400 text-slate-950'
+                              : 'border-white/25 bg-transparent'
+                          }`}
+                        >
+                          {item.checked && <Check className="h-4 w-4" aria-hidden="true" />}
+                        </span>
+                        <span className={`text-lg font-medium ${item.checked ? 'line-through opacity-75' : ''}`}>
+                          {item.label}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Coach Tier Interactive Brain Games */}
+              {brainGamePayload && (
+                <CoachGamesPanel
+                  initialGame={brainGamePayload.game ?? 'number_span'}
+                  onSaveScore={async (scorePayload) => {
+                    if (onSaveGameScore) await onSaveGameScore(scorePayload);
+                  }}
+                  onClose={() => setDismissedSceneKey(sceneKey)}
+                />
+              )}
             </div>
           </section>
         </div>
@@ -1313,6 +1520,18 @@ export function TabletScreen({
             : 'pointer-events-none translate-y-6 opacity-0'
         }`}
       >
+        {careTier === 'coach' && scene !== 'brain_game' && onSimulateState && (
+          <button
+            type="button"
+            onClick={() =>
+              onSimulateState('listening', 'brain_game', '', { brain_game: { game: 'number_span' } })
+            }
+            className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl border border-sky-300/35 bg-sky-400/15 px-4 py-2 text-sm font-medium text-sky-100 backdrop-blur-md transition-colors hover:bg-sky-400/25 whitespace-nowrap shrink-0"
+          >
+            <Brain className="h-4 w-4" aria-hidden="true" />
+            Brain Game
+          </button>
+        )}
         <button
           type="button"
           onClick={() => send({ type: 'pause_audio', paused: state !== 'paused' })}

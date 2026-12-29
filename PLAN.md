@@ -82,8 +82,8 @@ Any change to these signatures, event names, `.env` keys, or SQLite tables **mus
 - `TranscriptTurn` (dataclass): `session_id`, `role` (`"user" | "assistant" | "system"`), `text`, `timestamp`, `metadata`
 
 ### `care_assistant.core.config`
-- `Settings` (dataclass): loaded from `.env` via `load_settings()` — exposes `app_name`, `gemini_api_key`, `gemini_live_model`, `gemini_live_voice`, cascaded voice config (`voice_pipeline_mode`, `stt_provider`, `stt_api_key`, `stt_model`, `cascade_llm_provider`, `cascade_llm_model`, `cascade_llm_api_key`, `cascade_llm_base_url`, `tts_provider`, `tts_api_key`, `tts_voice`, `turn_detection_mode`), `silence_timeout_ms`, `allow_barge_in`, `vad_start_sensitivity`, `vad_end_sensitivity`, `noise_gate_rms`, `echo_tail_ms`, `audio_input_sample_rate`, `audio_output_sample_rate`, `input_device_index`, `output_device_index`, `prompts_dir`, `sqlite_db_path`, feature flags, sensor trigger config (`sensor_*`), wakeword config (`wakeword_*`), post-session hook config, `log_level`, `environment`.
-- `FeatureFlags` (dataclass): `enable_memory`, `enable_triggers`, `enable_checkins`, `enable_web_search`, `enable_post_session_analysis`, `enable_display_adapter`, `enable_sensor_trigger`, `enable_wakeword`.
+- `Settings` (dataclass): loaded from `.env` via `load_settings()` with `${VAR}` substitution and centralized top provider keys (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY`, `DEEPGRAM_API_KEY`, `ASSEMBLYAI_API_KEY`, `CARTESIA_API_KEY`, `ELEVENLABS_API_KEY`, `BRAVE_API_KEY`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `APP_URL`) — exposes `app_name`, `care_tier` (`coach | helper | caretaker`), live voice config (`voice_pipeline_mode`, `stt_provider`, `cascade_llm_provider`, `tts_provider` including `polly`, `turn_detection_mode`), `prompts_dir`, `sqlite_db_path`, feature flags, sensor/wakeword config, post-session hook config, `web_*` settings, `scheduler_*` bounds, `log_level`, `environment`.
+- `FeatureFlags` (dataclass): `enable_memory`, `enable_triggers`, `enable_checkins`, `enable_web_search`, `enable_post_session_analysis`, `enable_display_adapter`, `enable_sensor_trigger`, `enable_wakeword`, `enable_assessments`, `enable_web_display`, `enable_scheduler`, `enable_web_dashboard`, `enable_sync`.
 
 ### `care_assistant.triggers.base`
 - `TriggerAdapter` (`Protocol`):
@@ -98,10 +98,10 @@ Any change to these signatures, event names, `.env` keys, or SQLite tables **mus
   - `async show_transcript(turn: TranscriptTurn) -> None`
   - `async show_notice(message: str) -> None`
 - Phase 1 fallback: `TerminalDisplayAdapter`.
-- Phase 5A/4D kiosk: `WebDisplayAdapter` accepts `on_client_action: Callable[[dict[str, Any]], Awaitable[None]]`; the default kiosk HTML sends `start_session`, `pause_audio` (with optional `paused` bool), `end_session`, and `choice_selected` actions to `POST /api/action`.
+- Phase 5A/4D kiosk: `WebDisplayAdapter` accepts `on_client_action: Callable[[dict[str, Any]], Awaitable[None]]`; the kiosk UI sends `start_session`, `pause_audio` (with optional `paused` bool), `end_session`, `choice_selected`, and `assessment_continue` actions to `POST /api/action`.
 
 ### `care_assistant.core.orchestrator`
-- `SessionOrchestrator.handle_client_action(action: dict[str, Any]) -> None`: translates kiosk touch actions into `SessionEvent`s with `source="display:touch"` (`start_session`, `pause_audio`, `end_session`) and resolves pending screen choices (`choice_selected`).
+- `SessionOrchestrator.handle_client_action(action: dict[str, Any]) -> None`: translates kiosk touch actions into `SessionEvent`s with `source="display:touch"` (`start_session`, `pause_audio`, `end_session`), resolves pending screen choices (`choice_selected`), and releases paused CVLT recall capture on `assessment_continue` (`set_assessment_hold(False)` + `release_assessment_turn()`).
 - `SessionOrchestrator.wait_for_choice(timeout_s: float | None = None) -> dict[str, Any] | None`: pending choice resolver for interactive kiosk prompts.
 
 ### `care_assistant.voice.base`
@@ -181,10 +181,14 @@ Single local file at `SQLITE_DB_PATH` (default: `data/assistant.db`). Enable `PR
    - `run_id`, `session_id`, `protocol_id`, `protocol_version`, `status` (`in_progress | paused_for_delay | completed | aborted | scored`), `started_at`, `ended_at`, `exchange_transcript_json`, `adherence_notes`, `current_phase_index`, `phase_log_json`, `resume_after`
 8. **`assessment_scores`** *(schema v2 — longitudinal rubric scores written strictly post-session)*
    - `id`, `run_id`, `protocol_id`, `protocol_version`, `scored_at`, `analyzer_model`, `metrics_json`, `rationale_json`, `summary_text`
-9. **Planned future tables (Phases 4C & 5B):**
+9. **Additional tables (Phases 4C, 5B, v6–v7 Memory Assistant Upgrade):**
    - `schedule_rules`, `scheduled_jobs`, `interaction_preferences` *(implemented in schema v4)*
    - `sync_outbox` *(schema v5 — append-only push queue: `id`, `entity_type`, `entity_id`, `payload_json`, `created_at`, `acked_at`)*
    - `sync_state` *(schema v5 — key/value cursor: `device_id`, `last_pulled_cursor`, `last_synced_at`)*
+   - `gallery_items`, `caregiver_review_items` *(schema v6 — expanded in v7 with `item_type` (`fact_candidate | event_claim | observation_concern | follow_up`), `follow_up_question`, `custom_options_json`, `caregiver_response_label`)*
+   - `app_settings` *(schema v7 — persistent UI/product preferences including `care_tier`: `coach | helper | caretaker`)*
+   - `scheduled_checkins` *(schema v7 — daily calendar timeline items, caregiver questions/instructions injected into live context, and routine-auto adjustment metadata)*
+   - `care_checklists` *(schema v7 — Helper-tier interactive checklists such as "Leaving the House")*
    - Server-side hub DB tables: `caregiver_users`, `devices`, `caregiver_device_access`, plus mirrored synced entity tables scoped by `device_id`.
 
 ---
@@ -356,6 +360,13 @@ Why add it as an option:
   - [x] Automatic kiosk scene switching via `on_phase_display` in `build_assessment_tools` (`assessment_neutral` for `neutral_only`, Yes/No `choices` card for `yes_no_card`, returning to `active` on pause/finish)
 - [ ] Confirm voice engine runs normally whether kiosk browser or sync hub is connected or offline
 - [x] CLI interim review tool (`scripts/review_data.py`) to inspect summaries, review/promote/contextualize candidates, and view longitudinal assessment scores before the web UI is built
+- [x] **Memory Assistant v7 Upgrade (6-pillar release):**
+  - [x] Centralized top secrets block + `${VAR}` substitution in `.env.example` / `config.py` (Gemini, Anthropic, OpenAI, Groq, Deepgram, AssemblyAI, Cartesia, ElevenLabs, Brave, AWS/Polly)
+  - [x] Dynamic review containers (`fact_candidate` vs `event_claim` w/o Reject vs `observation_concern` with AI `follow_up_question` & `custom_options`)
+  - [x] CVLT manual **Continue** gate (`assessment_continue`), distraction-free **Live Transcript Only** tablet capture box, and expanded CVLT scoring (`serial_clustering_pairs`, `recall_consistency_pct`, `intrusions_total`, `phase_breakdown`)
+  - [x] Reorganized **Personalization** view (`Basic Facts`, `Medical Info`, `Personality`, `Routines`, `Family`, `Caregiver Guidance`)
+  - [x] **Daily Calendar, Timeline & Check-In Manager** with 14-day interaction chart, caregiver instructions/questions injected into live context, and routine auto-adjustment (`AdaptiveSchedulePlanner.auto_adjust_checkins`)
+  - [x] **3 Selectable Product Tiers (`Coach` | `Helper` | `Caretaker`)**: `prompts/tier_*.md`, Coach **Number Span** & **N-Back** brain games saving to `assessment_scores`, Helper **Checklists** (`show_checklist` tool + interactive tablet UI), Caretaker full Memory Assistant suite
 
 ### Phase 6 — Caregiver–Patient Voice / Video Calling (Future Goal — Hooks Only)
 - [x] Reserve `CallAdapter` Protocol, `CALL_SIGNAL_TYPES`, `CallSignalEnvelope`, and `NoOpCallAdapter` in `care_assistant/comms/base.py`

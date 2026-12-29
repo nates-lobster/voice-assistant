@@ -42,16 +42,30 @@ def build_assessment_tools(
     on_delay_scheduled: Callable[[str, str, str], str | None] | None = None,
     on_phase_display: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     speak_timed_sequence: Callable[[list[str], float], Awaitable[None]] | None = None,
+    set_assessment_hold: Callable[[bool], None] | None = None,
 ) -> tuple[LiveToolSpec, ...]:
     """Build administration-only live tools backed by loaded JSON protocols and SQLite."""
 
     active_runs: dict[str, dict[str, Any]] = {}
 
-    async def _emit_phase_display(phase: Any) -> None:
-        if on_phase_display is None:
-            return
+    def _toggle_hold(enabled: bool) -> None:
+        if set_assessment_hold is not None:
+            try:
+                set_assessment_hold(enabled)
+            except Exception:
+                pass
+
+    async def _emit_phase_display(phase: Any, *, hold_immediately: bool = True) -> None:
         policy = str(getattr(phase, "display_policy", "neutral_only")).strip().lower()
         phase_id = str(getattr(phase, "phase_id", ""))
+        wait_for_read_list = bool(getattr(phase, "read_list", False)) and speak_timed_sequence is not None
+        if policy != "yes_no_card" and hold_immediately and not wait_for_read_list:
+            _toggle_hold(True)
+        elif policy == "yes_no_card":
+            _toggle_hold(False)
+
+        if on_phase_display is None:
+            return
         if policy == "yes_no_card":
             await on_phase_display(
                 "choices",
@@ -65,16 +79,21 @@ def build_assessment_tools(
                 },
             )
         else:
-            # Default distraction-free recall screen (never displays target words).
+            # Distraction-free recall screen showing live spoken transcript + Continue gate.
             await on_phase_display(
                 "assessment_neutral",
                 {
-                    "label": "Listening — take your time",
+                    "label": getattr(phase, "label", "") or "Listening — take your time",
+                    "phase_label": getattr(phase, "label", "") or "",
                     "phase_id": phase_id,
+                    "phase_started_at": utc_now_iso(),
+                    "await_manual_continue": True,
+                    "instruction": getattr(phase, "instruction_to_speaker", "") or "Take all the time you need, then press Continue when finished.",
                 },
             )
 
     async def _clear_phase_display() -> None:
+        _toggle_hold(False)
         if on_phase_display is not None:
             await on_phase_display("active", {})
 
@@ -197,7 +216,9 @@ def build_assessment_tools(
                 "phase_gated": True,
                 "instruction": (
                     "Deliver ONLY this phase now. Follow administration_guidelines strictly. "
-                    "Do NOT score, grade, diagnose, or reveal future lists."
+                    "Do NOT score, grade, diagnose, or reveal future lists. "
+                    "Do NOT interrupt or advance while the user pauses to think — wait quietly "
+                    "until the user presses Continue on screen or explicitly confirms they are completely done."
                     f"{read_hint} "
                     "When the speaker finishes this phase, call advance_assessment_phase."
                 ),
@@ -228,6 +249,7 @@ def build_assessment_tools(
 
         current_idx = int(meta["current_phase_index"])
         current_phase = protocol.phases[current_idx]
+        _toggle_hold(False)
         _close_open_phase(meta, notes=phase_notes)
 
         next_idx = current_idx + 1
@@ -311,7 +333,8 @@ def build_assessment_tools(
             "paused_for_delay": False,
             "run_id": run_id,
             "instruction": (
-                "Deliver ONLY this phase now."
+                "Deliver ONLY this phase now. Do NOT interrupt or rush while the user thinks; "
+                "wait quietly until they tap Continue or confirm they are done."
                 f"{read_hint}"
             ).strip(),
             "protocol": protocol.to_phase_payload(next_idx),
@@ -454,13 +477,27 @@ def build_assessment_tools(
         except (TypeError, ValueError):
             gap_s = 1.0
         await speak_timed_sequence(words, gap_s)
+        _toggle_hold(True)
+        if on_phase_display is not None and str(getattr(phase, "display_policy", "neutral_only")).strip().lower() != "yes_no_card":
+            await on_phase_display(
+                "assessment_neutral",
+                {
+                    "label": getattr(phase, "label", "") or "Listening — take your time",
+                    "phase_label": getattr(phase, "label", "") or "",
+                    "phase_id": str(getattr(phase, "phase_id", "")),
+                    "phase_started_at": utc_now_iso(),
+                    "await_manual_continue": True,
+                    "instruction": "Speak all the words you remember, then tap Continue when finished.",
+                },
+            )
         return {
             "spoken": True,
             "word_count": len(words),
             "gap_s": gap_s,
             "instruction": (
                 "The word list has been read aloud at steady exact timing. "
-                "Do NOT repeat the words — invite the speaker to tell you every word they remember."
+                "Do NOT repeat the words and do NOT interrupt while the user thinks — invite the speaker "
+                "to tell you every word they remember and press Continue on screen when they are finished."
             ),
         }
 
