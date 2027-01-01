@@ -476,6 +476,20 @@ def _default_kiosk_html(app_name: str) -> str:
       font-weight: 500;
     }
     .choice-btn:hover { border-color: rgba(110, 231, 183, 0.45); }
+    .glass-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .glass-btn.primary { background: rgba(125, 211, 252, 0.92); color: #0f172a; font-weight: 600; border-color: transparent; }
+    .phase-steps {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      justify-content: center;
+      margin-top: 0.85rem;
+      width: 100%;
+      max-width: 760px;
+    }
+    .phase-step { font-size: 0.78rem; padding: 0.22rem 0.6rem; border-radius: 999px; border: 1px solid var(--glass-border); color: #94a3b8; }
+    .phase-step.current { border-color: rgba(125, 211, 252, 0.75); color: #e0f2fe; background: rgba(125, 211, 252, 0.16); }
+    .phase-step.done { border-color: rgba(52, 211, 153, 0.45); color: #a7f3d0; }
     .controls {
       display: flex;
       flex-wrap: wrap;
@@ -507,7 +521,11 @@ def _default_kiosk_html(app_name: str) -> str:
     <div id="active-body" class="hidden" style="width:100%;display:flex;flex-direction:column;align-items:center;">
       <div id="status" class="status">Listening…</div>
       <div id="caption" class="caption hidden" aria-live="polite"></div>
+      <div id="phase-steps" class="phase-steps hidden"></div>
       <div id="choices" class="choices hidden"></div>
+      <div id="assessment-actions" class="choices hidden">
+        <button id="assessment-next-btn" class="glass-btn choice-btn primary" type="button">Next</button>
+      </div>
       <div id="controls" class="controls hidden">
         <button id="pause-btn" class="glass-btn control-btn" type="button">Pause</button>
         <button id="end-btn" class="glass-btn control-btn" type="button">End</button>
@@ -1114,6 +1132,8 @@ def _default_kiosk_html(app_name: str) -> str:
 
     let lastState = 'idle', lastScene = 'idle', lastMsg = '';
     let lastTurns = [], lastSessionId = null;
+    let assessmentStage = 'instructions';
+    let lastPhaseKey = '';
     const startTap = () => { sendAction({ type: 'start_session' }); };
     const mascot = createJellyMascot(el('mascot'), 'idle', () => {
       const isIdleNow = lastScene === 'idle' && (lastState === 'idle' || lastState === 'ended');
@@ -1159,6 +1179,8 @@ def _default_kiosk_html(app_name: str) -> str:
 
       // Keep the last known dialog when an event carries no transcript, and drop it
       // as soon as the session changes or the conversation ends.
+      const phaseKey = `${(s.scene_payload && s.scene_payload.phase_id) || ''}|${(s.scene_payload && s.scene_payload.phase_started_at) || ''}`;
+      if (phaseKey !== lastPhaseKey) { lastPhaseKey = phaseKey; assessmentStage = 'instructions'; }
       if (Array.isArray(s.recent_turns)) lastTurns = s.recent_turns;
       if (s.session_id && lastSessionId && s.session_id !== lastSessionId) lastTurns = [];
       if (s.session_id) lastSessionId = s.session_id;
@@ -1206,6 +1228,45 @@ def _default_kiosk_html(app_name: str) -> str:
       const hideControls = isIdle || lastScene === 'assessment_neutral' || lastScene === 'incoming_call' || lastScene === 'in_call';
       el('controls').classList.toggle('hidden', hideControls);
       el('pause-btn').textContent = (lastState === 'paused') ? 'Resume' : 'Pause';
+
+      // Phase stepper visuals for assessments.
+      const stepsEl = el('phase-steps');
+      const steps = (s.scene_payload && s.scene_payload.phase_steps) || [];
+      const phaseIdx = (s.scene_payload && typeof s.scene_payload.phase_index === 'number') ? s.scene_payload.phase_index : -1;
+      if (lastScene === 'assessment_neutral' && steps.length && stepsEl) {
+        stepsEl.innerHTML = '';
+        steps.forEach((step, i) => {
+          const chip = document.createElement('span');
+          chip.className = 'phase-step' + (i === phaseIdx ? ' current' : (i < phaseIdx ? ' done' : ''));
+          chip.textContent = (i < phaseIdx ? '✓ ' : '') + (step.label || `Step ${i + 1}`);
+          stepsEl.appendChild(chip);
+        });
+        stepsEl.classList.remove('hidden');
+      } else if (stepsEl) {
+        stepsEl.classList.add('hidden');
+      }
+
+      // Hard-coded assessment gate: "Next" unlocks once the instructions finish being
+      // read, "Done" advances the phase. Locked while the model is still talking.
+      const assessmentActions = el('assessment-actions');
+      const nextBtn = el('assessment-next-btn');
+      if (lastScene === 'assessment_neutral' && !isIdle) {
+        const speaking = lastState === 'responding' || lastState === 'processing' || lastState === 'connecting';
+        const phaseStarted = Date.parse((s.scene_payload && s.scene_payload.phase_started_at) || '') || 0;
+        const answered = (lastTurns || []).some((t) => t.role === 'user' && (t.text || '').trim() && Date.parse(t.timestamp) >= phaseStarted);
+        const done = answered || assessmentStage === 'answer';
+        nextBtn.textContent = speaking ? 'Listening to instructions…' : (done ? 'Done' : 'Next');
+        nextBtn.disabled = speaking;
+        nextBtn.onclick = () => {
+          if (speaking) return;
+          if (done) { sendAction({ type: 'assessment_continue' }); return; }
+          assessmentStage = 'answer';
+          sendAction({ type: 'assessment_next' });
+        };
+        assessmentActions.classList.remove('hidden');
+      } else {
+        assessmentActions.classList.add('hidden');
+      }
 
       const notice = el('notice');
       if (s.notice) { notice.textContent = s.notice; notice.classList.remove('hidden'); }

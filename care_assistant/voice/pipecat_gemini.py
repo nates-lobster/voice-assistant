@@ -70,6 +70,7 @@ class PipecatGeminiLiveAdapter:
         self._diag_task: asyncio.Task[None] | None = None
         self._tracker: TranscriptAndAudioTracker | None = None
         self._llm: Any | None = None
+        self._last_error_nudge_at = float("-inf")
 
     async def start(
         self,
@@ -100,6 +101,7 @@ class PipecatGeminiLiveAdapter:
             on_notice=self.on_notice,
             on_status=_guarded_status if self.on_status is not None else None,
             on_audio_level=_guarded_audio_level if self.on_audio_level is not None else None,
+            on_error=self._on_tracker_error,
             silence_timeout_ms=self.settings.silence_timeout_ms,
             debug_frames=self.debug_frames,
         )
@@ -235,6 +237,46 @@ class PipecatGeminiLiveAdapter:
     def set_assessment_hold(self, enabled: bool) -> None:
         """Best-effort assessment pause flag (cascaded mode uses a full pipeline gate)."""
         self._assessment_hold = bool(enabled)
+
+    async def _on_tracker_error(self, message: str) -> None:
+        """Nudge Gemini Live to say what went wrong instead of leaving dead air.
+
+        A failed tool call or provider error aborts the turn with no audio at all;
+        a short user nudge makes the model explain and keep the conversation going.
+        """
+        if self._paused or self._session_id is None:
+            return
+        task = self._task
+        if task is None:
+            return
+        now = time.monotonic()
+        if now - self._last_error_nudge_at < 20.0:
+            return
+        self._last_error_nudge_at = now
+        try:
+            from pipecat.frames import frames as frames_mod
+
+            append_cls = getattr(frames_mod, "LLMMessagesAppendFrame", None)
+            if append_cls is not None:
+                await task.queue_frames(
+                    [
+                        append_cls(
+                            messages=[
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        "Something went wrong on your side just now. "
+                                        "Briefly tell me what happened in one sentence, "
+                                        "then keep the conversation going."
+                                    ),
+                                }
+                            ],
+                            run_llm=True,
+                        )
+                    ]
+                )
+        except Exception:
+            logger.debug("Gemini Live error nudge skipped", exc_info=True)
 
     async def release_assessment_turn(
         self,
@@ -844,6 +886,30 @@ def _format_tools_for_pipecat(tools: Sequence[Any]) -> Any:
         ]
 
 
+_TOOL_FAILURE_NOTE = (
+    "This tool call did not succeed. Briefly tell the user in one short sentence what "
+    "went wrong, then keep the conversation going instead of waiting in silence."
+)
+
+
+def _with_tool_failure_guidance(result: Any) -> Any:
+    """Tell the model to explain a failed tool call instead of going silent.
+
+    A tool result that is only ``{"error": ...}`` is easy for the model to ignore,
+    which leaves the speaker in dead air. Appending a short instruction makes the
+    model say what happened and continue.
+    """
+    if not isinstance(result, dict):
+        return result
+    if not result.get("error"):
+        return result
+    if result.get("note"):
+        return result
+    enriched = dict(result)
+    enriched["note"] = _TOOL_FAILURE_NOTE
+    return enriched
+
+
 def _register_tool_handlers(llm: Any, tools: Sequence[Any]) -> None:
     """Register async Python callbacks for every LiveToolSpec on the Pipecat LLM service."""
     if not hasattr(llm, "register_function"):
@@ -862,6 +928,7 @@ def _register_tool_handlers(llm: Any, tools: Sequence[Any]) -> None:
                 except Exception as exc:
                     logger.exception("Live tool %s failed", spec.name)
                     result = {"error": str(exc)}
+                result = _with_tool_failure_guidance(result)
                 if result_callback is not None:
                     await result_callback(result)
 
