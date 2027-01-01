@@ -109,8 +109,11 @@ def build_assessment_tools(
     async def _emit_phase_display(phase: Any, *, hold_immediately: bool = True) -> None:
         policy = str(getattr(phase, "display_policy", "neutral_only")).strip().lower()
         phase_id = str(getattr(phase, "phase_id", ""))
-        wait_for_read_list = bool(getattr(phase, "read_list", False)) and speak_timed_sequence is not None
-        if policy != "yes_no_card" and hold_immediately and not wait_for_read_list:
+        # The screen always shows the phase immediately (stepper + hard-coded buttons),
+        # including word-list phases: the model must never start speaking before the
+        # speaker can see which phase this is. The buttons stay locked while the model
+        # (or the hardware-timed reader) is talking.
+        if policy != "yes_no_card" and hold_immediately:
             _toggle_hold(True)
         elif policy == "yes_no_card":
             _toggle_hold(False)
@@ -260,8 +263,10 @@ def build_assessment_tools(
             await _emit_phase_display(protocol.phases[0])
             phase_payload = protocol.to_phase_payload(0)
             read_hint = (
-                " Because read_list=true, call read_phase_words_timed(run_id) to read the words "
-                "at exact steady 1-second hardware-timed intervals instead of reading them yourself."
+                " Because read_list=true, call read_phase_words_timed(run_id) FIRST: that tool "
+                "speaks this phase's introduction out loud and then reads the word list at exact "
+                "steady 1-second intervals. Do NOT read the introduction or the words yourself, "
+                "and do NOT call advance_assessment_phase until the speaker presses Done."
                 if protocol.phases[0].read_list and speak_timed_sequence is not None
                 else ""
             )
@@ -433,7 +438,9 @@ def build_assessment_tools(
         )
         await _emit_phase_display(next_phase)
         read_hint = (
-            " Call read_phase_words_timed(run_id) to deliver the word list at exact steady timing."
+            " Call read_phase_words_timed(run_id) FIRST: that tool speaks this phase's introduction "
+            "out loud and then delivers the word list at exact steady timing. Do not read the "
+            "introduction or the words yourself, and do not advance until the speaker presses Done."
             if next_phase.read_list and speak_timed_sequence is not None
             else ""
         )
@@ -585,6 +592,12 @@ def build_assessment_tools(
             gap_s = max(0.3, min(4.0, float(raw_gap)))
         except (TypeError, ValueError):
             gap_s = 1.0
+        # Always read the phase introduction out loud before the word list, so a model
+        # that calls this tool immediately can never skip the instructions and jump
+        # straight into the list.
+        intro = str(getattr(phase, "instruction_to_speaker", "") or "").strip()
+        if intro:
+            await speak_timed_sequence([intro], gap_s=0.6)
         await speak_timed_sequence(words, gap_s)
         _toggle_hold(True)
         if on_phase_display is not None and str(getattr(phase, "display_policy", "neutral_only")).strip().lower() != "yes_no_card":
@@ -606,7 +619,7 @@ def build_assessment_tools(
             "word_count": len(words),
             "gap_s": gap_s,
             "instruction": (
-                "The word list has been read aloud at steady exact timing. "
+                "The introduction and the word list have both been read aloud at steady exact timing. "
                 "Do NOT repeat the words and do NOT interrupt while the user thinks — invite the speaker "
                 "to tell you every word they remember and press Done on screen when they are finished."
             ),

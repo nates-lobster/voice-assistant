@@ -522,9 +522,12 @@ class VoiceObserverTests(unittest.TestCase):
 
             read_res = await tools["read_phase_words_timed"].handler({"run_id": run_id, "gap_s": 1.2})
             self.assertTrue(read_res["spoken"])
-            self.assertEqual(len(spoken), 1)
-            self.assertEqual(spoken[0][1], 1.2)
-            self.assertGreater(len(spoken[0][0]), 0)
+            # The introduction is always spoken first, then the word list: a model that
+            # calls this tool immediately can never skip the instructions.
+            self.assertEqual(len(spoken), 2)
+            self.assertEqual(spoken[0][1], 0.6)
+            self.assertEqual(spoken[1][1], 1.2)
+            self.assertGreater(len(spoken[1][0]), 0)
 
             # Advance through remaining phases of story_retell_exercise_v1 to verify display resets.
             story_start = await tools["start_assessment_run"].handler(
