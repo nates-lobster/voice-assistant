@@ -168,6 +168,78 @@ class Phase5Tests(unittest.TestCase):
             finally:
                 server.stop()
 
+
+    def test_stale_frontend_bundle_is_reported_and_banner_injected(self) -> None:
+        from care_assistant.web.server import (
+            _BUILD_INFO_CACHE,
+            _inject_stale_bundle_banner,
+            frontend_build_info,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dist = root / "dist"
+            assets = dist / "assets"
+            assets.mkdir(parents=True)
+            index = dist / "index.html"
+            index.write_text("<!doctype html><html><body><div id='root'></div></body></html>")
+            (assets / "index-ABC.css").write_text("/*x*/")
+            (assets / "index-ABC.js").write_text("console.log(1)")
+            _BUILD_INFO_CACHE.clear()
+
+            # A freshly built bundle is not stale.
+            info = frontend_build_info(dist, repo_root=root)
+            self.assertTrue(info["present"])
+            self.assertFalse(info["stale"])
+            import hashlib
+
+            expected = hashlib.sha1(b"index-ABC.css,index-ABC.js").hexdigest()[:8]
+            self.assertEqual(info["build_id"], expected)
+
+            # Simulate a newer source file than the bundle.
+            src = root / "src"
+            src.mkdir()
+            src_file = src / "App.tsx"
+            src_file.write_text("export default null;")
+            import os
+
+            os.utime(src_file, (index.stat().st_mtime + 60, index.stat().st_mtime + 60))
+            _BUILD_INFO_CACHE.clear()
+            info = frontend_build_info(dist, repo_root=root)
+            self.assertTrue(info["stale"])
+            self.assertIn("src/App.tsx", info["source_newer"])
+
+            html = _inject_stale_bundle_banner("<html><body>hi</body></html>", info)
+            self.assertIn("FRONTEND BUNDLE IS OUT OF DATE", html)
+            self.assertIn("npm run build", html)
+            # A non-stale bundle is served untouched.
+            _BUILD_INFO_CACHE.clear()
+            fresh = {"stale": False}
+            self.assertEqual(
+                _inject_stale_bundle_banner("<html><body>hi</body></html>", fresh),
+                "<html><body>hi</body></html>",
+            )
+
+        _BUILD_INFO_CACHE.clear()
+
+    def test_web_tools_register_when_only_a_brave_key_is_configured(self) -> None:
+        """A configured BRAVE_API_KEY must be enough: otherwise the model claims it
+        searched for a wombat while no image-search tool exists and Brave logs nothing."""
+        from care_assistant.core.entrypoint import web_lookup_tools_enabled
+
+        off = load_settings(environ={"ENABLE_WEB_SEARCH": "false"})
+        self.assertFalse(web_lookup_tools_enabled(off))
+
+        flag = load_settings(environ={"ENABLE_WEB_SEARCH": "true"})
+        self.assertTrue(web_lookup_tools_enabled(flag))
+
+        key_only = load_settings(
+            environ={"ENABLE_WEB_SEARCH": "false", "BRAVE_API_KEY": "BSA-test-key"}
+        )
+        self.assertFalse(key_only.features.enable_web_search)
+        self.assertTrue(web_lookup_tools_enabled(key_only))
+        self.assertIn("search_images", [t.name for t in build_web_lookup_tools(brave_api_key="BSA-test-key")])
+
     def test_web_lookup_tools_declare_expected_schemas(self) -> None:
         tools = {t.name: t for t in build_web_lookup_tools()}
         self.assertEqual(set(tools.keys()), {"get_local_weather", "lookup_web_topic", "search_images"})

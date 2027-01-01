@@ -12,12 +12,18 @@ even when zero browsers are connected.
 
 from __future__ import annotations
 
+import glob as _glob
+import hashlib
 import json
+import os
+import shutil
+import subprocess
 import logging
 import mimetypes
 import queue
 import re
 import threading
+import time
 import uuid
 from datetime import datetime
 from http import HTTPStatus
@@ -41,6 +47,161 @@ _CHECKIN_ITEM_RE = re.compile(r"^/api/checkins/(\d+)$")
 _CHECKIN_UPDATE_RE = re.compile(r"^/api/checkins/(\d+)/update$")
 _CHECKLIST_ITEM_RE = re.compile(r"^/api/checklists/(\d+)$")
 _CHECKLIST_TOGGLE_RE = re.compile(r"^/api/checklists/(\d+)/toggle$")
+
+# ---------------------------------------------------------------------------
+# Frontend bundle freshness
+# ---------------------------------------------------------------------------
+# The tablet/dashboard UI is a React app that is built with `npm run build` into
+# `dist/`. `dist/` is not tracked in git, so a `git pull` never updates it: the
+# server keeps serving the old bundle while the Python side is new. That is the
+# "the code is on main but the buttons do not show up" trap, so the server now
+# detects a stale bundle and says so loudly (startup log + `/api/build` + a banner
+# injected into `index.html`).
+
+_FRONTEND_SOURCE_PATTERNS = (
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "src/**/*.css",
+    "src/**/*.js",
+    "index.html",
+    "package.json",
+    "vite.config.ts",
+    "vite.config.js",
+    "tailwind.config.ts",
+    "tailwind.config.js",
+    "postcss.config.js",
+)
+_BUILD_INFO_TTL_S = 5.0
+_BUILD_INFO_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def _newest_frontend_source(repo_root: Path) -> tuple[float, str]:
+    newest_mtime = 0.0
+    newest_name = ""
+    for pattern in _FRONTEND_SOURCE_PATTERNS:
+        for path_str in _glob.glob(str(repo_root / pattern), recursive=True):
+            try:
+                mtime = Path(path_str).stat().st_mtime
+            except OSError:
+                continue
+            if mtime > newest_mtime:
+                newest_mtime = mtime
+                newest_name = str(Path(path_str).relative_to(repo_root))
+    return newest_mtime, newest_name
+
+
+def frontend_build_info(static_dir: Path | None, *, repo_root: Path | None = None) -> dict[str, Any]:
+    """Describe the served frontend bundle and whether it is stale against `src/`."""
+    key = f"{static_dir}|{repo_root}"
+    cached = _BUILD_INFO_CACHE.get(key)
+    if cached is not None and (time.time() - cached[0]) < _BUILD_INFO_TTL_S:
+        return cached[1]
+
+    root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
+    index_path = static_dir / "index.html" if static_dir is not None else None
+    if static_dir is None or index_path is None or not index_path.is_file():
+        info: dict[str, Any] = {
+            "present": False,
+            "stale": True,
+            "build_id": "",
+            "built_at": "",
+            "source_newer": "",
+            "reason": "dist/index.html not built — run `npm install && npm run build`",
+        }
+        _BUILD_INFO_CACHE[key] = (time.time(), info)
+        return info
+
+    try:
+        built_mtime = index_path.stat().st_mtime
+    except OSError:
+        built_mtime = 0.0
+    asset_dir = static_dir / "assets"
+    asset_names: list[str] = []
+    if asset_dir.is_dir():
+        asset_names = sorted(
+            p.name for p in asset_dir.iterdir() if p.is_file() and p.suffix in {".js", ".css"}
+        )
+    build_id = hashlib.sha1(",".join(asset_names).encode("utf-8")).hexdigest()[:8]
+    source_mtime, source_name = _newest_frontend_source(root)
+    stale = bool(source_name) and source_mtime > (built_mtime + 1.0)
+    info = {
+        "present": True,
+        "stale": stale,
+        "build_id": build_id,
+        "built_at": datetime.fromtimestamp(built_mtime).astimezone().isoformat(timespec="seconds")
+        if built_mtime
+        else "",
+        "source_newer": source_name if stale else "",
+        "reason": (
+            f"bundle is older than `{source_name}` — run `npm install && npm run build` and restart"
+            if stale
+            else ""
+        ),
+    }
+    _BUILD_INFO_CACHE[key] = (time.time(), info)
+    return info
+
+
+def _auto_build_disabled() -> bool:
+    raw = os.environ.get("WEB_AUTO_BUILD", "1").strip().lower()
+    return raw in {"0", "false", "no", "off"}
+
+
+def maybe_auto_build_frontend(static_dir: Path | None) -> bool:
+    """Rebuild `dist/` when it is stale, if npm + node_modules are available.
+
+    `dist/` is git-ignored, so a `git pull` never updates the browser UI. On a dev
+    machine (node_modules present) the server quietly rebuilds it instead of serving
+    an old bundle that looks like "my changes never landed". Set
+    `WEB_AUTO_BUILD=0` to disable.
+    """
+    if _auto_build_disabled() or static_dir is None:
+        return False
+    if not frontend_build_info(static_dir).get("stale"):
+        return False
+    repo_root = Path(__file__).resolve().parents[2]
+    npm = shutil.which("npm")
+    if npm is None or not (repo_root / "node_modules").is_dir() or not (repo_root / "package.json").is_file():
+        return False
+    logger.info("Frontend bundle is stale — running `npm run build` in %s", repo_root)
+    try:
+        result = subprocess.run(
+            [npm, "run", "build"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Auto-build failed: %s", exc)
+        return False
+    _BUILD_INFO_CACHE.clear()
+    if result.returncode != 0:
+        logger.warning("Auto-build failed (exit %s): %s", result.returncode, (result.stderr or "")[-500:])
+        return False
+    logger.info("Frontend bundle rebuilt: %s", frontend_build_info(static_dir).get("build_id"))
+    return True
+
+
+def _inject_stale_bundle_banner(html: str, info: dict[str, Any]) -> str:
+    """Mark the served page so an out-of-date bundle can never look like a bug."""
+    if not info.get("stale"):
+        return html
+    banner = (
+        '<div style="position:fixed;left:0;right:0;bottom:0;z-index:9999;'
+        "background:#7c2d12;color:#fff;font:600 14px/1.4 system-ui,sans-serif;"
+        'padding:10px 14px;text-align:center;">'
+        "FRONTEND BUNDLE IS OUT OF DATE — the browser is running an old build. "
+        "Run <code>npm install &amp;&amp; npm run build</code> in the project folder, then restart "
+        f"care-assistant and reload this page.<br><span style='font-weight:400;opacity:.85'>"
+        f"stale because of <code>{info.get('source_newer', 'src/')}</code> · bundle "
+        f"{info.get('build_id', 'unknown')} · built {info.get('built_at', 'unknown')}</span></div>"
+    )
+    if "</body>" in html:
+        return html.replace("</body>", banner + "</body>", 1)
+    return html + banner
+
 
 _MAX_GALLERY_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB safety cap
 
@@ -305,6 +466,10 @@ def _make_handler(
 
                 if path == "/api/state":
                     self._send_json(HTTPStatus.OK, bridge_state.snapshot())
+                    return
+
+                if path == "/api/build":
+                    self._send_json(HTTPStatus.OK, frontend_build_info(static_dir))
                     return
 
                 if path == "/api/events":
@@ -1118,6 +1283,15 @@ def _make_handler(
                     return
                 content_type, _ = mimetypes.guess_type(str(target))
                 body = target.read_bytes()
+                if target.name == "index.html":
+                    try:
+                        html = body.decode("utf-8")
+                    except UnicodeDecodeError:
+                        html = ""
+                    if html:
+                        body = _inject_stale_bundle_banner(
+                            html, frontend_build_info(static_dir)
+                        ).encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", content_type or "application/octet-stream")
                 self.send_header("Content-Length", str(len(body)))
@@ -1181,6 +1355,26 @@ class LocalWebBridgeServer:
         self._thread = threading.Thread(target=server.serve_forever, daemon=True)
         self._thread.start()
         logger.info("Local web bridge listening on %s (bind=%s:%d)", self.url, self.host, server.server_address[1])
+        maybe_auto_build_frontend(self.static_dir)
+        build = frontend_build_info(self.static_dir)
+        if build.get("stale"):
+            logger.warning(
+                "Frontend bundle is OUT OF DATE (%s). Run `npm install && npm run build` and "
+                "restart care-assistant, otherwise the browser keeps serving the old UI.",
+                build.get("reason") or "not built",
+            )
+            print(
+                "\n*** FRONTEND BUNDLE IS OUT OF DATE ***\n"
+                f"    {build.get('reason')}\n"
+                "    The tablet/dashboard you see is an OLD build — run `npm install && npm run build`\n"
+                "    in the project folder, then restart care-assistant and hard-reload the browser.\n"
+            )
+        else:
+            logger.info(
+                "Frontend bundle ok (build_id=%s, built %s)",
+                build.get("build_id"),
+                build.get("built_at"),
+            )
 
     def stop(self) -> None:
         server = self._server

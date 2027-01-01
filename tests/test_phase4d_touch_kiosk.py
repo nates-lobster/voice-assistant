@@ -95,6 +95,13 @@ class Phase4DTouchKioskTests(unittest.TestCase):
                 self.assertIn(b"Resume", html)
                 self.assertIn(b"End", html)
                 self.assertIn(b"assessment_neutral", html)
+                # The kiosk web display carries the same hard-coded assessment gate as the
+                # React tablet screen: a Next/Done button plus the phase stepper.
+                self.assertIn(b'id="assessment-actions"', html)
+                self.assertIn(b'id="assessment-next-btn"', html)
+                self.assertIn(b'id="phase-steps"', html)
+                self.assertIn(b"assessment_next", html)
+                self.assertIn(b"assessment_continue", html)
                 self.assertIn(b'id="mascot"', html)
                 self.assertNotIn(b"idle-mascot", html)
                 self.assertNotIn(b"active-mascot", html)

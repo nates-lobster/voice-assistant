@@ -335,6 +335,23 @@ export function TabletScreen({
   onSaveGameScore,
 }: TabletScreenProps) {
   const [now, setNow] = useState(() => new Date());
+  // Bundle stamp: lets you tell an old `dist/` build from the current source.
+  const [buildId, setBuildId] = useState<string>('');
+  const [bundleStale, setBundleStale] = useState<boolean>(false);
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/build')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((info) => {
+        if (cancelled || !info) return;
+        setBuildId(typeof info.build_id === 'string' ? info.build_id : '');
+        setBundleStale(Boolean(info.stale));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [viewportTick, setViewportTick] = useState(0);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [colorTheme, setColorTheme] = useState<MascotColorTheme>('auto');
@@ -1679,6 +1696,15 @@ export function TabletScreen({
           <Square className="h-3.5 w-3.5" aria-hidden="true" />
           End
         </button>
+      </div>
+
+      {/* Bundle stamp (tiny, bottom-left): proves which build the browser is running. */}
+      <div className="pointer-events-none fixed bottom-1.5 left-3 z-20 text-[10px] tracking-wide text-slate-500/70">
+        {bundleStale ? (
+          <span className="text-amber-300/80">stale bundle — run `npm run build`</span>
+        ) : (
+          <span>{buildId ? `web ${buildId}` : ''}</span>
+        )}
       </div>
 
       {/* Collapsible preview-only drawer (never shown on real kiosk) */}

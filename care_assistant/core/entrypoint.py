@@ -98,6 +98,16 @@ def _configure_logging(level_name: str) -> None:
     )
 
 
+def web_lookup_tools_enabled(settings: Any) -> bool:
+    """Whether the weather/topic/image web tools should be registered.
+
+    A configured ``BRAVE_API_KEY`` is enough on its own: registering the image-search
+    tool only behind ``ENABLE_WEB_SEARCH`` made a set Brave key useless, and the model
+    then claimed it had searched while no tool call (and no Brave request) happened.
+    """
+    return bool(settings.features.enable_web_search or settings.brave_api_key.strip())
+
+
 def _create_display(
     settings: Settings,
     *,
@@ -359,7 +369,10 @@ def _create_orchestrator(
             if callable(show_fn):
                 await show_fn("images", payload)
 
-        if settings.features.enable_web_search:
+        # Register the web tools when either the feature flag or a Brave key is present:
+        # a configured BRAVE_API_KEY is useless otherwise, and the model then claims it
+        # "searched" without ever calling the tool.
+        if web_lookup_tools_enabled(settings):
             tools.extend(
                 build_web_lookup_tools(
                     brave_api_key=settings.brave_api_key,
@@ -595,10 +608,14 @@ def run_check(settings: Settings) -> int:
     else:
         print("Web dashboard disabled.")
 
-    if settings.features.enable_web_search:
-        print("Web lookup tools enabled (weather + concise topic summaries).")
+    if web_lookup_tools_enabled(settings):
+        brave_state = "Brave key configured" if settings.brave_api_key.strip() else "no Brave key"
+        print(
+            "Web lookup tools enabled (weather + topic summaries + image search, "
+            f"{brave_state})."
+        )
     else:
-        print("Web lookup tools disabled.")
+        print("Web lookup tools disabled (set ENABLE_WEB_SEARCH=true and/or BRAVE_API_KEY).")
 
     if settings.features.enable_sync:
         print(

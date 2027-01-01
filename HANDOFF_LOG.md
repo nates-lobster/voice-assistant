@@ -850,3 +850,33 @@
   - In `VOICE_PIPELINE_MODE=unified` the model still reads the CVLT word list itself (no hardware-timed `speak_timed_sequence`); the new gate + buttons fix pacing/advancement but not word spacing, which needs the segmented pipeline.
 - **Recommended next step:**
   - On the device, start a CVLT run and confirm: the `Next` button stays locked while the instructions are being read, unlocks when they finish, the speaker's words appear live, `Done` advances exactly one phase, and the model never advances on its own. Then force a tool failure (e.g. a bogus tool name or a failing search) and confirm the assistant says what went wrong instead of leaving dead air.
+
+---
+
+### 2027-01-01T05:10+00:00 — Arena Agent — Frontend bundle staleness guard, CVLT intro-before-list, Brave image search gating
+- **Branch:** `arena/55783518-voice-assistant`
+- **Files touched:**
+  - `care_assistant/web/server.py` (`frontend_build_info`, `_inject_stale_bundle_banner`, `maybe_auto_build_frontend`, `GET /api/build`, startup warning)
+  - `src/components/TabletScreen.tsx` (build-id stamp + stale-bundle warning)
+  - `care_assistant/assessments/tools.py` (phase screen emitted immediately for `read_list` phases; timed reader speaks `instruction_to_speaker` first)
+  - `care_assistant/core/entrypoint.py` (`web_lookup_tools_enabled`, web tools registered when `BRAVE_API_KEY` is set)
+  - `tests/test_phase5.py`, `tests/test_phase4d_touch_kiosk.py`, `tests/test_voice_observer.py`, `PLAN.md`, `HANDOFF_LOG.md`
+- **Symptom (user report):** "Still no buttons… the branch is 4 commits behind main but on main I see the hard coded next/done buttons commit… as soon as it starts it jumps right into the word list… still can't find images of a wombat, Brave records no calls… the agent response is still coming back all staggered."
+- **Root cause 1 — the code *is* on main, the browser bundle is not.** `git show origin/main:src/components/TabletScreen.tsx` and `origin/main:care_assistant/assessments/tools.py` both contain the Next/Done button, stepper and `_GATE` code (verified: 12 and 10 matching lines). But `dist/` is **git-ignored**, so `git pull` never updates the React bundle the tablet loads at `http://localhost:8765/?view=tablet&kiosk=1` — the server keeps serving the old `dist/` forever, which explains both "no buttons" and "responses still staggered" (the old bundle predates the one-row-per-turn transcript merge).
+- **Root cause 2 — CVLT jumped straight into the word list.** For `read_list=true` phases `_emit_phase_display` deliberately *skipped* the phase screen and the hold, and the phase tool-result hint told the model to call `read_phase_words_timed(run_id)`; an eager model calls it immediately, so the 16 words were spoken before any introduction.
+- **Root cause 3 — wombat.** `search_images` was only built when `ENABLE_WEB_SEARCH=true` (`entrypoint.py:362`), so a configured `BRAVE_API_KEY` with the default `false` flag produced no image tool at all: the model talked about searching, Brave logged zero calls.
+- **What changed:**
+  - `frontend_build_info()` returns `{present, stale, build_id, built_at, source_newer, reason}` by comparing `dist/index.html` (and `dist/assets/*` for the id) against the newest `src/**`/`index.html`/`vite.config.*` mtime (5 s cache). `GET /api/build` exposes it.
+  - Served `index.html` gets an injected red banner when stale ("FRONTEND BUNDLE IS OUT OF DATE — run `npm install && npm run build` and restart"), plus a loud startup log/print.
+  - `maybe_auto_build_frontend()` runs `npm run build` when the bundle is stale and `node_modules` exists (`WEB_AUTO_BUILD=0` to disable); failures are logged and the old bundle is served as before.
+  - Tablet screen shows a tiny `web <build-id>` stamp bottom-left (and "stale bundle — run `npm run build`" when the server reports stale), so the running build is verifiable at a glance.
+  - `_emit_phase_display` now always emits the phase screen + hold (including `read_list` phases); `read_phase_words_timed` speaks `instruction_to_speaker` through the timed TTS first (`gap_s=0.6`), then the word list, and its result/instructions tell the model not to read the introduction or the list itself and not to advance until the speaker presses Done.
+  - `web_lookup_tools_enabled(settings)` = `enable_web_search or bool(brave_api_key)`; the weather/topic/image tools are registered on either signal, and `--check` prints which one is active.
+- **Interface / `.env` / SQLite schema changes:** none required. New `WEB_AUTO_BUILD` env (default on). New endpoint `GET /api/build`. `read_phase_words_timed` now issues **two** timed sequences (intro, then list) — `tests/test_voice_observer.py::test_read_phase_words_timed_and_scene_clear_on_completion` updated accordingly.
+- **Errors / blockers / open questions:**
+  - Full suite `python3 -m unittest discover -s tests` → 146 tests OK; `compileall`, `npm run lint`, `npm run build`, `node --check` on the kiosk script all OK. `npm install` was needed again (node_modules is not persisted in this container); `package-lock.json` is removed again after install.
+  - End-to-end check: served `/api/state` returns the `assessment_neutral` payload with `assessment_buttons {next,done}`, `phase_index 0`, 10 `phase_steps`; served bundle contains "Listening to instructions"/"Done"/"Assessment steps"; `/api/build` reports `stale:false`.
+  - "Staggered" responses: with a fresh bundle the server merges streamed assistant chunks into one row (`recent_turns` = 1 row for a 9-chunk turn, verified). If it still looks staggered after rebuilding, it is a different problem (most likely per-chunk TTS) and needs a screenshot.
+  - Live device verification still pending (no pipecat/audio/Groq/Brave in this container).
+- **Recommended next step:**
+  - On the device: `git pull`, then `npm install && npm run build` (the server also auto-rebuilds now — watch for the `*** FRONTEND BUNDLE IS OUT OF DATE ***` warning if it does not), restart, hard-reload `http://localhost:8765/?view=tablet&kiosk=1` and check the bottom-left `web <build-id>` stamp. Then run a CVLT phase (introduction first, then the list, `Next` unlocks after the list) and ask for a wombat photo with `BRAVE_API_KEY` set — Brave should now record the call.
