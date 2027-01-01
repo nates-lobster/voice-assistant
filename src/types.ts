@@ -43,6 +43,8 @@ export interface TranscriptTurn {
   text: string;
   timestamp: string;
   streaming?: boolean;
+  /** Id minted per dialog turn so streamed chunks merge into one row. */
+  turn_id?: string | null;
 }
 
 export interface VisualPrompt {

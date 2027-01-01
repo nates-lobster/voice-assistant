@@ -177,7 +177,7 @@ export function AssessmentsView({ scores, runs }: AssessmentsViewProps) {
             No scored assessment runs recorded yet. Complete a CVLT assessment or Coach brain game to populate trends.
           </div>
         ) : (
-          <div className="mt-4 overflow-x-auto">
+          <div className="mt-4 no-scrollbar overflow-x-auto">
             <svg
               viewBox={`0 0 ${width} ${height}`}
               className="h-56 w-full min-w-[460px]"
@@ -379,7 +379,7 @@ export function AssessmentsView({ scores, runs }: AssessmentsViewProps) {
       )}
 
       {/* Score history table with expandable phase breakdown & transcript */}
-      <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+      <div className="no-scrollbar overflow-x-auto rounded-lg border border-slate-200 bg-white">
         <table className="w-full min-w-[640px] text-left text-sm">
           <thead className="border-b border-slate-200 text-xs font-medium text-slate-500">
             <tr>

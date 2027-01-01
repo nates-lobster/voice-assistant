@@ -473,6 +473,7 @@ class PipecatCascadedAdapter:
                 logger.exception("Pipecat runner exited with error during stop")
 
         if tracker is not None:
+            await tracker.flush_user_turn()
             await tracker.flush_assistant_turn(return_to_listening=False)
             await tracker.report_summary(
                 replayed_chunks=audio_gate.buffered_replayed_chunks
@@ -625,7 +626,7 @@ def _register_aggregator_transcript_handlers(
             async def _on_user_turn(_agg: Any, _strategy: Any, message: Any) -> None:
                 text = _extract_transcript_text(message)
                 if text:
-                    await tracker.record_user_transcript(text)
+                    await tracker.record_user_turn_final(text)
 
         except Exception:
             logger.debug("on_user_turn_stopped hook unavailable")

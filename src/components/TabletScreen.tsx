@@ -1503,7 +1503,7 @@ export function TabletScreen({
               const showLabel = prevRole !== turn.role;
               return (
                 <div
-                  key={`${turn.session_id}-${turn.role}-${idx}`}
+                  key={turn.turn_id ?? `${turn.session_id}-${turn.role}-${idx}`}
                   className={`flex flex-col ${isUser ? 'items-start text-left' : 'items-end text-right'}`}
                 >
                   {showLabel && (

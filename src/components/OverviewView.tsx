@@ -307,7 +307,7 @@ export function OverviewView({
               <p className="mt-2 text-sm leading-relaxed text-slate-700">{latest.summary_text}</p>
             </div>
           )}
-          <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+          <div className="no-scrollbar overflow-x-auto rounded-lg border border-slate-200 bg-white">
             <table className="w-full min-w-[540px] text-left text-sm">
               <thead className="border-b border-slate-200 text-xs font-medium text-slate-500">
                 <tr>
@@ -485,7 +485,7 @@ export function OverviewView({
               View all
             </button>
           </div>
-          <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+          <div className="no-scrollbar overflow-x-auto rounded-lg border border-slate-200 bg-white">
             <table className="w-full min-w-[540px] text-left text-sm">
               <thead className="border-b border-slate-200 text-xs font-medium text-slate-500">
                 <tr>
@@ -993,7 +993,7 @@ export function OverviewView({
           </button>
         </div>
 
-        <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+        <div className="no-scrollbar overflow-x-auto rounded-lg border border-slate-200 bg-white">
           <table className="w-full min-w-[600px] text-left text-sm">
             <thead className="border-b border-slate-200 text-xs font-medium text-slate-500">
               <tr>

@@ -243,7 +243,13 @@ export const bridgeApi = {
 
 export interface LiveEventHandlers {
   onSnapshot: (snapshot: LiveSnapshot) => void;
-  onStatus: (payload: { state: LiveSnapshot['state']; message: string; session_id: string | null; updated_at: string }) => void;
+  onStatus: (payload: {
+    state: LiveSnapshot['state'];
+    message: string;
+    session_id: string | null;
+    recent_turns?: TranscriptTurn[];
+    updated_at: string;
+  }) => void;
   onAudioLevel?: (payload: { audio_level: number; updated_at: string }) => void;
   onTranscript: (turn: TranscriptTurn) => void;
   onNotice: (payload: { message: string; updated_at: string }) => void;
@@ -267,6 +273,7 @@ export function subscribeLiveEvents(handlers: LiveEventHandlers): () => void {
       state: LiveSnapshot['state'];
       message: string;
       session_id: string | null;
+      recent_turns?: TranscriptTurn[];
       updated_at: string;
     };
     handlers.onStatus(data);

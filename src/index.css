@@ -17,6 +17,20 @@
     -webkit-font-smoothing: antialiased;
   }
 
+  /* No scrollbars anywhere in the app: scroll regions still scroll, they just
+     never draw a scrollbar. */
+  html,
+  body {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  *::-webkit-scrollbar {
+    width: 0;
+    height: 0;
+    display: none;
+  }
+
   h1,
   h2,
   h3 {

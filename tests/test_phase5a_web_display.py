@@ -150,6 +150,54 @@ class Phase5AWebDisplayTests(unittest.TestCase):
 
         asyncio.run(_scenario())
 
+    def test_web_display_merges_user_chunks_and_ends_clear_the_dialog(self) -> None:
+        async def _scenario() -> None:
+            display = WebDisplayAdapter(host="127.0.0.1", port=0, app_name="test-care")
+            await display.show_status(SessionState.LISTENING, "Listening...")
+
+            for chunk in ["Hi", "Hi how", "Hi how are you"]:
+                await display.show_transcript(
+                    TranscriptTurn(
+                        session_id="s1",
+                        role="user",
+                        text=chunk,
+                        metadata={"streaming": True, "turn_id": "user-1"},
+                    )
+                )
+            await display.show_transcript(
+                TranscriptTurn(
+                    session_id="s1",
+                    role="user",
+                    text="Hi how are you",
+                    metadata={"streaming": False, "turn_id": "user-1"},
+                )
+            )
+            await display.show_transcript(
+                TranscriptTurn(
+                    session_id="s1",
+                    role="assistant",
+                    text="I am well",
+                    metadata={"streaming": False, "turn_id": "assistant-2"},
+                )
+            )
+            # One row per turn: word chunks never become one line per word.
+            rows = display.snapshot()["recent_turns"]
+            self.assertEqual([r["text"] for r in rows], ["Hi how are you", "I am well"])
+            self.assertEqual([r["role"] for r in rows], ["user", "assistant"])
+
+            # Ending the conversation clears the dialog on screen.
+            await display.show_status(SessionState.ENDED, "Ended")
+            self.assertEqual(display.snapshot()["recent_turns"], [])
+            self.assertEqual(display.snapshot()["session_id"], "s1")
+
+        asyncio.run(_scenario())
+
+    def test_kiosk_html_hides_scrollbars_everywhere(self) -> None:
+        display = WebDisplayAdapter(host="127.0.0.1", port=0, app_name="test-care")
+        html = display._load_index_html()
+        self.assertIn("*::-webkit-scrollbar { width: 0; height: 0; display: none; }", html)
+        self.assertIn(".caption::-webkit-scrollbar { display: none; }", html)
+
 
 if __name__ == "__main__":
     unittest.main()

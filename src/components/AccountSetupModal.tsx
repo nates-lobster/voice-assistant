@@ -90,7 +90,7 @@ export function AccountSetupModal({
       role="dialog"
       aria-modal="true"
       aria-label="Workspace plan and account setup"
-      className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-900/50 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center no-scrollbar overflow-y-auto bg-slate-900/50 p-4 backdrop-blur-xs"
     >
       <div className="my-8 w-full max-w-4xl rounded-xl border border-slate-200 bg-white p-6 shadow-xl sm:p-8">
         <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-5">
