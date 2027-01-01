@@ -798,3 +798,30 @@
   - `uv run pytest` / `uv run ruff` still unavailable in this container (no `uv`, `pytest`, `ruff`, `pipecat`) — Python checks are `python3 -m unittest discover -s tests` + `compileall`. Live Gemini Live audio verification still needs the device.
 - **Recommended next step:**
   - On the device, run a live session and confirm: user speech renders as one growing line per utterance, assistant replies likewise, saying "thank you" alone produces no transcript row and no LLM turn, ending the chat clears the screen, and a new chat starts with no visible old dialog (fresh LLM context).
+
+---
+
+### 2027-01-01T03:05+00:00 — Arena Agent — Fix Groq "tool call validation failed" by generating the tool list from the live tool specs
+- **Branch:** `arena/55783518-voice-assistant`
+- **Files touched:**
+  - `care_assistant/core/prompts.py` (`build_tool_catalog`, `append_tool_catalog`)
+  - `care_assistant/core/orchestrator.py` (append the catalog in `_start_session`)
+  - `care_assistant/voice/observer.py` (`report_error` hint for tool-validation failures)
+  - `prompts/persona.md` (dropped the hard-coded tool list)
+  - `tests/test_phase1.py`, `tests/test_phase4.py`, `tests/test_phase4e_cascaded.py`
+  - `PLAN.md`, `HANDOFF_LOG.md`
+- **Symptom:** `GroqLLMService#0 exception: Error during completion: Tool call validation failed: tool call validation failed: attempted to call tool 'show_images' which was not in [request.tools]` → `ErrorFrame` → turn aborted in `[PROCESSING] — Model preparing response...`.
+- **Root cause:** the prompt advertised tools that are not (always) registered. `prompts/persona.md` hard-coded `go_home, play_music, show_videos, show_gallery, search_images, tell_joke, set_timer, get_local_weather, lookup_web_topic`, but `search_images`/`get_local_weather`/`lookup_web_topic` only exist when `ENABLE_WEB_SEARCH=true` (default `false`), while `show_checklist`, `end_conversation` and the memory tools were never listed. With a drifting list the model invented a blended name (`show_images` = `show_gallery` + `search_images`), and Groq validates tool-call names server-side, so the whole completion fails. (Gemini Live tolerated the same drift, which is why this only surfaced on the cascaded/Groq path.)
+- **What changed:**
+  - New `core/prompts.py::build_tool_catalog(tools)` renders an `## Available tools` section from the **live** `LiveToolSpec`s (exact backticked names + descriptions) with an explicit instruction to use exact names, never invent/rename one, and never call a tool that is not listed. `append_tool_catalog(prompt, tools)` appends it (no-op with no tools).
+  - `SessionOrchestrator._start_session` now appends the catalog **after** the session tools are resolved, so every feature-flag/tier combination advertises exactly what is registered. Verified in `tests/test_phase4.py::test_orchestrator_prompt_includes_the_live_tool_catalog`.
+  - `prompts/persona.md` no longer hard-codes tool names (it points at the `Available tools` section instead), so the list can never drift again.
+  - `TranscriptAndAudioTracker.report_error` appends an actionable hint when the provider reports a tool-validation failure.
+  - New `tests/test_phase4e_cascaded.py::test_every_live_tool_is_advertised_registered_and_listed_in_the_prompt` proves, for the full home + web-search tool set, that (1) the provider-facing schema advertises every name, (2) `register_function` registers a callback for every name, (3) the prompt catalog lists exactly those names and no others, and (4) every registered callback runs and returns a dict result. Also ran each handler by hand: all 10 tools return normal results (`go_home`, `play_music`, `show_videos`, `show_gallery`, `tell_joke`, `set_timer`, `show_checklist`, `get_local_weather`, `lookup_web_topic`, `search_images`; the only `error` keys are legitimate "missing required argument" responses).
+- **Interface / `.env` / SQLite schema changes:** none. New helpers only (`build_tool_catalog`, `append_tool_catalog`); the system prompt gains a trailing `## Available tools` section.
+- **Errors / blockers / open questions:**
+  - No new failures; full suite `python3 -m unittest discover -s tests` → 139 tests OK, `python3 -m compileall -q care_assistant tests` OK.
+  - A determined model can still emit an invented name occasionally; there is no way to make Groq accept a name that is not in `request.tools`. A possible follow-up (not implemented, deliberately) is a one-shot retry of the completion with a corrective system note on tool-validation errors — skipped because the failure can happen mid-stream and a retry would duplicate already-emitted text.
+  - Live verification on the device (Groq + cascaded) still pending; `pipecat`/`uv` are not installed in this container.
+- **Recommended next step:**
+  - Re-run the live Groq session that produced the `show_images` error and confirm tool turns complete; if a model still invents a name, consider the mid-stream retry or lowering `CASCADE_LLM_REASONING_EFFORT` further.

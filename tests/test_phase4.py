@@ -10,6 +10,7 @@ from care_assistant.core.config import ConfigError, load_settings
 from care_assistant.core.events import SessionEvent, SessionEventType, TranscriptTurn
 from care_assistant.core.orchestrator import SessionOrchestrator
 from care_assistant.display.terminal import NoOpDisplayAdapter
+from care_assistant.memory.tools import LiveToolSpec
 from care_assistant.triggers.composite import CompositeTriggerAdapter
 from care_assistant.triggers.sensor import SensorTriggerAdapter
 from care_assistant.triggers.wakeword import WakeWordTriggerAdapter
@@ -284,6 +285,46 @@ class Phase4And4ATests(unittest.TestCase):
             )
             self.assertEqual(len(orch._turns), 3)
             self.assertEqual(orch._turns[-1].text, "Yes")
+
+        asyncio.run(_scenario())
+
+
+    def test_orchestrator_prompt_includes_the_live_tool_catalog(self) -> None:
+        async def _scenario() -> None:
+            captured: dict[str, object] = {}
+
+            class _CapturingVoice(_OrderRecordingVoice):
+                async def start(self, session_id: str, system_prompt: str, tools=()) -> None:  # type: ignore[no-untyped-def]
+                    captured["prompt"] = system_prompt
+                    captured["tools"] = tuple(tools)
+                    self.log.append("voice.start")
+
+            tool = LiveToolSpec(
+                name="show_gallery",
+                description="Open saved family photos.",
+                properties={},
+                required=(),
+                handler=lambda args: asyncio.sleep(0, result={"ok": True}),  # type: ignore[arg-type]
+            )
+            settings = load_settings(
+                environ={"PROMPTS_DIR": str(Path("prompts")), "ENABLE_MEMORY": "false"}
+            )
+            orch = SessionOrchestrator(
+                settings,
+                trigger=_OrderRecordingTrigger([]),
+                display=NoOpDisplayAdapter(),
+                voice=_CapturingVoice([]),
+                tools=(tool,),
+            )
+            await orch.handle_event(SessionEvent(SessionEventType.START_SESSION, source="wakeword"))
+
+            prompt = str(captured["prompt"])
+            # The prompt advertises exactly the registered tools, so the model has
+            # no reason to invent a name the provider would reject.
+            self.assertIn("## Available tools", prompt)
+            self.assertIn("`show_gallery` — Open saved family photos.", prompt)
+            self.assertIn("never invent a tool name", prompt)
+            self.assertEqual(captured["tools"], (tool,))
 
         asyncio.run(_scenario())
 
