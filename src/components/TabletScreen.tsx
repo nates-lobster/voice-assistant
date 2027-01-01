@@ -6,6 +6,8 @@ import {
   CloudSun,
   Droplets,
   ExternalLink,
+  Mic,
+  MicOff,
   Music2,
   Pause,
   Phone,
@@ -357,6 +359,8 @@ export function TabletScreen({
   const [colorTheme, setColorTheme] = useState<MascotColorTheme>('auto');
   const [selectedChoiceId, setSelectedChoiceId] = useState<string | null>(null);
   const [dismissedSceneKey, setDismissedSceneKey] = useState<string | null>(null);
+  // In-card web viewer: links open inside the search card instead of a new tab.
+  const [webFrameUrl, setWebFrameUrl] = useState<string | null>(null);
   const [timerSecondsLeft, setTimerSecondsLeft] = useState<number | null>(null);
   const [timerPaused, setTimerPaused] = useState(false);
   const [mediaIndex, setMediaIndex] = useState(0);
@@ -410,9 +414,14 @@ export function TabletScreen({
   // read, "Done" once the speaker has answered. Both stay locked while the model is
   // still talking, so the phase can never advance (or be skipped) mid-instruction.
   const [assessmentStage, setAssessmentStage] = useState<'instructions' | 'answer'>('instructions');
+  // "Done" is sticky per phase: once the speaker has answered (or tapped Next), the button
+  // must not flip back to "Next" because a later status event lagged behind the transcript.
+  const [answeredPhases, setAnsweredPhases] = useState<Record<string, boolean>>({});
   useEffect(() => {
+    // Only a *new* phase resets the button. A re-emit of the same phase (the timed
+    // word list, a status refresh) used to flip "Done" back to "Next".
     setAssessmentStage('instructions');
-  }, [payload.phase_id, payload.phase_started_at]);
+  }, [payload.phase_id]);
   const assessmentModelSpeaking =
     state === 'responding' || state === 'processing' || state === 'connecting';
 
@@ -466,6 +475,7 @@ export function TabletScreen({
   useEffect(() => {
     setSelectedChoiceId(null);
     setDismissedSceneKey(null);
+    setWebFrameUrl(null);
     setTimerPaused(false);
     setLightboxImage(null);
   }, [sceneKey]);
@@ -624,8 +634,14 @@ export function TabletScreen({
       return Number.isNaN(ts) || ts >= cutoff;
     });
   }, [live.recent_turns, payload.phase_started_at]);
+  useEffect(() => {
+    const phaseId = payload.phase_id;
+    if (!phaseId || assessmentTurnsThisPhase.length === 0) return;
+    setAnsweredPhases((prev) => (prev[phaseId] ? prev : { ...prev, [phaseId]: true }));
+  }, [assessmentTurnsThisPhase.length, payload.phase_id]);
+
   const assessmentAnswerReady =
-    assessmentStage === 'answer' || assessmentTurnsThisPhase.length > 0;
+    assessmentStage === 'answer' || Boolean(answeredPhases[payload.phase_id ?? '']);
   const assessmentButtonLocked = assessmentModelSpeaking;
 
   useEffect(() => {
@@ -651,6 +667,7 @@ export function TabletScreen({
   const send = (action: {
     type: string;
     paused?: boolean;
+    playing?: boolean;
     id?: string;
     label?: string;
     prompt_text?: string;
@@ -670,6 +687,23 @@ export function TabletScreen({
       onSimulateState('responding', 'active', '');
     }
   };
+
+  // Media mute: while a video or music is on screen the microphone is muted, otherwise the
+  // mic hears the video, turn detection fires, and the assistant answers the TV.
+  const mediaActive =
+    (scene === 'video' && Boolean(videoPayload)) ||
+    (scene === 'media' && mediaPlaying && !isIdle && dismissedSceneKey !== sceneKey);
+  const [talkOverMedia, setTalkOverMedia] = useState(false);
+  useEffect(() => {
+    setTalkOverMedia(false);
+  }, [sceneKey]);
+  const mediaMuted = mediaActive && !talkOverMedia;
+  const mediaMuteRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    if (mediaMuteRef.current === mediaMuted) return;
+    mediaMuteRef.current = mediaMuted;
+    send({ type: 'media_playing', playing: mediaMuted });
+  }, [mediaMuted]);
 
   const handleMascotTap = () => {
     if (isIdle) {
@@ -790,7 +824,11 @@ export function TabletScreen({
             aria-hidden={!showSidePanel}
             className={`z-20 w-full transition-all duration-700 stage-ease lg:min-w-0 lg:flex-1 ${
               showSidePanel
-                ? 'max-h-[58vh] translate-x-0 scale-100 opacity-100 lg:max-h-[74vh]'
+                ? `translate-x-0 scale-100 opacity-100 ${
+                    visibleTurns.length > 0 && !isIdle
+                      ? 'max-h-[46vh] lg:max-h-[52vh]'
+                      : 'max-h-[58vh] lg:max-h-[74vh]'
+                  }`
                 : 'pointer-events-none max-h-0 translate-x-10 scale-95 overflow-hidden opacity-0 lg:w-0 lg:flex-none'
             }`}
           >
@@ -1147,6 +1185,21 @@ export function TabletScreen({
                       <div className="text-sm text-slate-300/75">
                         {activeVideo.description || activeVideo.duration}
                       </div>
+                      {mediaMuted ? (
+                        <button
+                          type="button"
+                          onClick={() => setTalkOverMedia(true)}
+                          className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-amber-300/40 bg-amber-400/15 px-3 py-1 text-xs font-medium text-amber-100 transition-colors hover:bg-amber-400/25"
+                        >
+                          <MicOff className="h-3.5 w-3.5" aria-hidden="true" />
+                          Mic muted while this plays — tap to talk
+                        </button>
+                      ) : (
+                        <div className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-emerald-300/30 bg-emerald-400/10 px-3 py-1 text-xs font-medium text-emerald-100">
+                          <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+                          Mic live
+                        </div>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -1303,6 +1356,40 @@ export function TabletScreen({
                     </button>
                   </div>
 
+                  {webFrameUrl && (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setWebFrameUrl(null)}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/[0.06] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/[0.12]"
+                        >
+                          <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                          Back to results
+                        </button>
+                        <a
+                          href={webFrameUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-xs font-medium text-sky-300 hover:text-sky-200"
+                        >
+                          Open in new tab
+                          <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                        </a>
+                      </div>
+                      <iframe
+                        title={webFrameUrl}
+                        src={webFrameUrl}
+                        className="h-[34vh] w-full rounded-2xl border border-white/10 bg-white"
+                        sandbox="allow-scripts allow-same-origin allow-popups allow-forms"
+                        referrerPolicy="no-referrer"
+                      />
+                      <p className="text-[11px] text-slate-400">
+                        Some sites refuse to be embedded — use “Open in new tab” for those.
+                      </p>
+                    </div>
+                  )}
+
                   {webCard.summary && (
                     <p className="text-base leading-relaxed text-slate-200/90 sm:text-lg">
                       {webCard.summary}
@@ -1331,15 +1418,24 @@ export function TabletScreen({
                             </p>
                           )}
                           {item.url && (
-                            <a
-                              href={item.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="mt-1.5 inline-flex items-center gap-1 text-xs font-medium text-sky-300 hover:text-sky-200"
-                            >
-                              Open page
-                              <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                            </a>
+                            <div className="mt-1.5 flex flex-wrap items-center gap-3">
+                              <button
+                                type="button"
+                                onClick={() => setWebFrameUrl(item.url ?? null)}
+                                className="inline-flex items-center gap-1 text-xs font-medium text-sky-300 hover:text-sky-200"
+                              >
+                                View here
+                                <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                              <a
+                                href={item.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-xs font-medium text-slate-400 hover:text-slate-200"
+                              >
+                                Open in new tab
+                              </a>
+                            </div>
                           )}
                         </div>
                       ))}
@@ -1597,7 +1693,7 @@ export function TabletScreen({
           className={`z-10 w-full max-w-4xl transition-all duration-700 stage-ease ${
             !isIdle && scene !== 'assessment_neutral' && visibleTurns.length > 0
               ? stageMode === 'split'
-                ? 'mt-3 max-h-[18vh] translate-y-0 opacity-100'
+                ? 'mt-3 max-h-[18vh] translate-y-0 opacity-100 lg:mr-auto lg:ml-0 lg:w-[38%] lg:max-w-[38%] lg:max-h-[30vh]'
                 : 'mt-1 max-h-[26vh] translate-y-0 opacity-100 sm:max-h-[28vh]'
               : 'pointer-events-none max-h-0 translate-y-6 overflow-hidden opacity-0'
           }`}

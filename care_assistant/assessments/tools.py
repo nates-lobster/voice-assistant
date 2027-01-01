@@ -11,6 +11,7 @@ Design principle:
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,8 @@ from care_assistant.assessments.registry import AssessmentProtocol
 from care_assistant.core.events import TranscriptTurn, utc_now_iso
 from care_assistant.memory.base import MemoryStore
 from care_assistant.memory.tools import LiveToolSpec
+
+logger = logging.getLogger(__name__)
 
 
 # Speaker-authorization gate: while a phase is on screen the model is NOT allowed to
@@ -65,6 +68,7 @@ def build_assessment_tools(
     speak_timed_sequence: Callable[[list[str], float], Awaitable[None]] | None = None,
     speak_word_list: Callable[[list[str], float], Awaitable[None]] | None = None,
     set_assessment_hold: Callable[[bool], None] | None = None,
+    on_context_reset: Callable[[str], Awaitable[None]] | None = None,
 ) -> tuple[LiveToolSpec, ...]:
     """Build administration-only live tools backed by loaded JSON protocols and SQLite."""
 
@@ -106,6 +110,44 @@ def build_assessment_tools(
                 ],
             }
         return {}
+
+    async def _reset_context(note: str) -> None:
+        """Hand the model a compact log instead of a growing verbatim transcript.
+
+        Long assessment runs otherwise accumulate a huge conversation that the model keeps
+        re-reading — which is what produced "Failed to parse tool call arguments as JSON".
+        """
+        if on_context_reset is None or not note.strip():
+            return
+        try:
+            await on_context_reset(note.strip())
+        except Exception:
+            logger.debug("assessment context reset failed", exc_info=True)
+
+    def _phase_log_note(meta: dict[str, Any], next_index: int, protocol: Any) -> str:
+        entries = meta.get("phase_log") or []
+        done = []
+        for entry in entries:
+            turns = entry.get("turns") or []
+            label = str(entry.get("phase_id") or entry.get("phase_index", "?"))
+            done.append(f"{label} ({len(turns)} captured turn(s))")
+        total = len(protocol.phases)
+        current = protocol.phases[next_index] if 0 <= next_index < total else None
+        lines = [
+            f"Assessment run {meta.get('protocol_id', '')} is in progress.",
+            "Completed phases so far: " + (", ".join(done) if done else "none"),
+        ]
+        if current is not None:
+            lines.append(
+                f"Now on phase {next_index + 1} of {total}: "
+                f"{getattr(current, 'label', '') or getattr(current, 'phase_id', '')}."
+            )
+        lines.append(
+            "The earlier conversation has been set aside to keep the context short; "
+            "this note is your memory of what already happened. Do not re-ask anything "
+            "that is already in this log."
+        )
+        return "\n".join(lines)
 
     async def _emit_phase_display(phase: Any, *, hold_immediately: bool = True) -> None:
         policy = str(getattr(phase, "display_policy", "neutral_only")).strip().lower()
@@ -262,6 +304,7 @@ def build_assessment_tools(
                 status="in_progress",
             )
             await _emit_phase_display(protocol.phases[0])
+            await _reset_context(_phase_log_note(active_runs[run_id], 0, protocol))
             phase_payload = protocol.to_phase_payload(0)
             read_hint = (
                 " Because read_list=true, call read_phase_words_timed(run_id) FIRST: that tool "
@@ -438,6 +481,7 @@ def build_assessment_tools(
             exchange_transcript=meta["accumulated_turns"],
         )
         await _emit_phase_display(next_phase)
+        await _reset_context(_phase_log_note(meta, next_idx, protocol))
         read_hint = (
             " Call read_phase_words_timed(run_id) FIRST: that tool speaks this phase's introduction "
             "out loud and then delivers the word list at exact steady timing. Do not read the "

@@ -305,6 +305,11 @@ def _create_orchestrator(
                     speak_timed_sequence=speak_timed_fn,
                     speak_word_list=speak_list_fn,
                     set_assessment_hold=hold_fn if callable(hold_fn) else None,
+                    on_context_reset=(
+                        voice.reset_conversation_context
+                        if callable(getattr(voice, "reset_conversation_context", None))
+                        else None
+                    ),
                 )
             )
             rubric_analyzer = (

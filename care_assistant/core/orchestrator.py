@@ -61,7 +61,9 @@ class SessionOrchestrator:
         self.assessment_analyzer = assessment_analyzer
         self.idle_timeout_s = max(0.0, float(idle_timeout_s))
 
+        self._attach_scene_listener()
         self._state: SessionState = SessionState.IDLE
+        self._media_playing = False
         self._active_session_id: str | None = None
         self._active_tier: str = settings.care_tier
         self._paused: bool = False
@@ -96,6 +98,58 @@ class SessionOrchestrator:
         """Attach loaded assessment protocols and optional post-session rubric scorer."""
         self.assessment_protocols = dict(protocols)
         self.assessment_analyzer = analyzer
+
+    def _attach_scene_listener(self) -> None:
+        """Ask the display adapter to report scene changes (media muting, etc.)."""
+        adder = getattr(self.display, "add_scene_listener", None)
+        if callable(adder):
+            try:
+                adder(self._on_display_scene)
+            except Exception:
+                logger.debug("add_scene_listener failed", exc_info=True)
+
+    def _on_display_scene(self, scene: str, payload: dict[str, Any]) -> None:
+        """Mute the microphone whenever media (video/music) is on screen."""
+        del payload
+        playing = str(scene or "").strip().lower() in {"media", "video"}
+        self._set_media_playing(playing)
+
+    def _set_media_playing(self, playing: bool) -> None:
+        if playing == self._media_playing:
+            return
+        self._media_playing = bool(playing)
+        setter = getattr(self.voice, "set_media_playing", None)
+        if callable(setter):
+            try:
+                setter(bool(playing))
+            except Exception:
+                logger.debug("set_media_playing failed", exc_info=True)
+
+    def reset_conversation_context(self, note: str = "") -> None:
+        """Ask the voice adapter to drop the accumulated transcript (context stays usable)."""
+        resetter = getattr(self.voice, "reset_conversation_context", None)
+        if not callable(resetter):
+            return
+        try:
+            result = resetter(note)
+        except Exception:
+            logger.debug("reset_conversation_context failed", exc_info=True)
+            return
+        if asyncio.iscoroutine(result):
+            asyncio.ensure_future(result)
+
+    def trim_conversation_context(self, keep_turns: int = 12) -> None:
+        """Ask the voice adapter to condense old turns into a short recap."""
+        trimmer = getattr(self.voice, "trim_conversation_context", None)
+        if not callable(trimmer):
+            return
+        try:
+            result = trimmer(keep_turns)
+        except Exception:
+            logger.debug("trim_conversation_context failed", exc_info=True)
+            return
+        if asyncio.iscoroutine(result):
+            asyncio.ensure_future(result)
 
     def _release_assessment_gate(self) -> None:
         """Open the assessment advance gate after the speaker taps Done."""
@@ -139,6 +193,10 @@ class SessionOrchestrator:
                 return
             self._pending_choice = None
             future.set_result(choice)
+        elif action_type == "media_playing":
+            # The tablet reports when a video/music starts or stops so the microphone
+            # can be muted while media is playing.
+            self._set_media_playing(bool(action.get("playing")))
         elif action_type == "assessment_next":
             # Hard-coded "Next" button: the instructions/word list have finished and
             # the speaker is ready to answer. The hold stays ON — the model keeps
