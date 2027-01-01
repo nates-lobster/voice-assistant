@@ -298,8 +298,8 @@ export function createBasePose(): MascotPose {
     mouthX: 0,
     mouthY: 0.29,
     mouthTilt: 0,
-    wobbleAmp: 0.008,
-    wobbleFreq: 2.2,
+    wobbleAmp: 0,
+    wobbleFreq: 0,
     sleepZAlpha: 0,
     thinkDotsAlpha: 0,
     sparkAlpha: 0,
@@ -320,7 +320,8 @@ export function sampleStatePose(
   variantIndex: number,
   t: number,
   reducedMotion: boolean,
-  wakeProgress = 1
+  wakeProgress = 1,
+  audioLevel?: number
 ): MascotPose {
   const variants = ANIMATION_VARIANTS[state] ?? ANIMATION_VARIANTS.idle;
   const v = variants[Math.abs(variantIndex) % variants.length];
@@ -347,8 +348,8 @@ export function sampleStatePose(
     p.mouthFill = 1;
     p.mouthCurve = 0;
     p.mouthY = 0.22;
-    p.wobbleAmp = 0.005;
-    p.wobbleFreq = 1.1;
+    p.wobbleAmp = 0;
+    p.wobbleFreq = 0;
     p.sleepZAlpha = reducedMotion ? 0 : 1;
 
     if (v.id === 'dream_twitch') {
@@ -397,8 +398,8 @@ export function sampleStatePose(
     p.mouthCurve = lerp(0.1, 0.65, openEyes);
     p.mouthY = lerp(0.22, 0.28, stir);
 
-    p.wobbleAmp = lerp(0.005, 0.012, stir) + stretch * 0.006;
-    p.wobbleFreq = lerp(1.2, 3.0, stir);
+    p.wobbleAmp = 0;
+    p.wobbleFreq = 0;
     p.sleepZAlpha = reducedMotion ? 0 : Math.max(0, 1 - w * 2.5);
     p.sparkAlpha = reducedMotion ? 0 : smoothstep(0.55, 0.95, w) * 0.55;
 
@@ -421,8 +422,8 @@ export function sampleStatePose(
     p.mouthW = 0.18;
     p.mouthCurve = 0.55;
     p.mouthFill = 0;
-    p.wobbleAmp = 0.009;
-    p.wobbleFreq = 2.4;
+    p.wobbleAmp = 0;
+    p.wobbleFreq = 0;
 
     if (v.id === 'curious_look') {
       const tilt = s(1.4) * 0.09;
@@ -460,8 +461,8 @@ export function sampleStatePose(
     p.mouthW = 0.22;
     p.mouthCurve = 0.92;
     p.mouthFill = 0;
-    p.wobbleAmp = 0.014;
-    p.wobbleFreq = 4.9;
+    p.wobbleAmp = 0;
+    p.wobbleFreq = 0;
     p.sparkAlpha = reducedMotion ? 0 : 0.6;
 
     if (v.id === 'round_wonder') {
@@ -482,80 +483,97 @@ export function sampleStatePose(
   }
 
   if (state === 'processing') {
-    const tp = s(3.8);
-    const wonder = Math.sin(t * 2.1);
-    p.scaleX = 1.04 + tp * 0.065;
-    p.scaleY = 0.96 - tp * 0.055;
-    p.flatBottom = 0.22;
-    p.leanX = wonder * 0.11;
+    const breathe = s(2.1);
+    const wonder = Math.sin(t * 1.65);
+    p.scaleX = 1.02 + breathe * 0.025;
+    p.scaleY = 0.98 - breathe * 0.022;
+    p.flatBottom = 0.24;
+    p.leanX = wonder * 0.08;
     p.eyeWL = 0.22;
-    p.eyeWR = 0.26;
-    p.eyeHL = 0.24;
-    p.eyeHR = 0.36;
-    p.eyeTiltL = 0.18;
-    p.eyeTiltR = -0.1;
-    p.faceY = -0.11 + s(2.4) * 0.025;
-    p.mouthW = 0.115 + Math.max(0, tp) * 0.02;
-    p.mouthH = 0.055 + Math.max(0, -tp) * 0.02;
-    p.mouthFill = 0.85;
-    p.mouthX = s(1.6) * 0.11;
-    p.mouthTilt = -0.14;
-    p.wobbleAmp = 0.02;
-    p.wobbleFreq = 4.2;
+    p.eyeWR = 0.25;
+    p.eyeHL = 0.25;
+    p.eyeHR = 0.35;
+    p.eyeTiltL = 0.16;
+    p.eyeTiltR = -0.08;
+    p.faceY = -0.1 + s(1.9) * 0.02;
+    // Calm closed pondering expression — never chews or talks while thinking.
+    p.mouthW = 0.125;
+    p.mouthH = 0.032;
+    p.mouthFill = 0;
+    p.mouthCurve = -0.14;
+    p.mouthX = s(1.1) * 0.045;
+    p.mouthTilt = -0.08;
+    p.wobbleAmp = 0;
+    p.wobbleFreq = 0;
     p.thinkDotsAlpha = reducedMotion ? 0 : 1;
 
     if (v.id === 'side_scan') {
-      p.leanX = s(2.5) * 0.125;
+      p.leanX = s(2.0) * 0.095;
       p.eyeWL = 0.24;
       p.eyeWR = 0.24;
       p.eyeHL = 0.26;
       p.eyeHR = 0.26;
     } else if (v.id === 'idea_bounce') {
-      const pop = Math.max(0, c(4.2));
-      p.eyeWL = 0.27 + pop * 0.055;
-      p.eyeWR = 0.27 + pop * 0.055;
-      p.eyeHL = 0.29 + pop * 0.045;
-      p.eyeHR = 0.29 + pop * 0.045;
-      p.sparkAlpha = pop * 0.9;
+      const pop = Math.max(0, c(3.2));
+      p.eyeWL = 0.26 + pop * 0.045;
+      p.eyeWR = 0.26 + pop * 0.045;
+      p.eyeHL = 0.28 + pop * 0.04;
+      p.eyeHR = 0.28 + pop * 0.04;
+      p.sparkAlpha = pop * 0.85;
     }
     return p;
   }
 
   if (state === 'responding') {
-    // Multi-harmonic syllable envelope gives clear open/round/closed speech articulation.
-    const syllA = Math.max(0, Math.sin(t * 11.4));
-    const syllB = Math.max(0, Math.sin(t * 6.8 + 1.1));
-    const pauseGate = Math.max(0, Math.min(1, 0.58 + 0.55 * Math.sin(t * 2.4)));
-    const talk = reducedMotion ? 0.55 : Math.min(1, (syllA * 0.72 + syllB * 0.52) * pauseGate);
-    const vowelRound = reducedMotion ? 0 : Math.sin(t * 4.5);
+    let talk = 0;
+    if (typeof audioLevel === 'number') {
+      const clamped = Math.max(0, Math.min(1, audioLevel));
+      talk = reducedMotion ? (clamped > 0.02 ? 0.5 : 0) : clamped <= 0.025 ? 0 : Math.min(1, clamped * 1.15);
+    } else {
+      // Offline preview cadence when no live speech audio stream is connected.
+      const syllA = Math.max(0, Math.sin(t * 10.8));
+      const syllB = Math.max(0, Math.sin(t * 6.4 + 1.1));
+      const pauseGate = Math.max(0, Math.min(1, 0.52 + 0.58 * Math.sin(t * 2.3)));
+      talk = reducedMotion ? 0.55 : Math.min(1, (syllA * 0.72 + syllB * 0.52) * pauseGate);
+    }
+    const vowelRound = reducedMotion ? 0 : Math.sin(t * 6.2);
 
-    p.scaleX = 0.95 - talk * 0.065;
-    p.scaleY = 1.05 + talk * 0.095;
-    p.flatBottom = 0.13;
-    p.leanX = s(2.6) * 0.085;
-    p.faceY = -0.08 - talk * 0.03;
-    p.eyeWL = 0.21 + (1 - talk) * 0.035;
-    p.eyeWR = 0.21 + (1 - talk) * 0.035;
-    p.eyeHL = 0.34 - talk * 0.04;
-    p.eyeHR = 0.34 - talk * 0.04;
-    p.mouthW = 0.16 + talk * 0.22 - Math.max(0, vowelRound) * 0.06;
-    p.mouthH = 0.045 + talk * 0.24;
-    p.mouthFill = Math.max(0.25, Math.min(1, talk * 1.45));
-    p.mouthCurve = 0.4;
-    p.mouthY = 0.29 + talk * 0.025;
-    p.wobbleAmp = 0.019;
-    p.wobbleFreq = 8.0;
+    p.scaleX = 0.97 - talk * 0.045;
+    p.scaleY = 1.03 + talk * 0.065;
+    p.flatBottom = 0.16;
+    p.leanX = s(2.2) * 0.065;
+    p.faceY = -0.08 - talk * 0.025;
+    p.eyeWL = 0.21 + (1 - talk) * 0.03;
+    p.eyeWR = 0.21 + (1 - talk) * 0.03;
+    p.eyeHL = 0.34 - talk * 0.035;
+    p.eyeHR = 0.34 - talk * 0.035;
+    if (talk <= 0.025) {
+      p.mouthW = 0.17;
+      p.mouthH = 0.032;
+      p.mouthFill = 0;
+      p.mouthCurve = 0.48;
+      p.mouthY = 0.28;
+    } else {
+      p.mouthW = 0.16 + talk * 0.19 - Math.max(0, vowelRound) * 0.05 * talk;
+      p.mouthH = 0.04 + talk * 0.26;
+      p.mouthFill = Math.max(0.26, Math.min(1, talk * 1.45));
+      p.mouthCurve = 0.4;
+      p.mouthY = 0.285 + talk * 0.025;
+    }
+    p.wobbleAmp = 0;
+    p.wobbleFreq = 0;
+    p.thinkDotsAlpha = 0;
 
     if (v.id === 'warm_story') {
       p.eyeCurveL = -0.22;
       p.eyeCurveR = -0.22;
-      p.leanX = s(1.9) * 0.095;
+      p.leanX = s(1.7) * 0.075;
     } else if (v.id === 'excited_hop') {
-      p.eyeWL = 0.28;
-      p.eyeWR = 0.28;
+      p.eyeWL = 0.27;
+      p.eyeWR = 0.27;
       p.eyeHL = 0.31;
       p.eyeHR = 0.31;
-      p.sparkAlpha = reducedMotion ? 0 : 0.45 + talk * 0.45;
+      p.sparkAlpha = reducedMotion ? 0 : 0.4 + talk * 0.45;
     }
     return p;
   }
@@ -573,10 +591,10 @@ export function sampleStatePose(
     p.eyeCurveR = 0.22;
     p.mouthW = 0.14;
     p.mouthH = 0.042;
-    p.mouthFill = 0.8;
-    p.mouthCurve = 0;
-    p.wobbleAmp = 0.004;
-    p.wobbleFreq = 1.2;
+    p.mouthFill = 0;
+    p.mouthCurve = 0.12;
+    p.wobbleAmp = 0;
+    p.wobbleFreq = 0;
 
     if (v.id === 'sleepy_droop') {
       p.eyeCurveL = 0.55;
@@ -616,9 +634,10 @@ export function sampleStatePose(
 }
 
 export function easePoseToward(current: MascotPose, target: MascotPose, dt: number, reducedMotion: boolean): void {
-  const slow = reducedMotion ? 1 : Math.min(1, dt * 4.8);
-  const med = reducedMotion ? 1 : Math.min(1, dt * 7.0);
-  const fast = reducedMotion ? 1 : Math.min(1, dt * 13.0);
+  const slow = reducedMotion ? 1 : Math.min(1, dt * 5.4);
+  const med = reducedMotion ? 1 : Math.min(1, dt * 8.0);
+  const fast = reducedMotion ? 1 : Math.min(1, dt * 14.0);
+  const mouthFast = reducedMotion ? 1 : Math.min(1, dt * 26.0);
 
   current.scaleX = lerp(current.scaleX, target.scaleX, slow);
   current.scaleY = lerp(current.scaleY, target.scaleY, slow);
@@ -638,18 +657,21 @@ export function easePoseToward(current: MascotPose, target: MascotPose, dt: numb
   current.eyeSpread = lerp(current.eyeSpread, target.eyeSpread, med);
   current.faceY = lerp(current.faceY, target.faceY, med);
 
-  current.mouthW = lerp(current.mouthW, target.mouthW, fast);
-  current.mouthH = lerp(current.mouthH, target.mouthH, fast);
+  current.mouthW = lerp(current.mouthW, target.mouthW, mouthFast);
+  current.mouthH = lerp(current.mouthH, target.mouthH, mouthFast);
   current.mouthCurve = lerp(current.mouthCurve, target.mouthCurve, med);
-  current.mouthFill = lerp(current.mouthFill, target.mouthFill, fast);
+  current.mouthFill = lerp(current.mouthFill, target.mouthFill, mouthFast);
   current.mouthX = lerp(current.mouthX, target.mouthX, med);
-  current.mouthY = lerp(current.mouthY, target.mouthY, med);
+  current.mouthY = lerp(current.mouthY, target.mouthY, mouthFast);
   current.mouthTilt = lerp(current.mouthTilt, target.mouthTilt, med);
 
-  current.wobbleAmp = lerp(current.wobbleAmp, target.wobbleAmp, slow);
-  current.wobbleFreq = lerp(current.wobbleFreq, target.wobbleFreq, slow);
+  current.wobbleAmp = 0;
+  current.wobbleFreq = 0;
 
   current.sleepZAlpha = lerp(current.sleepZAlpha, target.sleepZAlpha, slow);
-  current.thinkDotsAlpha = lerp(current.thinkDotsAlpha, target.thinkDotsAlpha, slow);
+  current.thinkDotsAlpha =
+    target.thinkDotsAlpha === 0
+      ? 0
+      : lerp(current.thinkDotsAlpha, target.thinkDotsAlpha, fast);
   current.sparkAlpha = lerp(current.sparkAlpha, target.sparkAlpha, slow);
 }

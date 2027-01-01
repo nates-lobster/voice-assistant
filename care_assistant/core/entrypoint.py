@@ -190,6 +190,11 @@ def _create_orchestrator(
         if orchestrator_ref:
             await orchestrator_ref[0].handle_transcript(turn)
 
+    async def _on_audio_level(level: float) -> None:
+        level_fn = getattr(display, "show_audio_level", None)
+        if callable(level_fn):
+            await level_fn(level)
+
     voice: VoiceSessionAdapter
     if dry_run:
         voice = MockVoiceSessionAdapter(on_transcript=_on_transcript)
@@ -199,6 +204,7 @@ def _create_orchestrator(
             on_transcript=_on_transcript,
             on_notice=display.show_notice,
             on_status=display.show_status,
+            on_audio_level=_on_audio_level,
             debug_frames=debug_frames,
         )
     else:
@@ -207,6 +213,7 @@ def _create_orchestrator(
             on_transcript=_on_transcript,
             on_notice=display.show_notice,
             on_status=display.show_status,
+            on_audio_level=_on_audio_level,
             greet_on_start=greet,
             debug_frames=debug_frames,
         )
@@ -419,7 +426,7 @@ def _create_orchestrator(
                 )
             )
         tier_tools.extend(tools)
-        return tuple(_wrap_tool_with_status_cue(spec, display) for spec in tier_tools)
+        return tuple(_wrap_tool_with_status_cue(spec, display, voice=voice) for spec in tier_tools)
 
     orchestrator.tool_factory = _build_tools_for_tier
     initial_tier = (
@@ -468,15 +475,26 @@ def get_tool_status_cue(tool_name: str) -> str:
     return _TOOL_STATUS_CUES.get(tool_name, "Hmm, one moment…")
 
 
-def _wrap_tool_with_status_cue(spec: LiveToolSpec, display: DisplayAdapter) -> LiveToolSpec:
+def _wrap_tool_with_status_cue(
+    spec: LiveToolSpec,
+    display: DisplayAdapter,
+    *,
+    voice: VoiceSessionAdapter | None = None,
+) -> LiveToolSpec:
     cue = get_tool_status_cue(spec.name)
     original_handler = spec.handler
 
     async def _wrapped(args: dict[str, Any]) -> dict[str, Any]:
-        try:
-            await display.show_status(SessionState.PROCESSING, cue)
-        except Exception:
-            pass
+        tracker = getattr(voice, "_tracker", None) if voice is not None else None
+        is_speaking = (
+            tracker is not None
+            and getattr(tracker, "current_state", None) is SessionState.RESPONDING
+        )
+        if not is_speaking:
+            try:
+                await display.show_status(SessionState.PROCESSING, cue)
+            except Exception:
+                pass
         return await original_handler(args)
 
     return replace(spec, handler=_wrapped)

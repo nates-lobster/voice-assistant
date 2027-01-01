@@ -206,6 +206,7 @@ export interface LiveSnapshot {
   care_tier?: CareTier | string;
   state: SessionState;
   message: string;
+  audio_level?: number;
   session_id: string | null;
   notice: string;
   scene?: KioskScene | string;

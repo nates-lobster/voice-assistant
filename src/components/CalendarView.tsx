@@ -230,12 +230,12 @@ export function CalendarView({
           label,
           checked: false,
         })),
-        tier: 'helper',
+        tier: careTier,
       });
       setNewChecklistTitle('');
       setNewChecklistTrigger('');
       setNewChecklistItemsText('');
-      setFeedback('Saved checklist for Helper mode and tablet view.');
+      setFeedback('Saved checklist for companion and tablet view.');
     } finally {
       setSavingChecklist(false);
     }
@@ -246,12 +246,12 @@ export function CalendarView({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-            {careTier === 'helper' ? 'Agenda & Routine Checklists' : 'Calendar & Check-In Manager'}
+            {careTier === 'helper' ? 'Agenda & Routine Checklists' : 'Calendar, Checklists & Check-In Manager'}
           </h1>
           <p className="mt-1 max-w-3xl text-sm text-slate-600">
             {careTier === 'helper'
               ? 'Manage your daily reminders, interactive checklists, and routine schedule.'
-              : 'Review scheduled check-ins alongside actual conversations, adjust proactive timing around daily routines, and leave questions, concerns, or instructions for the companion to bring up warmly.'}
+              : 'Review scheduled check-ins alongside actual conversations, manage interactive daily checklists, adjust proactive timing around daily routines, and leave questions, concerns, or instructions for the companion.'}
           </p>
         </div>
 
@@ -610,8 +610,8 @@ export function CalendarView({
         </div>
       </div>
 
-      {/* Helper Checklists Manager (primary in Helper mode) */}
-      {careTier === 'helper' && (
+      {/* Interactive Routine Checklists (available in Helper & Caretaker modes) */}
+      {(careTier === 'helper' || careTier === 'caretaker') && (
       <section className="space-y-4 border-t border-slate-200 pt-8">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">

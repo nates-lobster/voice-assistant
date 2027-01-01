@@ -41,6 +41,7 @@ class WebBridgeState:
         self._lock = threading.Lock()
         self._state: SessionState = SessionState.IDLE
         self._message: str = ""
+        self._audio_level: float = 0.0
         self._session_id: str | None = None
         self._notice: str = ""
         self._scene: str = "idle"
@@ -77,6 +78,7 @@ class WebBridgeState:
                 "care_tier": self._care_tier,
                 "state": self._state.value,
                 "message": self._message,
+                "audio_level": self._audio_level,
                 "session_id": self._session_id,
                 "notice": self._notice,
                 "scene": self._scene,
@@ -85,6 +87,23 @@ class WebBridgeState:
                 "recent_turns": list(self._recent_turns),
                 "updated_at": self._updated_at,
             }
+
+    def set_audio_level(self, level: float) -> None:
+        clamped = 0.0 if level <= 0.01 else round(min(1.0, max(0.0, float(level))), 3)
+        with self._lock:
+            if self._state is not SessionState.RESPONDING:
+                clamped = 0.0
+            if clamped == self._audio_level:
+                return
+            self._audio_level = clamped
+            self._updated_at = utc_now_iso()
+            self._emit_locked(
+                "audio_level",
+                {
+                    "audio_level": self._audio_level,
+                    "updated_at": self._updated_at,
+                },
+            )
 
     def update_status(
         self,
@@ -96,6 +115,15 @@ class WebBridgeState:
         with self._lock:
             self._state = state
             self._message = message
+            if state is not SessionState.RESPONDING and self._audio_level != 0.0:
+                self._audio_level = 0.0
+                self._emit_locked(
+                    "audio_level",
+                    {
+                        "audio_level": 0.0,
+                        "updated_at": utc_now_iso(),
+                    },
+                )
             if session_id is not None:
                 self._session_id = session_id
             if state in {SessionState.IDLE, SessionState.ENDED} and self._scene != "idle":
@@ -511,10 +539,11 @@ def _default_kiosk_html(app_name: str) -> str:
     const lerpRgb = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
     const rgbStr = (c, a = 1) => `rgba(${Math.round(c[0])}, ${Math.round(c[1])}, ${Math.round(c[2])}, ${a})`;
 
-    function sampleStatePose(state, variantIndex, t, reducedMotion) {
+    function sampleStatePose(state, variantIndex, t, reducedMotion, audioLevel) {
       const variants = ANIMATION_VARIANTS[state] || ANIMATION_VARIANTS.idle;
       const v = variants[Math.abs(variantIndex) % variants.length];
       const p = createBasePose();
+      p.wobbleAmp = 0; p.wobbleFreq = 0;
       const s = (freq, phase = 0) => (reducedMotion ? 0 : Math.sin(t * freq + phase));
       const c = (freq, phase = 0) => (reducedMotion ? 1 : Math.cos(t * freq + phase));
 
@@ -525,7 +554,7 @@ def _default_kiosk_html(app_name: str) -> str:
         p.eyeCurveL = 0.95; p.eyeCurveR = 0.95; p.eyeOpenL = 0; p.eyeOpenR = 0;
         p.faceY = -0.02; p.mouthW = 0.065 + (br + 1) * 0.018; p.mouthH = 0.042 + (br + 1) * 0.02;
         p.mouthFill = 1; p.mouthCurve = 0; p.mouthY = 0.22;
-        p.wobbleAmp = 0.005; p.wobbleFreq = 1.1; p.sleepZAlpha = reducedMotion ? 0 : 1;
+        p.sleepZAlpha = reducedMotion ? 0 : 1;
         if (v.id === 'dream_twitch') {
           const twitch = Math.max(0, s(3.8, 0.7)) * Math.max(0, s(0.65));
           p.leanX = twitch * 0.07; p.eyeCurveL = 0.95 - twitch * 0.45; p.mouthCurve = twitch * 0.45;
@@ -540,7 +569,7 @@ def _default_kiosk_html(app_name: str) -> str:
         p.scaleX = 0.96 + bounce * 0.045; p.scaleY = 1.05 - bounce * 0.045; p.flatBottom = 0.2;
         p.eyeWL = 0.24; p.eyeWR = 0.24; p.eyeHL = 0.36; p.eyeHR = 0.36;
         p.mouthW = 0.15; p.mouthH = 0.1; p.mouthFill = 0.55; p.mouthCurve = 0.65;
-        p.wobbleAmp = 0.015; p.wobbleFreq = 4.6; p.sparkAlpha = reducedMotion ? 0 : 0.75;
+        p.sparkAlpha = reducedMotion ? 0 : 0.75;
         if (v.id === 'stretch_pop') { p.scaleX = 0.92; p.scaleY = 1.12; p.eyeWL = 0.28; p.eyeWR = 0.28; p.eyeHL = 0.3; p.eyeHR = 0.3; }
         return p;
       }
@@ -548,7 +577,7 @@ def _default_kiosk_html(app_name: str) -> str:
         const br = s(2.1);
         p.scaleX = 1.02 - br * 0.03; p.scaleY = 0.98 + br * 0.038; p.flatBottom = 0.32;
         p.eyeWL = 0.19; p.eyeWR = 0.19; p.eyeHL = 0.35; p.eyeHR = 0.35;
-        p.mouthW = 0.18; p.mouthCurve = 0.55; p.mouthFill = 0; p.wobbleAmp = 0.009; p.wobbleFreq = 2.4;
+        p.mouthW = 0.18; p.mouthCurve = 0.55; p.mouthFill = 0;
         if (v.id === 'curious_look') {
           const tilt = s(1.4) * 0.09;
           p.leanX = tilt; p.eyeTiltL = tilt * 0.8; p.eyeTiltR = tilt * 0.8;
@@ -565,7 +594,7 @@ def _default_kiosk_html(app_name: str) -> str:
         p.eyeWL = 0.28; p.eyeWR = 0.28; p.eyeHL = 0.34; p.eyeHR = 0.34;
         p.eyeTiltL = -0.06; p.eyeTiltR = 0.06;
         p.mouthW = 0.22; p.mouthCurve = 0.92; p.mouthFill = 0;
-        p.wobbleAmp = 0.014; p.wobbleFreq = 4.9; p.sparkAlpha = reducedMotion ? 0 : 0.6;
+        p.sparkAlpha = reducedMotion ? 0 : 0.6;
         if (v.id === 'round_wonder') {
           p.eyeWL = 0.32; p.eyeWR = 0.32; p.eyeHL = 0.32; p.eyeHR = 0.32;
           p.mouthW = 0.11; p.mouthH = 0.11; p.mouthFill = 0.9; p.mouthCurve = 0.2;
@@ -575,34 +604,50 @@ def _default_kiosk_html(app_name: str) -> str:
         return p;
       }
       if (state === 'processing') {
-        const tp = s(3.2);
-        p.scaleX = 1.03 + tp * 0.05; p.scaleY = 0.97 - tp * 0.045; p.flatBottom = 0.28;
-        p.eyeWL = 0.21; p.eyeWR = 0.25; p.eyeHL = 0.24; p.eyeHR = 0.36;
-        p.eyeTiltL = 0.14; p.eyeTiltR = -0.06;
-        p.mouthW = 0.13; p.mouthH = 0.058; p.mouthFill = 0.85; p.mouthX = s(1.1) * 0.08; p.mouthTilt = -0.1;
-        p.wobbleAmp = 0.017; p.wobbleFreq = 3.5; p.thinkDotsAlpha = reducedMotion ? 0 : 1;
+        const breathe = s(2.1);
+        p.scaleX = 1.02 + breathe * 0.025; p.scaleY = 0.98 - breathe * 0.022; p.flatBottom = 0.24;
+        p.leanX = Math.sin(t * 1.65) * 0.08;
+        p.eyeWL = 0.22; p.eyeWR = 0.25; p.eyeHL = 0.25; p.eyeHR = 0.35;
+        p.eyeTiltL = 0.16; p.eyeTiltR = -0.08;
+        p.mouthW = 0.125; p.mouthH = 0.032; p.mouthFill = 0; p.mouthCurve = -0.14;
+        p.mouthX = s(1.1) * 0.045; p.mouthTilt = -0.08;
+        p.thinkDotsAlpha = reducedMotion ? 0 : 1;
         if (v.id === 'side_scan') {
-          p.leanX = s(2.0) * 0.095; p.eyeWL = 0.23; p.eyeWR = 0.23; p.eyeHL = 0.25; p.eyeHR = 0.25;
+          p.leanX = s(2.0) * 0.095; p.eyeWL = 0.24; p.eyeWR = 0.24; p.eyeHL = 0.26; p.eyeHR = 0.26;
         } else if (v.id === 'idea_bounce') {
-          const pop = Math.max(0, c(3.6));
-          p.eyeWL = 0.26 + pop * 0.05; p.eyeWR = 0.26 + pop * 0.05;
+          const pop = Math.max(0, c(3.2));
+          p.eyeWL = 0.26 + pop * 0.045; p.eyeWR = 0.26 + pop * 0.045;
           p.eyeHL = 0.28 + pop * 0.04; p.eyeHR = 0.28 + pop * 0.04; p.sparkAlpha = pop * 0.85;
         }
         return p;
       }
       if (state === 'responding') {
-        const syllA = Math.max(0, Math.sin(t * 10.6)), syllB = Math.max(0, Math.sin(t * 6.1 + 1.1));
-        const env = 0.48 + 0.52 * Math.sin(t * 2.6);
-        const talk = reducedMotion ? 0.55 : Math.min(1, (syllA * 0.7 + syllB * 0.52) * env);
-        p.scaleX = 0.96 - talk * 0.045; p.scaleY = 1.04 + talk * 0.07; p.flatBottom = 0.16; p.leanX = s(2.3) * 0.06;
-        p.eyeWL = 0.22 + (1 - talk) * 0.04; p.eyeWR = 0.22 + (1 - talk) * 0.04;
-        p.eyeHL = 0.32 - talk * 0.05; p.eyeHR = 0.32 - talk * 0.05;
-        p.mouthW = 0.18 + talk * 0.15; p.mouthH = 0.06 + talk * 0.16; p.mouthFill = 1; p.mouthCurve = 0.35; p.mouthY = 0.28;
-        p.wobbleAmp = 0.016; p.wobbleFreq = 7.4;
-        if (v.id === 'warm_story') { p.eyeCurveL = -0.2; p.eyeCurveR = -0.2; p.leanX = s(1.6) * 0.075; }
+        let talk = 0;
+        if (typeof audioLevel === 'number') {
+          const clamped = Math.max(0, Math.min(1, audioLevel));
+          talk = reducedMotion ? (clamped > 0.02 ? 0.5 : 0) : (clamped <= 0.025 ? 0 : Math.min(1, clamped * 1.15));
+        } else {
+          const syllA = Math.max(0, Math.sin(t * 10.8)), syllB = Math.max(0, Math.sin(t * 6.4 + 1.1));
+          const env = Math.max(0, Math.min(1, 0.52 + 0.58 * Math.sin(t * 2.3)));
+          talk = reducedMotion ? 0.55 : Math.min(1, (syllA * 0.72 + syllB * 0.52) * env);
+        }
+        const vowelRound = reducedMotion ? 0 : Math.sin(t * 6.2);
+        p.scaleX = 0.97 - talk * 0.045; p.scaleY = 1.03 + talk * 0.065; p.flatBottom = 0.16; p.leanX = s(2.2) * 0.065;
+        p.faceY = -0.08 - talk * 0.025;
+        p.eyeWL = 0.21 + (1 - talk) * 0.03; p.eyeWR = 0.21 + (1 - talk) * 0.03;
+        p.eyeHL = 0.34 - talk * 0.035; p.eyeHR = 0.34 - talk * 0.035;
+        if (talk <= 0.025) {
+          p.mouthW = 0.17; p.mouthH = 0.032; p.mouthFill = 0; p.mouthCurve = 0.48; p.mouthY = 0.28;
+        } else {
+          p.mouthW = 0.16 + talk * 0.19 - Math.max(0, vowelRound) * 0.05 * talk;
+          p.mouthH = 0.04 + talk * 0.26; p.mouthFill = Math.max(0.26, Math.min(1, talk * 1.45));
+          p.mouthCurve = 0.4; p.mouthY = 0.285 + talk * 0.025;
+        }
+        p.thinkDotsAlpha = 0;
+        if (v.id === 'warm_story') { p.eyeCurveL = -0.22; p.eyeCurveR = -0.22; p.leanX = s(1.7) * 0.075; }
         else if (v.id === 'excited_hop') {
-          p.eyeWL = 0.29; p.eyeWR = 0.29; p.eyeHL = 0.3; p.eyeHR = 0.3;
-          p.sparkAlpha = reducedMotion ? 0 : 0.45 + talk * 0.45;
+          p.eyeWL = 0.27; p.eyeWR = 0.27; p.eyeHL = 0.31; p.eyeHR = 0.31;
+          p.sparkAlpha = reducedMotion ? 0 : 0.4 + talk * 0.45;
         }
         return p;
       }
@@ -628,9 +673,10 @@ def _default_kiosk_html(app_name: str) -> str:
     }
 
     function easePoseToward(cur, tgt, dt, reducedMotion) {
-      const slow = reducedMotion ? 1 : Math.min(1, dt * 4.8);
-      const med = reducedMotion ? 1 : Math.min(1, dt * 7.0);
-      const fast = reducedMotion ? 1 : Math.min(1, dt * 13.0);
+      const slow = reducedMotion ? 1 : Math.min(1, dt * 5.4);
+      const med = reducedMotion ? 1 : Math.min(1, dt * 8.0);
+      const fast = reducedMotion ? 1 : Math.min(1, dt * 14.0);
+      const mouthFast = reducedMotion ? 1 : Math.min(1, dt * 26.0);
       cur.scaleX = lerp(cur.scaleX, tgt.scaleX, slow); cur.scaleY = lerp(cur.scaleY, tgt.scaleY, slow);
       cur.flatBottom = lerp(cur.flatBottom, tgt.flatBottom, slow); cur.leanX = lerp(cur.leanX, tgt.leanX, med);
       cur.eyeWL = lerp(cur.eyeWL, tgt.eyeWL, med); cur.eyeHL = lerp(cur.eyeHL, tgt.eyeHL, med);
@@ -639,12 +685,12 @@ def _default_kiosk_html(app_name: str) -> str:
       cur.eyeOpenL = lerp(cur.eyeOpenL, tgt.eyeOpenL, fast); cur.eyeOpenR = lerp(cur.eyeOpenR, tgt.eyeOpenR, fast);
       cur.eyeTiltL = lerp(cur.eyeTiltL, tgt.eyeTiltL, med); cur.eyeTiltR = lerp(cur.eyeTiltR, tgt.eyeTiltR, med);
       cur.eyeSpread = lerp(cur.eyeSpread, tgt.eyeSpread, med); cur.faceY = lerp(cur.faceY, tgt.faceY, med);
-      cur.mouthW = lerp(cur.mouthW, tgt.mouthW, fast); cur.mouthH = lerp(cur.mouthH, tgt.mouthH, fast);
-      cur.mouthCurve = lerp(cur.mouthCurve, tgt.mouthCurve, med); cur.mouthFill = lerp(cur.mouthFill, tgt.mouthFill, fast);
-      cur.mouthX = lerp(cur.mouthX, tgt.mouthX, med); cur.mouthY = lerp(cur.mouthY, tgt.mouthY, med); cur.mouthTilt = lerp(cur.mouthTilt, tgt.mouthTilt, med);
-      cur.wobbleAmp = lerp(cur.wobbleAmp, tgt.wobbleAmp, slow); cur.wobbleFreq = lerp(cur.wobbleFreq, tgt.wobbleFreq, slow);
+      cur.mouthW = lerp(cur.mouthW, tgt.mouthW, mouthFast); cur.mouthH = lerp(cur.mouthH, tgt.mouthH, mouthFast);
+      cur.mouthCurve = lerp(cur.mouthCurve, tgt.mouthCurve, med); cur.mouthFill = lerp(cur.mouthFill, tgt.mouthFill, mouthFast);
+      cur.mouthX = lerp(cur.mouthX, tgt.mouthX, med); cur.mouthY = lerp(cur.mouthY, tgt.mouthY, mouthFast); cur.mouthTilt = lerp(cur.mouthTilt, tgt.mouthTilt, med);
+      cur.wobbleAmp = 0; cur.wobbleFreq = 0;
       cur.sleepZAlpha = lerp(cur.sleepZAlpha, tgt.sleepZAlpha, slow);
-      cur.thinkDotsAlpha = lerp(cur.thinkDotsAlpha, tgt.thinkDotsAlpha, slow);
+      cur.thinkDotsAlpha = tgt.thinkDotsAlpha === 0 ? 0 : lerp(cur.thinkDotsAlpha, tgt.thinkDotsAlpha, fast);
       cur.sparkAlpha = lerp(cur.sparkAlpha, tgt.sparkAlpha, slow);
     }
 
@@ -719,16 +765,16 @@ def _default_kiosk_html(app_name: str) -> str:
       applySize();
       window.addEventListener('resize', applySize);
 
-      const N = 28;
-      const disp = new Float32Array(N);
-      const vel = new Float32Array(N);
+      const N = 36;
       const impulses = [];
       const ptr = { x: 0, y: 0, active: false };
+      let rawAudioLevel = 0;
+      let smoothedAudioLevel = 0;
 
       const initPal = resolvePalette(state, colorTheme);
       let curLight = initPal.bodyLight.slice(), curMid = initPal.bodyMid.slice(), curDeep = initPal.bodyDeep.slice(), curGlow = initPal.glow.slice();
       const pose = createBasePose();
-      Object.assign(pose, sampleStatePose(state, 0, 0, reducedMotion));
+      Object.assign(pose, sampleStatePose(state, 0, 0, reducedMotion, 0));
 
       let gazeX = 0, gazeY = 0, targetGazeX = 0, targetGazeY = 0, nextGazeAt = 0.8;
       let blinkAmount = 0, blinkTimer = 0, nextBlinkAt = 2.0, doubleBlinkPending = false;
@@ -746,16 +792,20 @@ def _default_kiosk_html(app_name: str) -> str:
         ptr.active = true;
       });
       canvas.addEventListener('pointerleave', () => { ptr.active = false; });
-      const triggerTap = (dx, dy) => {
-        impulses.push({ angle: Math.atan2(dy, dx), force: -12, hop: state === 'idle' ? 0.65 : 0.45 });
+      const triggerTap = (dx) => {
+        impulses.push({
+          hop: state === 'idle' ? 0.62 : 0.42,
+          squash: 0.18,
+          sideKick: Math.max(-0.25, Math.min(0.25, -dx / Math.max(40, size))) * 0.35,
+        });
         if (onTap) onTap();
       };
       canvas.addEventListener('pointerdown', (e) => {
         const rect = canvas.getBoundingClientRect();
-        triggerTap(e.clientX - (rect.left + rect.width / 2), e.clientY - (rect.top + rect.height / 2));
+        triggerTap(e.clientX - (rect.left + rect.width / 2));
       });
       canvas.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); triggerTap(0, -1); }
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); triggerTap(0); }
       });
 
       function frame(now) {
@@ -786,17 +836,23 @@ def _default_kiosk_html(app_name: str) -> str:
         curDeep = lerpRgb(curDeep, targetPal.bodyDeep, cSpeed);
         curGlow = lerpRgb(curGlow, targetPal.glow, cSpeed);
 
-        const targetPose = sampleStatePose(state, autoVariant, elapsed, reducedMotion);
+        if (state !== 'responding') {
+          smoothedAudioLevel = 0;
+        } else {
+          const rate = rawAudioLevel > smoothedAudioLevel ? 28.0 : 15.0;
+          smoothedAudioLevel = reducedMotion ? rawAudioLevel : lerp(smoothedAudioLevel, rawAudioLevel, Math.min(1, dt * rate));
+          if (smoothedAudioLevel < 0.012) smoothedAudioLevel = 0;
+        }
+
+        const targetPose = sampleStatePose(state, autoVariant, elapsed, reducedMotion, state === 'responding' ? smoothedAudioLevel : 0);
         easePoseToward(pose, targetPose, dt, reducedMotion);
+        if (state !== 'processing') pose.thinkDotsAlpha = 0;
 
         while (impulses.length) {
           const imp = impulses.shift();
-          if (!reducedMotion && imp.hop > 0) { liftVy = Math.max(liftVy, size * 0.88 * imp.hop); impactSquash -= 0.08 * imp.hop; }
-          if (!reducedMotion && imp.sideKick) swayVx += size * imp.sideKick * 1.1;
-          for (let i = 0; i < N; i++) {
-            const theta = (i / N) * Math.PI * 2, diff = Math.cos(theta - imp.angle);
-            vel[i] += diff > -0.2 ? diff * imp.force * 1.1 : -Math.abs(diff) * imp.force * 0.35;
-          }
+          if (!reducedMotion && imp.hop > 0) { liftVy = Math.max(liftVy, size * 0.84 * imp.hop); impactSquash -= 0.07 * imp.hop; }
+          if (!reducedMotion && imp.squash) impactVel += imp.squash * 6.0;
+          if (!reducedMotion && imp.sideKick) swayVx += size * imp.sideKick * 0.9;
         }
 
         if (!reducedMotion && !isNeutral && elapsed >= nextHopAt) {
@@ -813,31 +869,18 @@ def _default_kiosk_html(app_name: str) -> str:
           if (liftY < 0) {
             const impactSpeed = Math.abs(liftVy); liftY = 0;
             if (impactSpeed > size * 0.34) {
-              const s = Math.min(0.8, impactSpeed / (size * 1.7));
-              impactVel += s * 4.2;
-              for (let i = 0; i < N; i++) {
-                const t = (i / N) * Math.PI * 2;
-                vel[i] += (Math.abs(Math.cos(t)) * 14 - Math.max(0, Math.sin(t)) * 10) * s;
-              }
-              liftVy = impactSpeed * 0.18;
+              const s = Math.min(0.65, impactSpeed / (size * 1.9));
+              impactVel += s * 3.8;
+              liftVy = impactSpeed * 0.16;
             } else liftVy = 0;
           }
-          impactVel += (-105 * impactSquash - 14.5 * impactVel) * dt;
-          impactSquash = Math.max(-0.16, Math.min(0.2, impactSquash + impactVel * dt));
+          impactVel += (-115 * impactSquash - 16.0 * impactVel) * dt;
+          impactSquash = Math.max(-0.14, Math.min(0.16, impactSquash + impactVel * dt));
 
           const swayTarget = gazeX * size * 0.022;
           swayVx += (-65 * (swayX - swayTarget) - 12.5 * swayVx) * dt;
           swayX += swayVx * dt;
-
-          for (let i = 0; i < N; i++) {
-            const theta = (i / N) * Math.PI * 2;
-            const wave = Math.sin(elapsed * pose.wobbleFreq + theta * 2) * (size * pose.wobbleAmp * 0.8) +
-              Math.cos(elapsed * (pose.wobbleFreq * 0.68) - theta * 3) * (size * pose.wobbleAmp * 0.45);
-            const prev = disp[(i - 1 + N) % N], next = disp[(i + 1) % N];
-            vel[i] += (-92 * (disp[i] - wave) + 48 * (prev + next - 2 * disp[i]) - 9.8 * vel[i]) * dt;
-          }
-          for (let i = 0; i < N; i++) disp[i] += vel[i] * dt;
-        } else { liftY = 0; liftVy = 0; impactSquash = 0; swayX = 0; disp.fill(0); }
+        } else { liftY = 0; liftVy = 0; impactSquash = 0; swayX = 0; }
 
         if (state === 'idle') { targetGazeX = 0; targetGazeY = 0.24; }
         else if (state === 'paused') { targetGazeX = Math.sin(elapsed * 0.45) * 0.16; targetGazeY = 0.22; }
@@ -888,14 +931,14 @@ def _default_kiosk_html(app_name: str) -> str:
 
         const pts = [];
         for (let i = 0; i < N; i++) {
-          const theta = (i / N) * Math.PI * 2, sinT = Math.sin(theta), cosT = Math.cos(theta), r = baseR + disp[i];
+          const theta = (i / N) * Math.PI * 2, sinT = Math.sin(theta), cosT = Math.cos(theta);
           const lowerSag = sinT > 0 ? sinT * groundedFlat : 0;
-          const upperLean = sinT < 0 ? -sinT * (pose.leanX + gazeX * 0.045) * baseR * 0.9 : 0;
-          const x = cx + cosT * r * effSx * (1 + lowerSag * 0.18) + upperLean;
-          let y = cy + sinT * r * effSy;
+          const upperLean = sinT < 0 ? -sinT * (pose.leanX + gazeX * 0.035) * baseR * 0.65 : 0;
+          const x = cx + cosT * baseR * effSx * (1 + lowerSag * 0.14) + upperLean;
+          let y = cy + sinT * baseR * effSy;
           if (sinT > 0 && groundedFlat > 0.01) {
             const cf = floorY - liftY;
-            y = lerp(y, Math.min(y, cf), Math.pow(sinT, 1.45) * groundedFlat * 0.88);
+            y = lerp(y, Math.min(y, cf), Math.pow(sinT, 1.55) * groundedFlat * 0.86);
             if (y > cf) y = cf;
           }
           pts.push({ x, y });
@@ -950,7 +993,7 @@ def _default_kiosk_html(app_name: str) -> str:
           });
           ctx.restore();
         }
-        if (pose.thinkDotsAlpha > 0.03 && !reducedMotion) {
+        if (state === 'processing' && pose.thinkDotsAlpha > 0.03 && !reducedMotion) {
           const dx0 = cx + baseR * 0.62, dy0 = cy - baseR * 0.78;
           for (let i = 0; i < 3; i++) {
             const w = Math.sin(elapsed * 4.6 - i * 0.85), r = baseR * (0.042 + i * 0.015), a = (0.35 + (w * 0.5 + 0.5) * 0.5) * pose.thinkDotsAlpha;
@@ -975,21 +1018,25 @@ def _default_kiosk_html(app_name: str) -> str:
         setState(nextState, nextScene, nextColorTheme) {
           if (nextState !== prevState) {
             const wasSleep = prevState === 'idle';
-            if (wasSleep && nextState !== 'idle') impulses.push({ angle: -Math.PI / 2, force: 9.5, hop: 0.62 });
-            else if (nextState === 'hearing') impulses.push({ angle: -Math.PI / 2, force: 6.5, hop: 0.38 });
-            else if (nextState === 'connecting') impulses.push({ angle: -Math.PI / 2, force: 8, hop: 0.5 });
-            else if (nextState === 'processing') impulses.push({ angle: -Math.PI / 2, force: 4.5, hop: 0.24 });
-            else if (nextState === 'responding') impulses.push({ angle: -Math.PI / 2, force: 5, hop: 0.26 });
-            else if (nextState === 'paused' || nextState === 'idle') impulses.push({ angle: Math.PI / 2, force: -5.5, hop: 0 });
-            else impulses.push({ angle: -Math.PI / 2, force: 4, hop: 0.16 });
+            if (wasSleep && nextState !== 'idle') impulses.push({ hop: 0.58, squash: -0.06 });
+            else if (nextState === 'hearing') impulses.push({ hop: 0.34 });
+            else if (nextState === 'connecting') impulses.push({ hop: 0.45 });
+            else if (nextState === 'processing') impulses.push({ hop: 0.2 });
+            else if (nextState === 'responding') impulses.push({ hop: 0.24 });
+            else if (nextState === 'paused' || nextState === 'idle') impulses.push({ hop: 0, squash: 0.1 });
+            else impulses.push({ hop: 0.14 });
             prevState = nextState;
             canvas.setAttribute('aria-label', nextState === 'idle' ? 'Tap to Talk' : nextState === 'paused' ? 'Tap mascot to resume' : 'Companion mascot, ' + nextState);
           }
           const sceneChanged = scene !== (nextScene || 'active');
           state = nextState;
           scene = nextScene || 'active';
+          if (nextState !== 'responding') rawAudioLevel = 0;
           if (nextColorTheme) colorTheme = nextColorTheme;
           if (sceneChanged) applySize();
+        },
+        setAudioLevel(level) {
+          rawAudioLevel = state === 'responding' && typeof level === 'number' ? Math.max(0, Math.min(1, level)) : 0;
         },
       };
     }
@@ -1026,6 +1073,7 @@ def _default_kiosk_html(app_name: str) -> str:
       el('active-body').classList.toggle('hidden', isIdle);
 
       mascot.setState(visualState, isIdle ? 'idle' : lastScene);
+      mascot.setAudioLevel(typeof s.audio_level === 'number' ? s.audio_level : 0);
 
       const statusLabels = {
         connecting: 'Waking up…', listening: 'Listening…', hearing: 'Hearing you…',
@@ -1108,6 +1156,7 @@ class WebDisplayAdapter:
 
         self._state: SessionState = SessionState.IDLE
         self._status_message: str = ""
+        self._audio_level: float = 0.0
         self._scene: str = "idle"
         self._scene_payload: dict[str, Any] = {}
         self._weather: str = ""
@@ -1130,6 +1179,7 @@ class WebDisplayAdapter:
             "app_name": self.app_name,
             "state": self._state.value,
             "status_message": self._status_message,
+            "audio_level": self._audio_level,
             "scene": self._scene,
             "scene_payload": payload,
             "notice": self._notice,
@@ -1165,6 +1215,8 @@ class WebDisplayAdapter:
     async def show_status(self, state: SessionState, message: str = "") -> None:
         self._state = state
         self._status_message = message
+        if state is not SessionState.RESPONDING:
+            self._audio_level = 0.0
         if state in {SessionState.IDLE, SessionState.ENDED} and self._scene != "idle":
             self._scene = "idle"
             self._scene_payload = {"weather": self._weather} if self._weather else {}
@@ -1174,6 +1226,17 @@ class WebDisplayAdapter:
                 self._scene_payload = {"weather": self._weather} if self._weather else {}
         if self.bridge_state is not None:
             self.bridge_state.update_status(state, message)
+        await self._broadcast()
+
+    async def show_audio_level(self, level: float) -> None:
+        clamped = 0.0 if level <= 0.01 else round(min(1.0, max(0.0, float(level))), 3)
+        if self._state is not SessionState.RESPONDING:
+            clamped = 0.0
+        if clamped == self._audio_level:
+            return
+        self._audio_level = clamped
+        if self.bridge_state is not None:
+            self.bridge_state.set_audio_level(clamped)
         await self._broadcast()
 
     async def show_transcript(self, turn: TranscriptTurn) -> None:

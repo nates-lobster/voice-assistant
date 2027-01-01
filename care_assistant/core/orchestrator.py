@@ -469,7 +469,7 @@ class SessionOrchestrator:
                             detail = f"{title} — {note}" if note and title else (note or title)
                             lines.append(f"  - [{cat} / {prio}] {detail}")
 
-            if resolved_tier == "helper":
+            if resolved_tier in {"helper", "caretaker"}:
                 list_checklists = getattr(self.memory, "list_checklists", None)
                 if callable(list_checklists):
                     try:
@@ -479,7 +479,7 @@ class SessionOrchestrator:
                     if checklists:
                         titles = ", ".join(str(c.get("title", "Checklist")) for c in checklists[:5])
                         lines.append(
-                            f"- Helper checklists available via show_checklist: {titles}."
+                            f"- Routine checklists available via show_checklist: {titles}."
                         )
 
             list_gallery = getattr(self.memory, "list_gallery_items", None)

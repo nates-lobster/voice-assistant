@@ -699,3 +699,24 @@
   - Verified offline via `python3 -m unittest discover -s tests`, `python3 -m compileall`, `compile_applet`, and `lint_applet`. Live microphone/speaker hardware and live cloud SaaS multi-tenant auth/WebRTC calling remain outside offline container scope.
 - **Recommended next step:**
   - Decide on cloud infrastructure options (hosted auth/Postgres vs local SQLite hub sync, Stripe billing, WebRTC TURN/LiveKit for video calling, and wearable/push integrations) and run hardware audio verification when deploying on device.
+
+---
+
+### 2026-12-31T16:52-08:00 — Agent B (Architect) — Focus Caretaker mode with Coach/Helper features, solid whole-body orb, waveform mouth sync & state isolation
+- **Branch:** `main` (current workspace)
+- **Files touched:**
+  - `care_assistant/voice/observer.py`, `care_assistant/voice/pipecat_gemini.py`, `care_assistant/voice/pipecat_cascaded.py`, `care_assistant/display/composite.py`, `care_assistant/display/web.py`, `care_assistant/core/entrypoint.py`, `care_assistant/core/orchestrator.py`
+  - `src/types.ts`, `src/lib/api.ts`, `src/lib/mascotRig.ts`, `src/components/JellyMascot.tsx`, `src/components/TabletScreen.tsx`, `src/App.tsx`, `src/components/AccountSetupModal.tsx`, `src/components/OverviewView.tsx`, `src/components/CalendarView.tsx`
+  - `tests/test_voice_observer.py`, `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - **Waveform Mouth Sync & Speech/Thinking Mutual Exclusion:** Added `pcm16_to_normalized_level` + throttled `on_audio_level` SSE (`audio_level`) streaming from `TranscriptAndAudioTracker` -> `WebDisplayAdapter.show_audio_level`, paired with strict guards in `observer.py`, `pipecat_gemini.py`, `pipecat_cascaded.py`, `entrypoint.py`, and `web.py` preventing `LLMFullResponseStartFrame`, tool status cues, or stale user transcripts from flipping `RESPONDING` into `PROCESSING` while speaking or draining audio. Zeroed `audio_level` automatically whenever leaving `RESPONDING`.
+  - **Solid Whole-Body Orb & Reactive Mouth (`mascotRig.ts`, `JellyMascot.tsx`, `web.py`):** Removed erratic radial perimeter spring-mass waves so the orb renders cleanly and bounces/squashes/leans as one cohesive solid body. Synced mouth dimensions/opening directly to live `audio_level` RMS waveforms (keeping synthetic cadence only in offline preview) and ensured thinking dots/ring never render while talking, with a calm closed mouth during `processing`.
+  - **Focused Caretaker Mode + Shared Features:** Greyed out/disabled `Coach` and `Helper` plan selectors in `App.tsx` and `AccountSetupModal.tsx` (keeping backend tier logic/tests intact), brought `Brain Lab` (`brain_lab` nav + Quick-Launch Drills + best scores) and Interactive Routine Checklists (`OverviewView`, `CalendarView`, `TabletScreen`, and Caretaker `show_checklist` tool access) into Caretaker mode while preserving Caretaker's read-only `patient_facts` guardrails.
+- **Interface / `.env` / SQLite schema changes:**
+  - Added optional `show_audio_level(level)` on display adapters, `on_audio_level` on voice adapters, and `"audio_level"` field/SSE event in `WebBridgeState` / `LiveSnapshot`.
+  - No `.env` or SQLite schema changes.
+- **Errors / blockers / open questions:**
+  - Verified offline via `python3 -m unittest discover -s tests`, `python3 -m compileall`, `npm run build`, and `lint_applet`. Live speaker playback / real microphone audio waveform timing still requires manual verification on target hardware (`pipecat` is not installed in this container).
+- **Recommended next step:**
+  - Run live voice test on Arch Linux / Raspberry Pi 4B (`npm run build && uv run care-assistant --dry-run` and live audio session) to tune waveform mouth sensitivity (`pcm16_to_normalized_level`) and verify talking/thinking transitions on real TTS output.
+

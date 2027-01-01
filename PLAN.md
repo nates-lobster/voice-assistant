@@ -97,6 +97,7 @@ Any change to these signatures, event names, `.env` keys, or SQLite tables **mus
   - `async show_status(state: SessionState, message: str = "") -> None`
   - `async show_transcript(turn: TranscriptTurn) -> None`
   - `async show_notice(message: str) -> None`
+  - Optional: `async show_audio_level(level: float) -> None` (streams normalized 0.0–1.0 speech RMS waveform for mouth sync)
 - Phase 1 fallback: `TerminalDisplayAdapter`.
 - Phase 5A/4D kiosk: `WebDisplayAdapter` accepts `on_client_action: Callable[[dict[str, Any]], Awaitable[None]]`; the kiosk UI sends `start_session`, `pause_audio` (with optional `paused` bool), `end_session`, `choice_selected`, and `assessment_continue` actions to `POST /api/action`.
 
@@ -337,7 +338,7 @@ Why add it as an option:
 ### Phase 5 — Localhost/LAN Kiosk Screen, Optional HTTPS Sync Hub & Remote Caregiver Dashboard
 - [x] **Phase 5A:** Lightweight localhost/LAN HTTP + SSE kiosk bridge (`care_assistant/display/web.py`, `WebDisplayAdapter`) + `CompositeDisplayAdapter`:
   - `IDLE`: high-contrast clock, date, optional weather slot, and flatter breathing sleeping jelly mascot (tap the mascot directly to talk)
-  - Active session: smoothly damped gravity-affected jelly orb mascot with soft floor squash/bounce, continuous morphing eyes (pill/round/crescent/curved arcs) with wide pseudo-3D look-around and double-blinks, talking mouth, thinking gaze/dots, energy sparks, and tap-to-squish (synthesized hmm sounds removed; custom audio planned later)
+  - Active session: smoothly damped gravity-affected solid whole-body companion orb mascot (zero erratic perimeter skin wobble) with soft floor squash/bounce, continuous morphing eyes (pill/round/crescent/curved arcs) with wide pseudo-3D look-around and double-blinks, speech-waveform-synced mouth (`audio_level` SSE envelope), strict mutual exclusion between `responding` (talking) and `processing` (thinking dots/ring), energy sparks, and tap-to-squish (synthesized hmm sounds removed; custom audio planned later)
   - Unified continuous pose rig & variants (`src/lib/mascotRig.ts`) with a single persistent canvas across `idle ↔ active` for seamless zero-cut transitions between any two states
   - Decoupled color theme layer (`auto`, `ocean`, `sage`, `amber`, `lavender`, `coral`, `slate`) so any animation can render in any palette without modifying motion math
   - Contextual tool-call cues (`get_tool_status_cue` in `core/entrypoint.py`) show phrases like `"Let me look that up for you…"` or `"Let me check the weather for you…"` while tools run
@@ -366,10 +367,9 @@ Why add it as an option:
   - [x] CVLT manual **Continue** gate (`assessment_continue`), distraction-free **Live Transcript Only** tablet capture box, and expanded CVLT scoring (`serial_clustering_pairs`, `recall_consistency_pct`, `intrusions_total`, `phase_breakdown`)
   - [x] Reorganized **Personalization** view (`Basic Facts`, `Medical Info`, `Personality`, `Routines`, `Family`, `Caregiver Guidance`) + direct fact removal (`DELETE /api/memory/facts`) for self-managed tiers
   - [x] **Daily Calendar, Timeline & Check-In Manager** with 14-day interaction chart, caregiver instructions/questions injected into live context, and routine auto-adjustment (`AdaptiveSchedulePlanner.auto_adjust_checkins`)
-  - [x] **3 Selectable Product Tiers (`Coach` | `Helper` | `Caretaker`) with End-to-End Authority & UI Pruning**:
-    - Tier-scoped voice tools via `SessionOrchestrator.tool_factory`: `coach`/`helper` grant live `upsert_patient_fact` & `delete_patient_fact` self-authority, while `caretaker` enforces strict read-only `patient_facts` + `propose_memory_candidate` queue and suppresses review items outside `caretaker`
-    - Expanded **Brain Lab** (`dual_n_back`, `n_back`, `number_span`, `stroop`, `trail_making`, `go_no_go`) saving structured metrics to `assessment_scores`
-    - **SaaS Account Setup / Plan Selection** (`GET/POST /api/settings/account` + `AccountSetupModal`), tier-pruned workspace navigation, and hardware `Tablet Screen` removed from primary SaaS chrome (`?view=tablet` preserved for kiosk preview)
+  - [x] **Focused Caretaker Workspace + Shared Drills & Checklists (Current Focus):**
+    - Caretaker is the active workspace focus; `Coach` and `Helper` tier selectors in sidebar & setup modal are greyed out (`Paused`) while backend tier endpoints stay intact.
+    - Brain Lab drills (`dual_n_back`, `n_back`, `number_span`, `stroop`, `trail_making`, `go_no_go`) and Interactive Routine Checklists (`care_checklists`, `show_checklist` tool) are surfaced directly inside Caretaker Overview, Calendar & Checklists, Tablet kiosk, and voice sessions while retaining strict Caretaker read-only `patient_facts` guardrails.
 
 ### Phase 6 — Caregiver–Patient Voice / Video Calling (Future Goal — Hooks Only)
 - [x] Reserve `CallAdapter` Protocol, `CALL_SIGNAL_TYPES`, `CallSignalEnvelope`, and `NoOpCallAdapter` in `care_assistant/comms/base.py`

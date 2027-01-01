@@ -592,7 +592,7 @@ export function OverviewView({
             Caregiver Overview
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Prioritized alerts, hallucination &amp; event review, personalization guardrails, and proactive check-ins.
+            Prioritized alerts, personalization guardrails, daily routine checklists, Brain Lab drills, and proactive check-ins.
           </p>
         </div>
         <div className="text-xs text-slate-500">
@@ -788,6 +788,114 @@ export function OverviewView({
           </div>
         </section>
       )}
+
+      {/* Daily Routine Checklists (from Helper) */}
+      <section className="space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <ListChecks className="h-4 w-4 text-teal-700" aria-hidden="true" />
+            <h2 className="text-base font-semibold text-slate-900">Today’s Routine Checklists</h2>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('calendar')}
+            className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-800 whitespace-nowrap shrink-0"
+          >
+            Manage checklists
+            <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+        {checklists.length === 0 ? (
+          <div className="rounded-lg border border-slate-200 bg-white p-5 text-sm text-slate-600">
+            No routine checklists set yet. Create one in Calendar &amp; Checklists.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            {checklists.map((chk) => {
+              const done = chk.items.filter((i) => i.checked).length;
+              return (
+                <div key={chk.id} className="rounded-lg border border-slate-200 bg-white p-5 space-y-3">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-slate-900">{chk.title}</h3>
+                    <span className="font-mono text-xs text-slate-500 tabular-nums">
+                      {done}/{chk.items.length}
+                    </span>
+                  </div>
+                  <div className="divide-y divide-slate-100 border-t border-slate-100">
+                    {chk.items.map((item) => (
+                      <label
+                        key={item.id}
+                        className="flex cursor-pointer items-center gap-3 py-2 text-sm text-slate-800"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={item.checked}
+                          onChange={() => void onToggleChecklistItem?.(chk.id, item.id, false)}
+                          className="h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                        />
+                        <span className={item.checked ? 'text-slate-400 line-through' : ''}>
+                          {item.label}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Cognitive Drills & Brain Lab (from Coach) */}
+      <section className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Brain className="h-4 w-4 text-teal-700" aria-hidden="true" />
+            <h2 className="text-base font-semibold text-slate-900">Brain Lab &amp; Cognitive Drills</h2>
+          </div>
+          <div className="flex items-center gap-4 text-xs text-slate-500">
+            <span>
+              Dual N-Back best:{' '}
+              <strong className="font-mono text-slate-900 tabular-nums">
+                {bestScoreLabel(scores, 'dual_n_back', '%')}
+              </strong>
+            </span>
+            <span>
+              Stroop best:{' '}
+              <strong className="font-mono text-slate-900 tabular-nums">
+                {bestScoreLabel(scores, 'stroop', '%')}
+              </strong>
+            </span>
+            <button
+              type="button"
+              onClick={() => onNavigate('brain_lab')}
+              className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-800 whitespace-nowrap shrink-0"
+            >
+              Open Brain Lab
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {COACH_QUICK_DRILLS.map((drill) => (
+            <button
+              key={drill.id}
+              type="button"
+              onClick={() => {
+                if (onLaunchGame) onLaunchGame(drill.id);
+                else onNavigate('brain_lab');
+              }}
+              className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white p-4 text-left transition-colors hover:border-teal-600/50 hover:bg-slate-50/70"
+            >
+              <div>
+                <div className="text-sm font-semibold text-slate-900">{drill.title}</div>
+                <div className="mt-0.5 text-xs text-slate-500">{drill.subtitle}</div>
+              </div>
+              <Play className="h-4 w-4 shrink-0 text-teal-700" aria-hidden="true" />
+            </button>
+          ))}
+        </div>
+      </section>
 
       <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
         {/* Latest conversation summary */}

@@ -68,3 +68,14 @@ class CompositeDisplayAdapter:
                 await show_fn(scene, payload)
             except Exception:
                 logger.exception("Display adapter %r failed in show_scene", adapter)
+
+    async def show_audio_level(self, level: float) -> None:
+        for adapter in self.adapters:
+            level_fn = getattr(adapter, "show_audio_level", None)
+            if not callable(level_fn):
+                continue
+            try:
+                await level_fn(level)
+            except Exception:
+                logger.exception("Display adapter %r failed in show_audio_level", adapter)
+

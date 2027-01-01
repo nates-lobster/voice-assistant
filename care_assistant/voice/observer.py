@@ -21,6 +21,7 @@ from care_assistant.voice.speech_text import normalize_for_speech
 TranscriptCallback = Callable[[TranscriptTurn], Awaitable[None]]
 NoticeCallback = Callable[[str], Awaitable[None]]
 StatusCallback = Callable[[SessionState, str], Awaitable[None]]
+AudioLevelCallback = Callable[[float], Awaitable[None]]
 
 
 def compute_pcm16_rms(pcm_bytes: bytes) -> float:
@@ -32,6 +33,15 @@ def compute_pcm16_rms(pcm_bytes: bytes) -> float:
     samples.frombytes(pcm_bytes[: sample_count * 2])
     sum_squares = sum(sample * sample for sample in samples)
     return math.sqrt(sum_squares / sample_count)
+
+
+def pcm16_to_normalized_level(pcm_bytes: bytes) -> float:
+    """Normalize 16-bit PCM speech RMS into a 0.0-1.0 mouth-sync level."""
+    rms = compute_pcm16_rms(pcm_bytes)
+    if rms <= 80.0:
+        return 0.0
+    normalized = (rms - 80.0) / 5200.0
+    return min(1.0, max(0.0, normalized**0.62))
 
 
 def _join_text_delta(buffer: str, chunk: str) -> str:
@@ -196,6 +206,8 @@ class TranscriptAndAudioTracker:
         on_transcript: TranscriptCallback | None = None,
         on_notice: NoticeCallback | None = None,
         on_status: StatusCallback | None = None,
+        on_audio_level: AudioLevelCallback | None = None,
+        audio_level_interval_s: float = 0.04,
         silence_timeout_ms: int = 1800,
         speech_rms_threshold: float = 350.0,
         response_warn_s: float = 8.0,
@@ -207,6 +219,8 @@ class TranscriptAndAudioTracker:
         self.on_transcript = on_transcript
         self.on_notice = on_notice
         self.on_status = on_status
+        self.on_audio_level = on_audio_level
+        self.audio_level_interval_s = max(0.01, float(audio_level_interval_s))
         self.silence_timeout_s = max(0.2, silence_timeout_ms / 1000.0)
         self.speech_rms_threshold = speech_rms_threshold
         self.response_warn_s = response_warn_s
@@ -221,6 +235,7 @@ class TranscriptAndAudioTracker:
         self.output_audio_bytes = 0
         self.output_audio_chunks_in_turn = 0
         self.current_state: SessionState = SessionState.CONNECTING
+        self.current_audio_level: float = 0.0
 
         self._reported_input_active = False
         self._reported_input_signal = False
@@ -235,6 +250,7 @@ class TranscriptAndAudioTracker:
         self._processing_started_at: float | None = None
         self.last_output_audio_at: float | None = None
         self.last_turn_ended_at: float | None = None
+        self._last_audio_level_emit_at: float = -1.0
         self._seen_frame_types: set[str] = set()
 
     def clock_now(self) -> float:
@@ -243,6 +259,27 @@ class TranscriptAndAudioTracker:
     @property
     def is_bot_speaking(self) -> bool:
         return self.current_state is SessionState.RESPONDING
+
+    async def emit_audio_level(self, level: float, *, force: bool = False) -> None:
+        """Emit throttled normalized output waveform level (0.0-1.0) for mouth sync."""
+        clamped = 0.0 if level <= 0.01 else round(min(1.0, max(0.0, float(level))), 3)
+        now = self._clock()
+        if not force:
+            if clamped == 0.0 and self.current_audio_level == 0.0:
+                return
+            is_boundary = (clamped == 0.0) != (self.current_audio_level == 0.0)
+            if (
+                not is_boundary
+                and self._last_audio_level_emit_at >= 0.0
+                and (now - self._last_audio_level_emit_at) < self.audio_level_interval_s
+            ):
+                return
+        elif clamped == self.current_audio_level and self._last_audio_level_emit_at >= 0.0:
+            return
+        self.current_audio_level = clamped
+        self._last_audio_level_emit_at = now
+        if self.on_audio_level is not None:
+            await self.on_audio_level(clamped)
 
     async def set_state(self, state: SessionState, message: str = "") -> None:
         """Emit a status transition only when the state actually changes."""
@@ -254,6 +291,8 @@ class TranscriptAndAudioTracker:
             self._reported_no_response = False
         else:
             self._processing_started_at = None
+        if state is not SessionState.RESPONDING and self.current_audio_level > 0.0:
+            await self.emit_audio_level(0.0, force=True)
         if self.on_status is not None:
             await self.on_status(state, message)
 
@@ -333,6 +372,7 @@ class TranscriptAndAudioTracker:
         self.last_output_audio_at = self._clock()
 
         await self.set_state(SessionState.RESPONDING, "Model speaking...")
+        await self.emit_audio_level(pcm16_to_normalized_level(pcm_bytes))
 
         if not self._reported_output_active:
             self._reported_output_active = True
@@ -358,12 +398,22 @@ class TranscriptAndAudioTracker:
         self._last_emitted_assistant_key = norm
         self._recent_assistant_keys.append((norm, self._clock()))
 
-    async def record_response_started(self) -> None:
+    async def record_response_started(self, *, is_speaking: bool = False) -> None:
         # Keep _recent_assistant_keys intact so a second BotStartedSpeakingFrame
         # cannot wipe dedup state before on_assistant_turn_stopped arrives.
         self._last_assistant_chunk = ""
-        if self.current_state not in {SessionState.RESPONDING, SessionState.PAUSED}:
-            await self.set_state(SessionState.PROCESSING, "Model preparing response...")
+        if self.current_state is SessionState.PAUSED:
+            return
+        if is_speaking:
+            await self.set_state(SessionState.RESPONDING, "Model speaking...")
+            return
+        recently_spoke = (
+            self.last_output_audio_at is not None
+            and (self._clock() - self.last_output_audio_at) < 0.35
+        )
+        if self.current_state is SessionState.RESPONDING or recently_spoke:
+            return
+        await self.set_state(SessionState.PROCESSING, "Model preparing response...")
 
     async def record_user_transcript(self, text: str) -> None:
         cleaned = clean_whisper_transcript(text)
@@ -374,7 +424,11 @@ class TranscriptAndAudioTracker:
             await self.on_transcript(
                 TranscriptTurn(session_id=self.session_id, role="user", text=cleaned)
             )
-        if self.current_state in {SessionState.LISTENING, SessionState.HEARING}:
+        recently_spoke = (
+            self.last_output_audio_at is not None
+            and (self._clock() - self.last_output_audio_at) < 0.35
+        )
+        if self.current_state in {SessionState.LISTENING, SessionState.HEARING} and not recently_spoke:
             await self.set_state(SessionState.PROCESSING, "Transcript received — waiting for reply...")
 
     async def record_assistant_text(self, text: str) -> None:
@@ -412,9 +466,7 @@ class TranscriptAndAudioTracker:
         audio_in_turn = self.output_audio_chunks_in_turn
         self._assistant_buffer = ""
         self._last_assistant_chunk = ""
-        self.output_audio_chunks_in_turn = 0
         self._last_speech_at = None
-        self.last_turn_ended_at = self._clock()
 
         if text:
             norm = _normalize_transcript_key(text)
@@ -429,11 +481,18 @@ class TranscriptAndAudioTracker:
             await self._emit_notice(
                 f"Model sent text with 0 audio chunks in this turn — check {self.provider_label} audio/TTS configuration."
             )
-        if return_to_listening and self.current_state in {
-            SessionState.RESPONDING,
-            SessionState.PROCESSING,
-        }:
-            await self.set_state(SessionState.LISTENING, "Listening...")
+        if return_to_listening:
+            self.output_audio_chunks_in_turn = 0
+            self.last_turn_ended_at = self._clock()
+            await self.emit_audio_level(0.0, force=True)
+            if self.current_state in {
+                SessionState.RESPONDING,
+                SessionState.PROCESSING,
+            }:
+                await self.set_state(SessionState.LISTENING, "Listening...")
+        elif audio_in_turn == 0:
+            self.output_audio_chunks_in_turn = 0
+            self.last_turn_ended_at = self._clock()
 
     async def record_observed_frame(self, frame_name: str) -> None:
         """Log each unique frame class name emitted after the LLM once when debug_frames=True."""

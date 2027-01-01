@@ -688,6 +688,7 @@ export function TabletScreen({
               state={state}
               scene={scene}
               size={mascotSize}
+              audioLevel={live.audio_level}
               colorTheme={colorTheme}
               interactive
               ariaLabel={
@@ -1520,7 +1521,7 @@ export function TabletScreen({
             : 'pointer-events-none translate-y-6 opacity-0'
         }`}
       >
-        {careTier === 'coach' && scene !== 'brain_game' && onSimulateState && (
+        {(careTier === 'coach' || careTier === 'caretaker') && scene !== 'brain_game' && onSimulateState && (
           <button
             type="button"
             onClick={() =>

@@ -82,14 +82,10 @@ function readLocalAccount(): AccountProfile | null {
     const raw = window.localStorage.getItem(ACCOUNT_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<AccountProfile>;
-    const tier =
-      parsed.care_tier === 'coach' || parsed.care_tier === 'helper' || parsed.care_tier === 'caretaker'
-        ? parsed.care_tier
-        : 'caretaker';
     return {
       display_name: typeof parsed.display_name === 'string' ? parsed.display_name : '',
       primary_goal: typeof parsed.primary_goal === 'string' ? parsed.primary_goal : '',
-      care_tier: tier,
+      care_tier: 'caretaker',
       onboarded: Boolean(parsed.onboarded),
       updated_at: parsed.updated_at,
     };
@@ -153,7 +149,8 @@ function getNavItemsForTier(tier: CareTier): NavItem[] {
   }
   return [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-    { id: 'calendar', label: 'Calendar & Check-Ins', icon: Calendar },
+    { id: 'calendar', label: 'Calendar & Checklists', icon: Calendar },
+    { id: 'brain_lab', label: 'Brain Lab', icon: Brain },
     { id: 'personalization', label: 'Personalization', icon: BookmarkCheck },
     { id: 'assessments', label: 'Assessments', icon: Activity },
     { id: 'sessions', label: 'Sessions', icon: MessageSquareText },
@@ -161,10 +158,10 @@ function getNavItemsForTier(tier: CareTier): NavItem[] {
   ];
 }
 
-const TIER_OPTIONS: Array<{ id: CareTier; label: string; hint: string }> = [
-  { id: 'coach', label: 'Coach', hint: 'Brutal accountability + Brain Lab' },
-  { id: 'helper', label: 'Helper', hint: 'Daily agenda, checklists & drills' },
-  { id: 'caretaker', label: 'Caretaker', hint: 'Full memory care & review lock' },
+const TIER_OPTIONS: Array<{ id: CareTier; label: string; hint: string; enabled: boolean }> = [
+  { id: 'coach', label: 'Coach', hint: 'Paused while focusing on Caretaker mode', enabled: false },
+  { id: 'helper', label: 'Helper', hint: 'Paused while focusing on Caretaker mode', enabled: false },
+  { id: 'caretaker', label: 'Caretaker', hint: 'Full care console + Brain Lab & checklists', enabled: true },
 ];
 
 export default function App() {
@@ -221,12 +218,9 @@ export default function App() {
           bridgeApi.getChecklists(true),
           bridgeApi.getAccount().catch(() => null),
         ]);
-      const resolvedTier = (accRes?.care_tier ?? ov.care_tier ?? ov.live.care_tier ?? 'caretaker') as CareTier;
-      if (resolvedTier === 'coach' || resolvedTier === 'helper' || resolvedTier === 'caretaker') {
-        setCareTier(resolvedTier);
-      }
+      setCareTier('caretaker');
       if (accRes) {
-        setAccount(accRes);
+        setAccount({ ...accRes, care_tier: 'caretaker' });
       }
       setLive(ov.live);
       setSessions(sessRes.sessions);
@@ -300,6 +294,7 @@ export default function App() {
                 state: payload.state,
                 message: payload.message,
                 session_id: payload.session_id,
+                audio_level: payload.state === 'responding' ? prev.audio_level : 0,
                 scene:
                   payload.state === 'idle' || payload.state === 'ended'
                     ? 'idle'
@@ -307,6 +302,11 @@ export default function App() {
                       ? 'active'
                       : prev.scene,
                 updated_at: payload.updated_at,
+              })),
+            onAudioLevel: (payload) =>
+              setLive((prev) => ({
+                ...prev,
+                audio_level: prev.state === 'responding' ? payload.audio_level : 0,
               })),
             onTranscript: (turn) =>
               setLive((prev) => {
@@ -997,6 +997,7 @@ export default function App() {
         ...prev,
         state: nextState,
         message: message ?? '',
+        audio_level: undefined,
         scene: resolvedScene,
         scene_payload: nextPayload,
         updated_at: new Date().toISOString(),
@@ -1028,6 +1029,7 @@ export default function App() {
       setLive((prev) => ({
         ...prev,
         state: 'responding',
+        audio_level: undefined,
         scene: 'active',
         recent_turns: [
           ...prev.recent_turns.slice(-17),
@@ -1113,12 +1115,17 @@ export default function App() {
                 <button
                   key={t.id}
                   type="button"
-                  onClick={() => void handleSelectTier(t.id)}
+                  disabled={!t.enabled}
+                  onClick={() => {
+                    if (t.enabled) void handleSelectTier(t.id);
+                  }}
                   title={t.hint}
                   className={`rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                     selected
                       ? 'bg-white text-teal-800 shadow-sm'
-                      : 'text-slate-600 hover:text-slate-900'
+                      : !t.enabled
+                        ? 'cursor-not-allowed text-slate-400 opacity-55'
+                        : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
                   {t.label}
@@ -1126,6 +1133,9 @@ export default function App() {
               );
             })}
           </div>
+          <p className="mt-1.5 text-[11px] text-slate-400">
+            Coach &amp; Helper tools included in Caretaker.
+          </p>
         </div>
 
         <nav className="flex gap-1 overflow-x-auto px-3 pb-3 md:flex-col md:overflow-visible md:pb-6" aria-label="Main navigation">

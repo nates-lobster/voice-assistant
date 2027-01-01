@@ -67,7 +67,7 @@ export function AccountSetupModal({
 }: AccountSetupModalProps) {
   const [displayName, setDisplayName] = useState(initialAccount.display_name || '');
   const [primaryGoal, setPrimaryGoal] = useState(initialAccount.primary_goal || '');
-  const [selectedTier, setSelectedTier] = useState<CareTier>(initialAccount.care_tier || 'coach');
+  const [selectedTier, setSelectedTier] = useState<CareTier>('caretaker');
   const [saving, setSaving] = useState(false);
 
   async function handleSubmit(e: React.FormEvent) {
@@ -148,24 +148,37 @@ export function AccountSetupModal({
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
             {PLAN_DETAILS.map((plan) => {
               const Icon = plan.icon;
+              const isPaused = plan.id !== 'caretaker';
               const active = selectedTier === plan.id;
               return (
                 <button
                   key={plan.id}
                   type="button"
-                  onClick={() => setSelectedTier(plan.id)}
+                  disabled={isPaused}
+                  onClick={() => {
+                    if (!isPaused) setSelectedTier(plan.id);
+                  }}
+                  title={isPaused ? `${plan.name} mode is paused while focusing on Caretaker` : plan.tagline}
                   className={`flex flex-col rounded-lg border p-5 text-left transition-all ${
                     active
                       ? 'border-teal-700 bg-teal-50/40 ring-1 ring-teal-700'
-                      : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/60'
+                      : isPaused
+                        ? 'cursor-not-allowed border-slate-200 bg-slate-50/70 opacity-55'
+                        : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/60'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <Icon className={`h-4 w-4 ${active ? 'text-teal-700' : 'text-slate-600'}`} />
+                      <Icon className={`h-4 w-4 ${active ? 'text-teal-700' : 'text-slate-500'}`} />
                       <span className="font-display text-base font-bold text-slate-900">{plan.name}</span>
                     </div>
-                    {active && <Check className="h-4 w-4 text-teal-700" aria-hidden="true" />}
+                    {active ? (
+                      <Check className="h-4 w-4 text-teal-700" aria-hidden="true" />
+                    ) : isPaused ? (
+                      <span className="text-[11px] font-medium tracking-wider text-slate-400 uppercase">
+                        Paused
+                      </span>
+                    ) : null}
                   </div>
                   <p className="mt-1 text-xs font-medium text-slate-600">{plan.tagline}</p>
 

@@ -244,6 +244,7 @@ export const bridgeApi = {
 export interface LiveEventHandlers {
   onSnapshot: (snapshot: LiveSnapshot) => void;
   onStatus: (payload: { state: LiveSnapshot['state']; message: string; session_id: string | null; updated_at: string }) => void;
+  onAudioLevel?: (payload: { audio_level: number; updated_at: string }) => void;
   onTranscript: (turn: TranscriptTurn) => void;
   onNotice: (payload: { message: string; updated_at: string }) => void;
   onScene?: (payload: { scene: string; scene_payload: LiveSnapshot['scene_payload']; updated_at: string }) => void;
@@ -272,6 +273,11 @@ export function subscribeLiveEvents(handlers: LiveEventHandlers): () => void {
     if (data.state === 'ended' || data.state === 'idle') {
       handlers.onDataUpdated();
     }
+  });
+  source.addEventListener('audio_level', (ev) => {
+    handlers.onAudioLevel?.(
+      JSON.parse((ev as MessageEvent).data) as { audio_level: number; updated_at: string }
+    );
   });
   source.addEventListener('transcript', (ev) => {
     handlers.onTranscript(JSON.parse((ev as MessageEvent).data) as TranscriptTurn);

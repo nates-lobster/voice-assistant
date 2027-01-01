@@ -14,6 +14,7 @@ from care_assistant.voice.observer import (
     TranscriptAndAudioTracker,
     clean_whisper_transcript,
     compute_pcm16_rms,
+    pcm16_to_normalized_level,
     wait_for_tracker_speech_end,
 )
 
@@ -346,6 +347,103 @@ class VoiceObserverTests(unittest.TestCase):
             self.assertEqual(scenes[-1][0], "active")
 
         asyncio.run(_scenario())
+
+    def test_audio_level_normalization_throttle_and_resets(self) -> None:
+        self.assertEqual(pcm16_to_normalized_level(b""), 0.0)
+        self.assertEqual(pcm16_to_normalized_level(_make_pcm16(50)), 0.0)
+        mid = pcm16_to_normalized_level(_make_pcm16(1500))
+        loud = pcm16_to_normalized_level(_make_pcm16(4500))
+        self.assertGreater(mid, 0.2)
+        self.assertGreater(loud, mid)
+        self.assertLessEqual(loud, 1.0)
+
+        async def _scenario() -> None:
+            now = 0.0
+            levels: list[float] = []
+
+            async def _on_level(val: float) -> None:
+                levels.append(val)
+
+            tracker = TranscriptAndAudioTracker(
+                "s-wave",
+                on_audio_level=_on_level,
+                audio_level_interval_s=0.04,
+                clock=lambda: now,
+            )
+            await tracker.record_output_audio(_make_pcm16(1600))
+            self.assertEqual(len(levels), 1)
+            self.assertGreater(levels[0], 0.0)
+
+            # Throttled within 0.04s window.
+            now = 0.02
+            await tracker.record_output_audio(_make_pcm16(2400))
+            self.assertEqual(len(levels), 1)
+
+            # Emits again once interval elapses.
+            now = 0.05
+            await tracker.record_output_audio(_make_pcm16(2400))
+            self.assertEqual(len(levels), 2)
+
+            # Flushing assistant turn returns to LISTENING and zeroes audio level.
+            await tracker.flush_assistant_turn()
+            self.assertEqual(levels[-1], 0.0)
+            self.assertEqual(tracker.current_audio_level, 0.0)
+
+            # Changing away from RESPONDING also forces 0.0 level.
+            now = 0.20
+            await tracker.record_output_audio(_make_pcm16(2000))
+            self.assertGreater(tracker.current_audio_level, 0.0)
+            await tracker.set_state(SessionState.PAUSED, "paused")
+            self.assertEqual(tracker.current_audio_level, 0.0)
+            self.assertEqual(levels[-1], 0.0)
+
+        asyncio.run(_scenario())
+
+    def test_no_processing_overlap_while_talking_or_draining(self) -> None:
+        async def _scenario() -> None:
+            now = 0.0
+            states: list[SessionState] = []
+
+            async def _on_status(state: SessionState, _msg: str) -> None:
+                states.append(state)
+
+            tracker = TranscriptAndAudioTracker("s-sync", on_status=_on_status, clock=lambda: now)
+            await tracker.set_state(SessionState.LISTENING)
+
+            # Spoken turn -> RESPONDING; LLMFullResponseStartFrame (is_speaking=False) must NOT revert to PROCESSING.
+            now = 1.0
+            await tracker.record_output_audio(_make_pcm16(800))
+            await tracker.record_response_started(is_speaking=False)
+            self.assertEqual(tracker.current_state, SessionState.RESPONDING)
+
+            # Partial flush before BotStoppedSpeakingFrame still blocks immediate LISTENING -> PROCESSING flap within 0.35s.
+            now = 1.1
+            await tracker.flush_assistant_turn(return_to_listening=True)
+            await tracker.record_user_transcript("Okay sure")
+            self.assertEqual(tracker.current_state, SessionState.LISTENING)
+
+            # After cooldown (>0.35s), a real BotStartedSpeakingFrame jumps cleanly to RESPONDING without PROCESSING.
+            now = 1.6
+            await tracker.record_response_started(is_speaking=True)
+            self.assertEqual(tracker.current_state, SessionState.RESPONDING)
+            self.assertNotIn(SessionState.PROCESSING, states)
+
+        asyncio.run(_scenario())
+
+    def test_web_bridge_audio_level_gates_non_responding_states(self) -> None:
+        bridge = WebBridgeState(app_name="test-app")
+        bridge.set_audio_level(0.75)
+        self.assertEqual(bridge.snapshot()["audio_level"], 0.0)
+
+        bridge.update_status(SessionState.RESPONDING, "Speaking")
+        bridge.set_audio_level(0.64)
+        self.assertEqual(bridge.snapshot()["audio_level"], 0.64)
+
+        bridge.update_status(SessionState.PROCESSING, "Thinking")
+        self.assertEqual(bridge.snapshot()["audio_level"], 0.0)
+
+        bridge.update_status(SessionState.LISTENING, "Listening")
+        self.assertEqual(bridge.snapshot()["audio_level"], 0.0)
 
 
 if __name__ == "__main__":

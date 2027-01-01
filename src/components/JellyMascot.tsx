@@ -15,6 +15,7 @@ export interface JellyMascotProps {
   state: SessionState;
   scene?: string;
   size?: number;
+  audioLevel?: number;
   colorTheme?: MascotColorTheme | MascotPalette;
   variantIndex?: number;
   interactive?: boolean;
@@ -172,6 +173,7 @@ export function JellyMascot({
   state,
   scene = 'active',
   size = 290,
+  audioLevel,
   colorTheme = 'auto',
   variantIndex,
   interactive = true,
@@ -182,10 +184,11 @@ export function JellyMascot({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stateRef = useRef<SessionState>(state);
   const sceneRef = useRef<string>(scene);
+  const audioLevelRef = useRef<number | undefined>(audioLevel);
   const colorThemeRef = useRef<MascotColorTheme | MascotPalette>(colorTheme);
   const variantOverrideRef = useRef<number | undefined>(variantIndex);
   const prevStateRef = useRef<SessionState>(state);
-  const impulseQueueRef = useRef<Array<{ angle: number; force: number; hop?: number; sideKick?: number }>>([]);
+  const impulseQueueRef = useRef<Array<{ hop?: number; sideKick?: number; squash?: number }>>([]);
   const pointerRef = useRef<{ x: number; y: number; active: boolean }>({
     x: 0,
     y: 0,
@@ -200,28 +203,29 @@ export function JellyMascot({
       if (wasSleeping && state !== 'idle' && state !== 'ended') {
         // Trigger slow organic wake-up sequence instead of a sudden jump.
         wakeStartedRef.current = true;
-        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 3.2, hop: 0.14 });
+        impulseQueueRef.current.push({ hop: 0.14 });
       } else if (state === 'hearing') {
-        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 5.8, hop: 0.34 });
+        impulseQueueRef.current.push({ hop: 0.32 });
       } else if (state === 'connecting') {
         wakeStartedRef.current = true;
-        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 3.4, hop: 0.18 });
+        impulseQueueRef.current.push({ hop: 0.18 });
       } else if (state === 'processing') {
-        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 4.0, hop: 0.2 });
+        impulseQueueRef.current.push({ hop: 0.18 });
       } else if (state === 'responding') {
-        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 4.6, hop: 0.22 });
+        impulseQueueRef.current.push({ hop: 0.22 });
       } else if (state === 'paused' || state === 'idle') {
-        impulseQueueRef.current.push({ angle: Math.PI / 2, force: -4.2, hop: 0 });
+        impulseQueueRef.current.push({ hop: 0, squash: 0.08 });
       } else {
-        impulseQueueRef.current.push({ angle: -Math.PI / 2, force: 3.5, hop: 0.14 });
+        impulseQueueRef.current.push({ hop: 0.12 });
       }
       prevStateRef.current = state;
     }
     stateRef.current = state;
     sceneRef.current = scene;
+    audioLevelRef.current = audioLevel;
     colorThemeRef.current = colorTheme;
     variantOverrideRef.current = variantIndex;
-  }, [state, scene, colorTheme, variantIndex]);
+  }, [state, scene, audioLevel, colorTheme, variantIndex]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -237,9 +241,7 @@ export function JellyMascot({
     canvas.width = Math.round(size * dpr);
     canvas.height = Math.round(size * dpr);
 
-    const N = 28;
-    const disp = new Float32Array(N);
-    const vel = new Float32Array(N);
+    const N = 36;
 
     const initPal = resolveMascotPalette(stateRef.current, colorThemeRef.current);
     let curLight: [number, number, number] = [...initPal.bodyLight];
@@ -290,6 +292,7 @@ export function JellyMascot({
     let elapsed = 0;
     let wakeProgress = stateRef.current === 'idle' ? 0 : 1;
     let wakeRipple = 0;
+    let smoothedAudio = 0;
 
     const baseR = size * 0.34;
     const cx0 = size / 2;
@@ -342,34 +345,51 @@ export function JellyMascot({
       curDeep = lerpRgb(curDeep, targetPal.bodyDeep, colorSpeed);
       curGlow = lerpRgb(curGlow, targetPal.glow, colorSpeed);
 
+      // Track real-time speech waveform envelope when responding.
+      const rawAudio = audioLevelRef.current;
+      let effectiveAudio: number | undefined;
+      if (activeState !== 'responding') {
+        smoothedAudio = 0;
+        effectiveAudio = 0;
+      } else if (typeof rawAudio === 'number') {
+        const clampedAudio = Math.max(0, Math.min(1, rawAudio));
+        const rate = clampedAudio > smoothedAudio ? 28.0 : 15.0;
+        smoothedAudio = reducedMotion
+          ? clampedAudio
+          : lerp(smoothedAudio, clampedAudio, Math.min(1, dt * rate));
+        if (smoothedAudio < 0.012) smoothedAudio = 0;
+        effectiveAudio = smoothedAudio;
+      } else {
+        smoothedAudio = 0;
+        effectiveAudio = undefined;
+      }
+
       // Sample continuous target pose and ease smoothly (zero cuts between any two states).
       const targetPose = sampleStatePose(
         activeState,
         activeVariant,
         elapsed,
         reducedMotion,
-        wakeProgress
+        wakeProgress,
+        effectiveAudio
       );
       easePoseToward(pose, targetPose, dt, reducedMotion);
+      if (activeState !== 'processing') {
+        pose.thinkDotsAlpha = 0;
+      }
 
-      // Apply queued hop/poke/state impulses smoothly.
+      // Apply queued cohesive whole-body hop/squash impulses.
       while (impulseQueueRef.current.length > 0) {
         const imp = impulseQueueRef.current.shift()!;
         if (!reducedMotion && imp.hop && imp.hop > 0) {
-          liftVy = Math.max(liftVy, size * 0.88 * imp.hop);
-          impactSquash -= 0.08 * imp.hop;
+          liftVy = Math.max(liftVy, size * 0.84 * imp.hop);
+          impactSquash -= 0.07 * imp.hop;
+        }
+        if (!reducedMotion && imp.squash) {
+          impactVel += imp.squash * 6.0;
         }
         if (!reducedMotion && imp.sideKick) {
-          swayVx += size * imp.sideKick * 1.1;
-        }
-        for (let i = 0; i < N; i++) {
-          const theta = (i / N) * Math.PI * 2;
-          const diff = Math.cos(theta - imp.angle);
-          if (diff > -0.2) {
-            vel[i] += diff * imp.force * 1.1;
-          } else {
-            vel[i] -= Math.abs(diff) * imp.force * 0.35;
-          }
+          swayVx += size * imp.sideKick * 0.9;
         }
       }
 
@@ -395,7 +415,7 @@ export function JellyMascot({
         }
       }
 
-      // Gravity integration + softly damped elastic floor landing.
+      // Gravity integration + softly damped whole-body elastic landing.
       if (!reducedMotion) {
         liftVy -= gravity * dt;
         liftY += liftVy * dt;
@@ -403,48 +423,26 @@ export function JellyMascot({
           const impactSpeed = Math.abs(liftVy);
           liftY = 0;
           if (impactSpeed > size * 0.34) {
-            const strength = Math.min(0.8, impactSpeed / (size * 1.7));
-            impactVel += strength * 4.2;
-            for (let i = 0; i < N; i++) {
-              const theta = (i / N) * Math.PI * 2;
-              const sideFactor = Math.abs(Math.cos(theta));
-              const bottomFactor = Math.max(0, Math.sin(theta));
-              vel[i] += (sideFactor * 14 - bottomFactor * 10) * strength;
-            }
-            liftVy = impactSpeed * 0.18;
+            const strength = Math.min(0.65, impactSpeed / (size * 1.9));
+            impactVel += strength * 3.8;
+            liftVy = impactSpeed * 0.16;
           } else {
             liftVy = 0;
           }
         }
-        const sqForce = -105 * impactSquash - 14.5 * impactVel;
+        const sqForce = -115 * impactSquash - 16.0 * impactVel;
         impactVel += sqForce * dt;
-        impactSquash = Math.max(-0.16, Math.min(0.2, impactSquash + impactVel * dt));
+        impactSquash = Math.max(-0.14, Math.min(0.16, impactSquash + impactVel * dt));
 
         // Soft horizontal momentum spring when looking around.
         const swayTarget = gazeX * size * 0.022;
         swayVx += (-65 * (swayX - swayTarget) - 12.5 * swayVx) * dt;
         swayX += swayVx * dt;
-
-        // Smooth radial jelly spring-mass ring wobble.
-        const k = 92;
-        const damp = 9.8;
-        const neighborK = 48;
-        for (let i = 0; i < N; i++) {
-          const theta = (i / N) * Math.PI * 2;
-          const wave =
-            Math.sin(elapsed * pose.wobbleFreq + theta * 2) * (size * pose.wobbleAmp * 0.8) +
-            Math.cos(elapsed * (pose.wobbleFreq * 0.68) - theta * 3) * (size * pose.wobbleAmp * 0.45);
-          const prev = disp[(i - 1 + N) % N];
-          const next = disp[(i + 1) % N];
-          vel[i] += (-k * (disp[i] - wave) + neighborK * (prev + next - 2 * disp[i]) - damp * vel[i]) * dt;
-        }
-        for (let i = 0; i < N; i++) disp[i] += vel[i] * dt;
       } else {
         liftY = 0;
         liftVy = 0;
         impactSquash = 0;
         swayX = 0;
-        disp.fill(0);
       }
 
       // Dynamic wide look-around gaze range!
@@ -606,22 +604,21 @@ export function JellyMascot({
       );
       ctx.fill();
 
-      // Build gravity-sagged spring-mass contour points with horizontal lean.
+      // Build solid cohesive body contour (moves & bounces as a unified body with zero edge ripples).
       const pts: Array<{ x: number; y: number }> = [];
       for (let i = 0; i < N; i++) {
         const theta = (i / N) * Math.PI * 2;
         const sinT = Math.sin(theta);
         const cosT = Math.cos(theta);
-        const r = baseR + disp[i];
         const lowerSag = sinT > 0 ? sinT * groundedFlat : 0;
-        const upperLean = sinT < 0 ? -sinT * (pose.leanX + gazeX * 0.045) * baseR * 0.9 : 0;
+        const upperLean = sinT < 0 ? -sinT * (pose.leanX + gazeX * 0.035) * baseR * 0.65 : 0;
 
-        const x = cx + cosT * r * effSx * (1 + lowerSag * 0.18) + upperLean;
-        let y = cy + sinT * r * effSy;
+        const x = cx + cosT * baseR * effSx * (1 + lowerSag * 0.14) + upperLean;
+        let y = cy + sinT * baseR * effSy;
 
         if (sinT > 0 && groundedFlat > 0.01) {
           const cf = floorY - liftY;
-          y = lerp(y, Math.min(y, cf), Math.pow(sinT, 1.45) * groundedFlat * 0.88);
+          y = lerp(y, Math.min(y, cf), Math.pow(sinT, 1.55) * groundedFlat * 0.86);
           if (y > cf) y = cf;
         }
         pts.push({ x, y });
@@ -773,8 +770,8 @@ export function JellyMascot({
         ctx.restore();
       }
 
-      // High-contrast bouncing thought bubbles clearly signal active thinking.
-      if (pose.thinkDotsAlpha > 0.03 && !reducedMotion) {
+      // High-contrast bouncing thought bubbles clearly signal active thinking (only while processing).
+      if (activeState === 'processing' && pose.thinkDotsAlpha > 0.03 && !reducedMotion) {
         const dotBaseX = cx + baseR * 0.56;
         const dotBaseY = cy - baseR * 0.78;
         for (let i = 0; i < 3; i++) {
@@ -832,11 +829,11 @@ export function JellyMascot({
     pointerRef.current = { x: 0, y: 0, active: false };
   };
 
-  const triggerTap = (dx = 0, dy = -1) => {
+  const triggerTap = (dx = 0) => {
     impulseQueueRef.current.push({
-      angle: Math.atan2(dy, dx),
-      force: -12,
-      hop: stateRef.current === 'idle' ? 0.65 : 0.45,
+      hop: stateRef.current === 'idle' ? 0.62 : 0.42,
+      squash: 0.18,
+      sideKick: Math.max(-0.25, Math.min(0.25, -dx / Math.max(40, size))) * 0.35,
     });
     if (onTap) onTap();
   };
@@ -844,8 +841,7 @@ export function JellyMascot({
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const dx = e.clientX - (rect.left + rect.width / 2);
-    const dy = e.clientY - (rect.top + rect.height / 2);
-    triggerTap(dx, dy);
+    triggerTap(dx);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {

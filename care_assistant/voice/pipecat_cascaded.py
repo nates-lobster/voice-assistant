@@ -29,6 +29,7 @@ from typing import Any
 from care_assistant.core.config import Settings
 from care_assistant.core.events import SessionState
 from care_assistant.voice.observer import (
+    AudioLevelCallback,
     HalfDuplexAudioGate,
     NoticeCallback,
     StatusCallback,
@@ -93,6 +94,7 @@ class PipecatCascadedAdapter:
         on_transcript: TranscriptCallback | None = None,
         on_notice: NoticeCallback | None = None,
         on_status: StatusCallback | None = None,
+        on_audio_level: AudioLevelCallback | None = None,
         debug_frames: bool = False,
         piper_registry: PiperVoiceRegistry | None = None,
         filler_bank: FillerAudioBank | None = None,
@@ -101,6 +103,7 @@ class PipecatCascadedAdapter:
         self.on_transcript = on_transcript
         self.on_notice = on_notice
         self.on_status = on_status
+        self.on_audio_level = on_audio_level
         self.debug_frames = debug_frames
         self._piper_registry = piper_registry or get_default_piper_registry()
         self._filler_bank: FillerAudioBank | None = filler_bank
@@ -142,11 +145,18 @@ class PipecatCascadedAdapter:
                 return
             await self.on_status(state, message)
 
+        async def _guarded_audio_level(level: float) -> None:
+            if self.on_audio_level is None:
+                return
+            suppressed = self._paused or self._stopping
+            await self.on_audio_level(0.0 if suppressed else level)
+
         self._tracker = TranscriptAndAudioTracker(
             session_id,
             on_transcript=self.on_transcript,
             on_notice=self.on_notice,
             on_status=_guarded_status if self.on_status is not None else None,
+            on_audio_level=_guarded_audio_level if self.on_audio_level is not None else None,
             silence_timeout_ms=self.settings.silence_timeout_ms,
             debug_frames=self.debug_frames,
             provider_label=f"{self.settings.cascade_llm_provider} segmented pipeline",
@@ -357,10 +367,13 @@ class PipecatCascadedAdapter:
     async def set_paused(self, paused: bool) -> None:
         """Gate incoming microphone audio frames without tearing down the session."""
         self._paused = paused
-        if self._tracker is not None and not paused:
-            await self._tracker.set_state(
-                SessionState.LISTENING, "Audio resumed — listening."
-            )
+        if self._tracker is not None:
+            if paused:
+                await self._tracker.emit_audio_level(0.0, force=True)
+            else:
+                await self._tracker.set_state(
+                    SessionState.LISTENING, "Audio resumed — listening."
+                )
         logger.info("Cascaded voice session %s paused=%s", self._session_id, paused)
 
     def set_assessment_hold(self, enabled: bool) -> None:
@@ -740,11 +753,16 @@ def _import_cascaded_pipecat() -> dict[str, Any]:
         ),
         "EndFrameTypes": _optional_frame_types(frames_mod, ("EndFrame",)),
         "CancelFrameTypes": _optional_frame_types(frames_mod, ("CancelFrame",)),
+        "BotSpeakingFrameTypes": _optional_frame_types(
+            frames_mod, ("BotStartedSpeakingFrame",)
+        ),
         "ResponseStartFrameTypes": _optional_frame_types(
             frames_mod, ("LLMFullResponseStartFrame", "BotStartedSpeakingFrame")
         ),
-        "TurnEndFrameTypes": _optional_frame_types(
-            frames_mod, ("LLMFullResponseEndFrame", "BotStoppedSpeakingFrame")
+        "TurnEndFrameTypes": (
+            _optional_frame_types(frames_mod, ("BotStoppedSpeakingFrame",))
+            or _optional_frame_types(frames_mod, ("TTSStoppedFrame",))
+            or _optional_frame_types(frames_mod, ("LLMFullResponseEndFrame",))
         ),
         "ToolCallStartFrameTypes": _optional_frame_types(
             frames_mod, ("FunctionCallsStartedFrame", "FunctionCallInProgressFrame")
