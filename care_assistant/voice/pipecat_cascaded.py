@@ -187,13 +187,6 @@ class PipecatCascadedAdapter:
             audio_gate=half_duplex_gate,
             sample_rate=self.settings.audio_input_sample_rate,
         )
-        output_observer = _build_output_observer(
-            mods,
-            tracker=self._tracker,
-            audio_gate=half_duplex_gate,
-            is_timed_sequence_active=lambda: self._timed_sequence_active,
-        )
-
         transport = mods["LocalAudioTransport"](
             mods["LocalAudioTransportParams"](
                 audio_in_enabled=True,
@@ -259,6 +252,17 @@ class PipecatCascadedAdapter:
             whole_turn_buffer = _build_whole_turn_text_buffer(mods, tracker=self._tracker)
         if whole_turn_buffer is None:
             speech_text_sanitizer = _build_speech_text_sanitizer(mods, tracker=self._tracker)
+
+        # The upstream text processors above already feed the tracker from the raw LLM
+        # token stream; TTS re-emits the same sentences as TTSTextFrame downstream, so
+        # only let the output observer record text when no processor did it.
+        output_observer = _build_output_observer(
+            mods,
+            tracker=self._tracker,
+            audio_gate=half_duplex_gate,
+            is_timed_sequence_active=lambda: self._timed_sequence_active,
+            record_text_frames=(whole_turn_buffer is None and speech_text_sanitizer is None),
+        )
 
         filler_processor: Any | None = None
         if (
@@ -985,7 +989,7 @@ def _build_whole_turn_text_buffer(
                 if isinstance(chunk_text, str):
                     self._chunks.append(chunk_text)
                     if tracker is not None:
-                        await tracker.record_assistant_text(chunk_text)
+                        await tracker.record_assistant_text(chunk_text, insert_spaces=False)
                     return
 
             await self.push_frame(frame, direction)
@@ -1039,20 +1043,19 @@ def _build_speech_text_sanitizer(
                 return
             if isinstance(frame, llm_text_types):
                 raw_text = getattr(frame, "text", None)
-                if isinstance(raw_text, str):
+                if isinstance(raw_text, str) and raw_text:
                     cleaned = normalize_for_speech(raw_text, preserve_boundaries=True)
+                    if not cleaned:
+                        # Chunk was only emoji/markdown/whitespace: never speak it.
+                        return
                     if cleaned != raw_text:
-                        if not cleaned:
-                            return
                         try:
                             frame.text = cleaned
                         except Exception:
                             if text_cls is not None:
                                 frame = text_cls(cleaned)
                     if tracker is not None:
-                        text_to_record = getattr(frame, "text", "") or ""
-                        if text_to_record:
-                            await tracker.record_assistant_text(text_to_record)
+                        await tracker.record_assistant_text(cleaned, insert_spaces=False)
                     await self.push_frame(frame, direction)
                     return
             await self.push_frame(frame, direction)

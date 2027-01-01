@@ -95,6 +95,39 @@ class Phase5AWebDisplayTests(unittest.TestCase):
 
         asyncio.run(_scenario())
 
+    def test_web_display_merges_streaming_turns_and_clears_on_new_session(self) -> None:
+        async def _scenario() -> None:
+            display = WebDisplayAdapter(host="127.0.0.1", port=0, app_name="test-care")
+            await display.show_status(SessionState.LISTENING, "Listening...")
+            await display.show_transcript(
+                TranscriptTurn(session_id="s1", role="assistant", text="Hello", metadata={"streaming": True})
+            )
+            await display.show_transcript(
+                TranscriptTurn(session_id="s1", role="assistant", text="Hello there", metadata={"streaming": True})
+            )
+            await display.show_transcript(
+                TranscriptTurn(session_id="s1", role="assistant", text="Hello there")
+            )
+            turns = display.snapshot()["recent_turns"]
+            self.assertEqual(len(turns), 1)
+            self.assertEqual(turns[0]["text"], "Hello there")
+            self.assertFalse(turns[0]["streaming"])
+
+            # New session id starts a new dialog.
+            await display.show_transcript(
+                TranscriptTurn(session_id="s2", role="user", text="Good morning")
+            )
+            turns = display.snapshot()["recent_turns"]
+            self.assertEqual(len(turns), 1)
+            self.assertEqual(turns[0]["session_id"], "s2")
+
+            # Waking from idle/ended also clears the dialog.
+            await display.show_status(SessionState.ENDED, "Ended")
+            await display.show_status(SessionState.CONNECTING, "Waking")
+            self.assertEqual(display.snapshot()["recent_turns"], [])
+
+        asyncio.run(_scenario())
+
     def test_composite_display_isolates_child_errors(self) -> None:
         async def _scenario() -> None:
             class _BrokenDisplay:

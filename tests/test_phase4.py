@@ -286,10 +286,10 @@ class Phase4And4ATests(unittest.TestCase):
 
     def test_tracker_deduplicates_assistant_chunks_and_final_hook_and_allows_repeated_user_reply(self) -> None:
         async def _scenario() -> None:
-            turns: list[tuple[str, str]] = []
+            turns: list[tuple[str, str, bool]] = []
 
             async def _on_transcript(turn) -> None:  # type: ignore[no-untyped-def]
-                turns.append((turn.role, turn.text))
+                turns.append((turn.role, turn.text, bool(turn.metadata.get("streaming"))))
 
             tracker = TranscriptAndAudioTracker("s-dedup", on_transcript=_on_transcript)
             await tracker.record_user_transcript("Yes")
@@ -301,6 +301,15 @@ class Phase4And4ATests(unittest.TestCase):
             await tracker.record_assistant_text("I hear that you ")
             await tracker.record_assistant_text("I hear that you ")
             await tracker.record_assistant_text("would like to add pizza.")
+            # Streaming deltas are visible immediately; the duplicate never doubled the buffer.
+            streamed = [t for t in turns if t[2]]
+            self.assertEqual(
+                streamed,
+                [
+                    ("assistant", "I hear that you", True),
+                    ("assistant", "I hear that you would like to add pizza.", True),
+                ],
+            )
             await tracker.flush_assistant_turn()
             # Secondary aggregator turn-stopped hook carrying same text is ignored.
             await tracker.record_assistant_turn_final("I hear that you would like to add pizza.")
@@ -308,8 +317,9 @@ class Phase4And4ATests(unittest.TestCase):
             # In the next turn, saying "Yes" again IS recorded.
             await tracker.record_user_transcript("Yes")
 
+            finalized = [(role, text) for role, text, streaming in turns if not streaming]
             self.assertEqual(
-                turns,
+                finalized,
                 [
                     ("user", "Yes"),
                     ("assistant", "I hear that you would like to add pizza."),

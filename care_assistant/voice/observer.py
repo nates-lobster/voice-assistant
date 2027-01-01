@@ -44,16 +44,79 @@ def pcm16_to_normalized_level(pcm_bytes: bytes) -> float:
     return min(1.0, max(0.0, normalized**0.62))
 
 
-def _join_text_delta(buffer: str, chunk: str) -> str:
+# Scripts written without inter-word spaces (CJK, kana, Hangul, Thai, Lao, Khmer, Myanmar).
+_UNSPACED_SCRIPT_RANGES: tuple[tuple[int, int], ...] = (
+    (0x0E00, 0x0E7F),  # Thai
+    (0x0E80, 0x0EFF),  # Lao
+    (0x1000, 0x109F),  # Myanmar
+    (0x1780, 0x17FF),  # Khmer
+    (0x2E80, 0x2FFF),  # CJK radicals & Kangxi
+    (0x3040, 0x30FF),  # Hiragana & Katakana
+    (0x3400, 0x4DBF),  # CJK Unified Ideographs Extension A
+    (0x4E00, 0x9FFF),  # CJK Unified Ideographs
+    (0xAC00, 0xD7AF),  # Hangul syllables
+    (0xF900, 0xFAFF),  # CJK Compatibility Ideographs
+)
+
+# Chunks starting with these attach to the previous word with no space in between.
+_NO_SPACE_BEFORE_CHARS = frozenset(".,;:!?…)]}%’”'")
+# Chunks ending with these expect the next chunk to continue the same word/phrase.
+_NO_SPACE_AFTER_CHARS = frozenset("([{')")
+
+
+def _is_unspaced_script_char(char: str) -> bool:
+    code = ord(char)
+    return any(start <= code <= end for start, end in _UNSPACED_SCRIPT_RANGES)
+
+
+def _is_word_char(char: str) -> bool:
+    """True for letters/digits of scripts that separate words with spaces."""
+    if not char or not char.isalnum():
+        return False
+    return not _is_unspaced_script_char(char)
+
+
+def _join_text_delta(buffer: str, chunk: str, *, insert_spaces: bool = True) -> str:
+    """Append a streaming transcript chunk, restoring spaces at word seams.
+
+    Gemini Live (and a few other streaming providers) emit word-sized chunks that
+    sometimes omit the leading space (``"I’m"``, ``"a"``, ``"calm"``). Joining those
+    verbatim produces ``"I’macalm"`` — the classic "agent responds without spaces"
+    symptom. Chunks that already carry their own boundary whitespace, punctuation,
+    contractions, decimals, or unspaced-script characters (CJK/Thai) are joined
+    verbatim so token-level LLM streams keep their exact spacing.
+    """
     if not buffer:
         return chunk.lstrip()
     if not chunk:
         return buffer
-    if buffer.endswith((" ", "\n")) or chunk.startswith(
-        (" ", "\n", ".", ",", "!", "?", ";", ":", "'")
-    ):
+    # Cumulative snapshot from providers that resend the whole turn so far.
+    if len(chunk) > len(buffer) and chunk.startswith(buffer):
+        return chunk
+
+    last = buffer[-1]
+    first = chunk[0]
+
+    if last.isspace() or first.isspace():
         return buffer + chunk
-    return buffer + chunk
+    if not insert_spaces:
+        return buffer + chunk
+
+    # Punctuation that binds to the preceding word ("chat," + "share" -> "chat, share").
+    if first in _NO_SPACE_BEFORE_CHARS or last in _NO_SPACE_AFTER_CHARS:
+        return buffer + chunk
+    # Decimals stay glued: "3." + "5" -> "3.5".
+    if last == "." and first.isdigit() and len(buffer) >= 2 and buffer[-2].isdigit():
+        return buffer + chunk
+    # Hyphenated compounds stay glued: "well-" + "known" -> "well-known".
+    if last in "-–—/" and _is_word_char(first):
+        return buffer + chunk
+    # Scripts written without spaces between words (CJK, Thai, ...).
+    if _is_unspaced_script_char(last) and _is_unspaced_script_char(first):
+        return buffer + chunk
+    # Every other seam needs a separating space (word+word, punctuation+word,
+    # word+opening quote/bracket, CJK<->Latin, ...).
+    return buffer + " " + chunk
 
 
 _WHISPER_TRAILING_GHOST_RE = re.compile(
@@ -243,6 +306,7 @@ class TranscriptAndAudioTracker:
         self._reported_no_response = False
         self._assistant_buffer = ""
         self._last_assistant_chunk = ""
+        self._last_assistant_chunk_at = 0.0
         self._last_emitted_assistant_key = ""
         self._recent_assistant_keys: deque[tuple[str, float]] = deque(maxlen=16)
         self._last_user_text = ""
@@ -402,6 +466,7 @@ class TranscriptAndAudioTracker:
         # Keep _recent_assistant_keys intact so a second BotStartedSpeakingFrame
         # cannot wipe dedup state before on_assistant_turn_stopped arrives.
         self._last_assistant_chunk = ""
+        self._last_assistant_chunk_at = 0.0
         if self.current_state is SessionState.PAUSED:
             return
         if is_speaking:
@@ -431,14 +496,32 @@ class TranscriptAndAudioTracker:
         if self.current_state in {SessionState.LISTENING, SessionState.HEARING} and not recently_spoke:
             await self.set_state(SessionState.PROCESSING, "Transcript received — waiting for reply...")
 
-    async def record_assistant_text(self, text: str) -> None:
+    async def record_assistant_text(self, text: str, *, insert_spaces: bool = True) -> None:
+        """Buffer a streaming assistant transcript chunk and emit the live turn text.
+
+        ``insert_spaces`` restores word boundaries dropped by word-sized chunk
+        providers such as Gemini Live's output transcription. Token-level LLM
+        streams (which already carry their own leading spaces) pass ``False``.
+        """
         if not text:
             return
-        # Guard against duplicate consecutive chunks emitted by parallel hooks/frame types.
-        if text.strip() and text == self._last_assistant_chunk:
+        if not text.strip():
+            # Whitespace-only chunk: still matters for joining ("Hello" + " " + "world"),
+            # but there is nothing new to show on screen yet.
+            self._assistant_buffer = _join_text_delta(
+                self._assistant_buffer, text, insert_spaces=insert_spaces
+            )
+            return
+        now = time.monotonic()
+        # Guard against duplicate consecutive chunks emitted by parallel hooks/frame types
+        # (they arrive back-to-back, unlike genuinely repeated words such as "no no").
+        if text == self._last_assistant_chunk and (now - self._last_assistant_chunk_at) < 0.05:
             return
         self._last_assistant_chunk = text
-        self._assistant_buffer = _join_text_delta(self._assistant_buffer, text)
+        self._last_assistant_chunk_at = now
+        self._assistant_buffer = _join_text_delta(
+            self._assistant_buffer, text, insert_spaces=insert_spaces
+        )
         await self.set_state(SessionState.RESPONDING, "Model responding...")
         clean_stream = normalize_for_speech(self._assistant_buffer)
         if clean_stream and self.on_transcript is not None:
@@ -481,6 +564,7 @@ class TranscriptAndAudioTracker:
         audio_in_turn = self.output_audio_chunks_in_turn
         self._assistant_buffer = ""
         self._last_assistant_chunk = ""
+        self._last_assistant_chunk_at = 0.0
         self._last_speech_at = None
 
         if text:

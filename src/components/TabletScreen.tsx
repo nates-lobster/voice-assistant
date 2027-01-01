@@ -551,10 +551,10 @@ export function TabletScreen({
 
   useEffect(() => {
     if (isIdle) return;
-    transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-    if (scrollContainerRef.current) {
-      scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
-    }
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    // Pin to the bottom as new text streams in (instant, so fast deltas never lag behind).
+    container.scrollTop = container.scrollHeight;
   }, [visibleTurns.length, lastTurnText, isIdle]);
 
   const assessmentUserTurns = useMemo(() => {
@@ -736,7 +736,7 @@ export function TabletScreen({
                 : 'pointer-events-none max-h-0 translate-x-10 scale-95 overflow-hidden opacity-0 lg:w-0 lg:flex-none'
             }`}
           >
-            <div className="mx-auto flex w-full max-w-2xl flex-col gap-5 overflow-y-auto rounded-3xl border border-white/10 bg-[#0d1829]/72 p-6 text-left backdrop-blur-xl sm:p-8">
+            <div className="no-scrollbar mx-auto flex w-full max-w-2xl flex-col gap-5 overflow-y-auto rounded-3xl border border-white/10 bg-[#0d1829]/72 p-6 text-left backdrop-blur-xl sm:p-8">
               {/* Choices / Interactive Test Options */}
               {options.length > 0 && (
                 <div className="space-y-5">
@@ -1503,7 +1503,7 @@ export function TabletScreen({
               const showLabel = prevRole !== turn.role;
               return (
                 <div
-                  key={`${turn.timestamp}-${idx}`}
+                  key={`${turn.session_id}-${turn.role}-${idx}`}
                   className={`flex flex-col ${isUser ? 'items-start text-left' : 'items-end text-right'}`}
                 >
                   {showLabel && (

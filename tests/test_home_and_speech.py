@@ -17,12 +17,13 @@ from care_assistant.tools.web_lookup import (
     build_web_lookup_tools,
     format_spoken_weather_summary,
 )
-from care_assistant.voice.observer import TranscriptAndAudioTracker
+from care_assistant.voice.observer import HalfDuplexAudioGate, TranscriptAndAudioTracker
 from care_assistant.voice.pipecat_cascaded import (
     _build_filler_processor,
     _build_speech_text_sanitizer,
     _build_whole_turn_text_buffer,
 )
+from care_assistant.voice.pipecat_gemini import _build_output_observer
 from care_assistant.voice.piper_runtime import DEFAULT_PIPER_SAMPLE_RATE, FillerAudioBank
 from care_assistant.voice.speech_text import normalize_for_speech
 
@@ -58,6 +59,14 @@ class _FakeLLMTextFrame(_FakeTextFrame):
 class _FakeTTSSpeakFrame:
     def __init__(self, text: str) -> None:
         self.text = text
+
+
+class _FakeTTSTextFrame(_FakeTextFrame):
+    pass
+
+
+class _FakeTranscriptionFrame(_FakeTextFrame):
+    pass
 
 
 class _FakeLLMStart:
@@ -282,6 +291,58 @@ class HomeAndSpeechTests(unittest.TestCase):
             await sanitizer.process_frame(_FakeTTSSpeakFrame("apple"), "down")
             self.assertEqual(sanitizer.pushed[0][0].text, "Wind is 12 miles per hour")
             self.assertIsInstance(sanitizer.pushed[1][0], _FakeTTSSpeakFrame)
+
+        asyncio.run(_scenario())
+
+    def test_cascaded_text_processors_feed_streaming_transcript_without_double_recording(self) -> None:
+        async def _scenario() -> None:
+            turns: list[str] = []
+
+            async def _on_transcript(turn) -> None:  # type: ignore[no-untyped-def]
+                turns.append(turn.text)
+
+            tracker = TranscriptAndAudioTracker("s-cascade", on_transcript=_on_transcript)
+            llm_mods = {
+                "FrameProcessor": _FakeFrameProcessor,
+                "TextFrame": _FakeTextFrame,
+                "LLMTextFrameTypes": (_FakeLLMTextFrame, _FakeTextFrame),
+                "LLMResponseStartFrameTypes": (_FakeLLMStart,),
+                "LLMResponseEndFrameTypes": (_FakeLLMEnd,),
+                "EndFrameTypes": (),
+                "CancelFrameTypes": (),
+                "TTSSpeakFrame": _FakeTTSSpeakFrame,
+            }
+            sanitizer = _build_speech_text_sanitizer(llm_mods, tracker=tracker)
+            assert sanitizer is not None
+            # Token-level LLM chunks carry their own leading spaces; every chunk is recorded.
+            await sanitizer.process_frame(_FakeLLMTextFrame(" I"), "down")
+            await sanitizer.process_frame(_FakeLLMTextFrame(" am"), "down")
+            await sanitizer.process_frame(_FakeLLMTextFrame(" here"), "down")
+            self.assertEqual(turns[-1], "I am here")
+
+            # TTS re-emits the same sentence as TTSTextFrame; with record_text_frames=False
+            # the observer must not append it a second time.
+            obs_mods = {
+                "FrameProcessor": _FakeFrameProcessor,
+                "OutputAudioFrameTypes": (_FakeOutputAudio,),
+                "TranscriptionFrameTypes": (_FakeTranscriptionFrame,),
+                "AssistantTextFrameTypes": (_FakeTTSTextFrame,),
+                "BotSpeakingFrameTypes": (),
+                "LLMResponseStartFrameTypes": (),
+                "TurnEndFrameTypes": (),
+                "LLMResponseEndFrameTypes": (),
+                "ErrorFrameTypes": (),
+            }
+            observer = _build_output_observer(
+                obs_mods,
+                tracker=tracker,
+                audio_gate=HalfDuplexAudioGate(),
+                record_text_frames=False,
+            )
+            await observer.process_frame(_FakeTTSTextFrame("I am here"), "down")
+            await tracker.flush_assistant_turn()
+            self.assertEqual(turns[-1], "I am here")
+            self.assertEqual(turns.count("I am here"), 2)  # one streaming + one finalized
 
         asyncio.run(_scenario())
 
