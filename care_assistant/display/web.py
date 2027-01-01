@@ -1367,6 +1367,11 @@ class WebDisplayAdapter:
         self._server: asyncio.Server | None = None
         self._subscribers: set[asyncio.Queue[str]] = set()
         self._bound_port: int = self.port
+        self._scene_listeners: list[Callable[[str, dict[str, Any]], None]] = []
+
+    def add_scene_listener(self, callback: Callable[[str, dict[str, Any]], None]) -> None:
+        """Register a synchronous scene-change hook (used to mute the mic on media)."""
+        self._scene_listeners.append(callback)
 
     @property
     def bound_port(self) -> int:
@@ -1490,6 +1495,11 @@ class WebDisplayAdapter:
             clean = "active"
         self._scene = clean
         self._scene_payload = dict(payload or {})
+        for listener in list(self._scene_listeners):
+            try:
+                listener(clean, dict(self._scene_payload))
+            except Exception:
+                logger.debug("scene listener failed", exc_info=True)
         if self.bridge_state is not None:
             self.bridge_state.set_scene(clean, self._scene_payload)
         await self._broadcast()

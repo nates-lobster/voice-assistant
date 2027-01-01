@@ -133,6 +133,7 @@ class PipecatCascadedAdapter:
         self._paused = False
         self._timed_sequence_active = False
         self._assessment_hold = False
+        self._media_playing = False
         self._stopping = False
         self._last_error_fallback_at = float("-inf")
         self._session_id: str | None = None
@@ -161,6 +162,7 @@ class PipecatCascadedAdapter:
         self._paused = False
         self._timed_sequence_active = False
         self._assessment_hold = False
+        self._media_playing = False
         self._stopping = False
         self._sequence_baseline = None
 
@@ -175,9 +177,16 @@ class PipecatCascadedAdapter:
             suppressed = self._paused or self._stopping
             await self.on_audio_level(0.0 if suppressed else level)
 
+        async def _guarded_transcript(turn: Any) -> None:
+            await self.on_transcript(turn)  # type: ignore[misc]
+            # Keep the context from growing without bound during long runs: once it is
+            # large enough, condense the oldest turns into a short recap message.
+            if getattr(turn, "role", "") == "user":
+                await self._maybe_trim_context()
+
         self._tracker = TranscriptAndAudioTracker(
             session_id,
-            on_transcript=self.on_transcript,
+            on_transcript=_guarded_transcript if self.on_transcript is not None else None,
             on_notice=self.on_notice,
             on_status=_guarded_status if self.on_status is not None else None,
             on_audio_level=_guarded_audio_level if self.on_audio_level is not None else None,
@@ -206,7 +215,10 @@ class PipecatCascadedAdapter:
             mods["InputAudioRawFrame"],
             mods["TranscriptionFrameTypes"],
             is_paused=lambda: (
-                self._paused or self._timed_sequence_active or self._stopping
+                self._paused
+                or self._timed_sequence_active
+                or self._media_playing
+                or self._stopping
             ),
             tracker=self._tracker,
             audio_gate=half_duplex_gate,
@@ -395,6 +407,10 @@ class PipecatCascadedAdapter:
 
     async def set_paused(self, paused: bool) -> None:
         """Gate incoming microphone audio frames without tearing down the session."""
+        if not paused and self._media_playing:
+            # The user explicitly tapped Resume — that wins over the media mute.
+            self._media_playing = False
+            logger.info("Cascaded voice session %s media mute cleared by explicit resume", self._session_id)
         self._paused = paused
         if self._tracker is not None:
             if paused:
@@ -409,6 +425,108 @@ class PipecatCascadedAdapter:
         """Suppress automatic LLM turn generation until the speaker taps Continue."""
         self._assessment_hold = bool(enabled)
         logger.info("Cascaded voice session %s assessment_hold=%s", self._session_id, self._assessment_hold)
+
+    def set_media_playing(self, playing: bool) -> None:
+        """Mute the microphone while media (video/music) is playing.
+
+        Otherwise the mic hears the video, turn detection fires, and the model answers
+        the TV. Output audio keeps flowing so the assistant can still be heard.
+        """
+        playing = bool(playing)
+        if playing == self._media_playing:
+            return
+        self._media_playing = playing
+        logger.info(
+            "Cascaded voice session %s media_playing=%s (microphone %s)",
+            self._session_id,
+            playing,
+            "muted" if playing else "live",
+        )
+        if self._audio_gate is not None:
+            self._audio_gate.clear()
+        if self._tracker is not None:
+            message = (
+                "Mic muted while media plays — tap to talk when you need to."
+                if playing
+                else "Listening again."
+            )
+            try:
+                asyncio.get_running_loop().create_task(self._tracker.emit_notice(message))
+            except RuntimeError:
+                pass
+
+    def _context_messages(self) -> list[dict[str, Any]] | None:
+        context = self._context
+        if context is None:
+            return None
+        messages = getattr(context, "messages", None)
+        if not isinstance(messages, list):
+            return None
+        return messages
+
+    async def reset_conversation_context(self, note: str = "") -> None:
+        """Drop the accumulated conversation and keep only the system prompt (+ recap).
+
+        A long assessment run otherwise grows a huge verbatim transcript that the model
+        keeps re-reading; that is what produced "Failed to parse tool call arguments as
+        JSON" (a malformed tool call after a very long context).
+        """
+        messages = self._context_messages()
+        if messages is None:
+            return
+        system = next(
+            (m for m in messages if isinstance(m, dict) and m.get("role") == "system"),
+            None,
+        )
+        kept: list[dict[str, Any]] = [system] if system is not None else []
+        if note.strip():
+            kept.append({"role": "system", "content": note.strip()})
+        messages[:] = kept
+        logger.info(
+            "Cascaded voice session %s context reset (%d messages kept)",
+            self._session_id,
+            len(kept),
+        )
+
+    async def _maybe_trim_context(self, *, threshold: int = 36, keep_turns: int = 20) -> None:
+        """Condense the oldest turns once the conversation grows past ``threshold``."""
+        if self._assessment_hold or self._timed_sequence_active or self._stopping:
+            return
+        messages = self._context_messages()
+        if messages is None or len(messages) <= threshold:
+            return
+        try:
+            await self.trim_conversation_context(keep_turns=keep_turns)
+        except Exception:
+            logger.debug("context trim failed", exc_info=True)
+
+    async def trim_conversation_context(self, keep_turns: int = 12) -> int:
+        """Keep the newest ``keep_turns`` messages and replace the rest with a short recap."""
+        messages = self._context_messages()
+        if messages is None:
+            return 0
+        system = [m for m in messages if isinstance(m, dict) and m.get("role") == "system"]
+        body = [m for m in messages if isinstance(m, dict) and m.get("role") != "system"]
+        keep = max(2, int(keep_turns))
+        if len(body) <= keep:
+            return 0
+        dropped, kept = body[:-keep], body[-keep:]
+        recap_lines: list[str] = []
+        for message in dropped:
+            role = str(message.get("role", "user"))
+            content = str(message.get("content", ""))
+            recap_lines.append(f"- {role}: {' '.join(content.split())[:160]}")
+        recap = (
+            "Earlier in this session (condensed log of what happened so far; "
+            "the full wording is not repeated):\n" + "\n".join(recap_lines[-12:])
+        )
+        messages[:] = [*(system or []), {"role": "system", "content": recap}, *kept]
+        logger.info(
+            "Cascaded voice session %s context trimmed: dropped %d messages",
+            self._session_id,
+            len(dropped),
+        )
+        return len(dropped)
 
     async def _on_tracker_error(self, message: str) -> None:
         """Speak a short apology instead of leaving the speaker in silence.

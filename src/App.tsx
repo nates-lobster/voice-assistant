@@ -1094,6 +1094,7 @@ export default function App() {
   const handleTabletAction = (payload: {
     type: string;
     paused?: boolean;
+    playing?: boolean;
     id?: string;
     label?: string;
     prompt_text?: string;
@@ -1107,6 +1108,15 @@ export default function App() {
       window.setTimeout(() => handleSimulateState('listening', 'active', ''), 2200);
     } else if (payload.type === 'pause_audio') {
       handleSimulateState(payload.paused ? 'paused' : 'listening', 'active', '');
+    } else if (payload.type === 'media_playing') {
+      // Preview mode: media muting is a server concern, just mirror it in the UI.
+      setLive((prev) => ({
+        ...prev,
+        notice: payload.playing
+          ? 'Mic muted while media plays — tap to talk.'
+          : '',
+        updated_at: new Date().toISOString(),
+      }));
     } else if (payload.type === 'end_session') {
       handleSimulateState('idle', 'idle', '');
     } else if (payload.type === 'assessment_continue') {
