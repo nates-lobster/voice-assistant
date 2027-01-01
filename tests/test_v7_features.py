@@ -479,6 +479,40 @@ class OrchestratorContinueGateAndHoldProcessorTests(unittest.TestCase):
 
         asyncio.run(_scenario())
 
+
+    def test_orchestrator_assessment_next_keeps_the_hold(self) -> None:
+        async def _scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                settings = Settings(
+                    prompts_dir=Path("prompts"),
+                    assessments_dir=Path("assessments"),
+                    sqlite_db_path=Path(tmp) / "assistant.db",
+                    features=FeatureFlags(enable_memory=True, enable_triggers=True),
+                )
+                voice = _MockHoldVoiceAdapter()
+                orch = SessionOrchestrator(
+                    settings=settings,
+                    trigger=_StubTrigger(),
+                    display=NoOpDisplayAdapter(),
+                    voice=voice,  # type: ignore[arg-type]
+                )
+                await orch.handle_event(SessionEvent(event_type=SessionEventType.START_SESSION, source="test"))
+
+                # "Next" = instructions finished, the speaker starts answering. The model
+                # must stay quiet (hold stays ON) and must not be nudged.
+                await orch.handle_client_action({"type": "assessment_next"})
+                self.assertEqual(voice.held_states, [])
+                self.assertEqual(voice.released_prompts, [])
+
+                # "Done" = the speaker finished answering: release + advance.
+                await orch.handle_client_action({"type": "assessment_continue"})
+                self.assertEqual(voice.held_states, [False])
+                self.assertEqual(len(voice.released_prompts), 1)
+
+                await orch.handle_event(SessionEvent(event_type=SessionEventType.END_SESSION, source="test"))
+
+        asyncio.run(_scenario())
+
     def test_assessment_hold_gate_blocks_llm_triggers_when_held(self) -> None:
         class _FakeFrameProcessor:
             def __init__(self) -> None:

@@ -97,6 +97,15 @@ class SessionOrchestrator:
         self.assessment_protocols = dict(protocols)
         self.assessment_analyzer = analyzer
 
+    def _release_assessment_gate(self) -> None:
+        """Open the assessment advance gate after the speaker taps Done."""
+        from care_assistant.assessments.tools import release_assessment_gate
+
+        try:
+            release_assessment_gate()
+        except Exception:
+            logger.debug("Could not release the assessment gate", exc_info=True)
+
     async def handle_client_action(self, action: dict[str, Any]) -> None:
         """Translate a kiosk screen touch action into a session event or choice."""
         action_type = str(action.get("type", "")).strip().lower()
@@ -130,7 +139,20 @@ class SessionOrchestrator:
                 return
             self._pending_choice = None
             future.set_result(choice)
+        elif action_type == "assessment_next":
+            # Hard-coded "Next" button: the instructions/word list have finished and
+            # the speaker is ready to answer. The hold stays ON — the model keeps
+            # quiet while the speaker recalls — and the screen switches to the "Done"
+            # button, which is what actually advances the phase.
+            await self.display.show_notice("Go ahead — take your time, then press Done.")
         elif action_type == "assessment_continue":
+            # Hard-coded "Done" button: the speaker finished answering, so release the
+            # hold and nudge the model to advance to the next phase. The assessment
+            # advance gate is opened first — until this call the model is refused any
+            # attempt to advance on its own.
+            release_gate = getattr(self, "_release_assessment_gate", None)
+            if callable(release_gate):
+                release_gate()
             hold_fn = getattr(self.voice, "set_assessment_hold", None)
             if callable(hold_fn):
                 hold_fn(False)
@@ -140,7 +162,8 @@ class SessionOrchestrator:
                     str(
                         action.get(
                             "prompt_text",
-                            "I am finished with my answer. Please continue to the next step.",
+                            "I am finished with my answer. Call advance_assessment_phase now and "
+                            "move to the next step.",
                         )
                     )
                 )

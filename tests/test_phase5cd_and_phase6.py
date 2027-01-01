@@ -98,11 +98,99 @@ class Phase5CDAndPhase6Tests(unittest.TestCase):
                 start_res = await tools["start_assessment_run"].handler({"protocol_id": "cvlt_style_v1"})
                 self.assertTrue(start_res["started"])
                 self.assertEqual(scenes[0][0], "assessment_neutral")
+                # The tablet gets hard-coded buttons + a phase stepper, not just text.
+                first_payload = scenes[0][1]
+                self.assertEqual(
+                    first_payload["assessment_buttons"], {"next": True, "done": True}
+                )
+                self.assertEqual(first_payload["phase_index"], 0)
+                self.assertGreaterEqual(first_payload["phase_total"], 5)
+                self.assertEqual(len(first_payload["phase_steps"]), first_payload["phase_total"])
+                self.assertIn("Press Done", first_payload["instruction"])
 
                 await tools["finish_assessment_run"].handler(
                     {"run_id": start_res["run_id"], "status": "aborted"}
                 )
                 self.assertEqual(scenes[-1][0], "active")
+
+        asyncio.run(_scenario())
+
+
+    def test_model_cannot_advance_before_the_speaker_presses_done(self) -> None:
+        async def _scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                store = SQLiteMemoryStore(Path(tmp) / "assistant.db")
+                store.initialize()
+                store.start_session("s-gate", "terminal", "mock")
+                protocols = load_assessment_protocols("assessments")
+                tools = {
+                    t.name: t
+                    for t in build_assessment_tools(
+                        protocols,
+                        store,
+                        get_active_session_id=lambda: "s-gate",
+                        get_session_turns=lambda: [],
+                        set_assessment_hold=lambda _held: None,
+                    )
+                }
+                start_res = await tools["start_assessment_run"].handler({"protocol_id": "cvlt_style_v1"})
+                run_id = start_res["run_id"]
+
+                # The model tries to move on while the speaker is still on this phase.
+                early = await tools["advance_assessment_phase"].handler({"run_id": run_id})
+                self.assertFalse(early["advanced"])
+                self.assertTrue(early["waiting_for_speaker"])
+                self.assertNotIn("error", early)
+
+                # The speaker presses Done -> the gate opens and the phase advances.
+                from care_assistant.assessments.tools import release_assessment_gate
+
+                release_assessment_gate()
+                later = await tools["advance_assessment_phase"].handler({"run_id": run_id})
+                self.assertTrue(later["advanced"])
+                self.assertEqual(later["protocol"]["phase_index"], 1)
+
+                await tools["finish_assessment_run"].handler({"run_id": run_id, "status": "aborted"})
+
+        asyncio.run(_scenario())
+
+
+    def test_speaker_saying_they_are_done_also_opens_the_gate(self) -> None:
+        from care_assistant.assessments.tools import release_assessment_gate
+        from care_assistant.core.events import TranscriptTurn
+
+        async def _scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                store = SQLiteMemoryStore(Path(tmp) / "assistant.db")
+                store.initialize()
+                store.start_session("s-gate2", "terminal", "mock")
+                protocols = load_assessment_protocols("assessments")
+                turns: list[TranscriptTurn] = []
+                tools = {
+                    t.name: t
+                    for t in build_assessment_tools(
+                        protocols,
+                        store,
+                        get_active_session_id=lambda: "s-gate2",
+                        get_session_turns=lambda: list(turns),
+                        set_assessment_hold=lambda _held: None,
+                    )
+                }
+                start_res = await tools["start_assessment_run"].handler({"protocol_id": "cvlt_style_v1"})
+                run_id = start_res["run_id"]
+                # The speaker finishes the phase out loud instead of pressing Done.
+                turns.append(
+                    TranscriptTurn(
+                        session_id="s-gate2",
+                        role="user",
+                        text="Apple, banana, chair — that's all I remember.",
+                        timestamp="2027-01-01T00:00:00+00:00",
+                    )
+                )
+                result = await tools["advance_assessment_phase"].handler({"run_id": run_id})
+                self.assertTrue(result["advanced"])
+                await tools["finish_assessment_run"].handler({"run_id": run_id, "status": "aborted"})
+            release_assessment_gate()
 
         asyncio.run(_scenario())
 

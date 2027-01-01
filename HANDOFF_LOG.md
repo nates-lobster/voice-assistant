@@ -825,3 +825,28 @@
   - Live verification on the device (Groq + cascaded) still pending; `pipecat`/`uv` are not installed in this container.
 - **Recommended next step:**
   - Re-run the live Groq session that produced the `show_images` error and confirm tool turns complete; if a model still invents a name, consider the mid-stream retry or lowering `CASCADE_LLM_REASONING_EFFORT` further.
+
+---
+
+### 2027-01-01T05:20+00:00 — Arena Agent — Button-driven assessment pacing (Next/Done + stepper) and tool-failure recovery
+- **Branch:** `arena/55783518-voice-assistant`
+- **Files touched:**
+  - `care_assistant/assessments/tools.py` (`_phase_progress`, `_with_done_hint`, `_GATE`, `release_assessment_gate`, `_speaker_says_done`, refuse-to-advance in `_advance_assessment_phase`)
+  - `care_assistant/core/orchestrator.py` (`assessment_next`, `assessment_continue` opens the gate, sharpened default prompt)
+  - `care_assistant/voice/observer.py` (`on_error` hook, `report_error` + stall recovery, `LISTENING` after a stalled `PROCESSING`)
+  - `care_assistant/voice/pipecat_cascaded.py` (`_on_tracker_error` spoken apology), `care_assistant/voice/pipecat_gemini.py` (`_on_tracker_error` nudge, `_with_tool_failure_guidance`)
+  - `src/components/TabletScreen.tsx`, `src/types.ts`, `src/App.tsx` (phase stepper, hard-coded Next/Done buttons, preview fixture)
+  - `care_assistant/display/web.py` (kiosk `Next`/`Done` button + phase stepper chips)
+  - `tests/test_phase5cd_and_phase6.py`, `tests/test_v7_features.py`, `tests/test_voice_observer.py`, `tests/test_phase4e_cascaded.py`, `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - **Assessment pacing is now button-driven.** `_emit_phase_display` / `_read_phase_words_timed` payloads carry `assessment_buttons: {next: true, done: true}`, `phase_index`, `phase_total` and `phase_steps` (labels), and every instruction ends with "Press Done when you are finished." The tablet (React app + fallback kiosk HTML) renders a phase stepper and a single big hard-coded button: `Next` (locked with "Listening to instructions…" while the model is `responding`/`processing`/`connecting`), flipping to `Done` as soon as the speaker has produced a user turn in this phase. `Next` sends `assessment_next` (no model nudge, the hold stays on so the model cannot interrupt the recall); `Done` sends `assessment_continue` (releases the hold, opens the advance gate, nudges the model to advance).
+  - **The model can no longer advance early or stall waiting.** New module-level `_GATE` in `assessments/tools.py`: while a phase is held the model's `advance_assessment_phase` returns `{advanced: false, waiting_for_speaker: true, instruction: …}` instead of advancing. The gate opens only when the Done button is pressed (`orchestrator._release_assessment_gate` → `release_assessment_gate()`), when the run is cleared, or when the speaker explicitly says they are done (`_speaker_says_done` scans the phase's user turns — voice-only escape hatch so a session without a tablet can never deadlock).
+  - **Failed tool calls / stalled turns no longer produce silence.** `pipecat_gemini.py::_with_tool_failure_guidance` appends a `note` to any tool result carrying `error`, telling the model to say in one sentence what went wrong and keep going. `TranscriptAndAudioTracker` gained an `on_error` callback: `report_error` and the `response_warn_s` stall path invoke it, and a stalled `PROCESSING` turn now returns to `LISTENING` instead of hanging forever. Cascaded mode speaks a short apology through `TTSSpeakFrame` ("Sorry, that tool did not work just now. Could you say that again?") throttled to one per 20s; Gemini Live injects a user nudge ("Something went wrong on your side just now…") so the model explains and continues.
+- **Interface / `.env` / SQLite schema changes:** none. New client actions `assessment_next` (no-op besides UI state + notice) and `assessment_continue` (unchanged wire name, now also opens the assessment gate). Scene payload gains `assessment_buttons`, `phase_index`, `phase_total`, `phase_steps`. New tracker constructor arg `on_error` (default `None`).
+- **Errors / blockers / open questions:**
+  - Full suite `python3 -m unittest discover -s tests` → 144 tests OK; `python3 -m compileall -q care_assistant tests` OK; `npm run lint` + `npm run build` OK; `node --check` on the kiosk script OK. `uv`/`pytest`/`ruff` still unavailable in this container.
+  - Updated `test_status_transitions_and_no_response_warning`: a stalled turn now emits `LISTENING` before the later `RESPONDING`.
+  - Still not verifiable here: real Pipecat runtime behaviour (tool-result `note` propagation through the Gemini Live adapter, `TTSSpeakFrame` apology audibility, the advance gate on a live tablet).
+  - In `VOICE_PIPELINE_MODE=unified` the model still reads the CVLT word list itself (no hardware-timed `speak_timed_sequence`); the new gate + buttons fix pacing/advancement but not word spacing, which needs the segmented pipeline.
+- **Recommended next step:**
+  - On the device, start a CVLT run and confirm: the `Next` button stays locked while the instructions are being read, unlocks when they finish, the speaker's words appear live, `Done` advances exactly one phase, and the model never advances on its own. Then force a tool failure (e.g. a bogus tool name or a failing search) and confirm the assistant says what went wrong instead of leaving dead air.

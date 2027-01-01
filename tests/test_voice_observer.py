@@ -112,6 +112,8 @@ class VoiceObserverTests(unittest.TestCase):
                     SessionState.LISTENING,
                     SessionState.HEARING,
                     SessionState.PROCESSING,
+                    # Stall recovery: PROCESSING must not be a dead end.
+                    SessionState.LISTENING,
                     SessionState.RESPONDING,
                     SessionState.LISTENING,
                 ],
@@ -417,6 +419,51 @@ class VoiceObserverTests(unittest.TestCase):
         bridge.update_status(SessionState.ENDED, "done", session_id="sess-2")
         bridge.update_status(SessionState.CONNECTING, "waking", session_id="sess-2")
         self.assertEqual(len(bridge.snapshot()["recent_turns"]), 0)
+
+    def test_tracker_reports_errors_to_the_voice_adapter(self) -> None:
+        async def _scenario() -> None:
+            seen: list[str] = []
+            notices: list[str] = []
+
+            async def _on_error(msg: str) -> None:
+                seen.append(msg)
+
+            async def _on_notice(msg: str) -> None:
+                notices.append(msg)
+
+            async def _noop_status(state: SessionState, message: str) -> None:
+                del state, message
+
+            tracker = TranscriptAndAudioTracker(
+                "s-err",
+                on_notice=_on_notice,
+                on_error=_on_error,
+                response_warn_s=5.0,
+                clock=lambda: 0.0,
+            )
+            await tracker.report_error("tool call validation failed")
+            self.assertEqual(len(seen), 1)
+            self.assertIn("tool call validation failed", seen[0])
+            self.assertTrue(any("Pipeline error" in n for n in notices))
+
+            # A stall (PROCESSING with zero output for longer than response_warn_s)
+            # must also reach the adapter so the speaker hears something.
+            await tracker.set_state(SessionState.PROCESSING, "thinking")
+            now = {"t": 0.0}
+            stalled = TranscriptAndAudioTracker(
+                "s-err2",
+                on_status=_noop_status,  # type: ignore[arg-type]
+                on_error=_on_error,
+                response_warn_s=5.0,
+                clock=lambda: now["t"],
+            )
+            await stalled.set_state(SessionState.PROCESSING, "thinking")
+            now["t"] = 9.0
+            await stalled.record_input_audio(_make_pcm16(10))
+            self.assertTrue(any("No response" in m for m in seen))
+            self.assertIs(stalled.current_state, SessionState.LISTENING)
+
+        asyncio.run(_scenario())
 
     def test_web_bridge_resets_stuck_assessment_neutral_scene(self) -> None:
         bridge = WebBridgeState(app_name="test-app")

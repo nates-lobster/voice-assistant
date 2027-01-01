@@ -111,6 +111,7 @@ class PipecatCascadedAdapter:
         self._timed_sequence_active = False
         self._assessment_hold = False
         self._stopping = False
+        self._last_error_fallback_at = float("-inf")
         self._session_id: str | None = None
         self._task: Any | None = None
         self._runner_task: asyncio.Task[None] | None = None
@@ -157,6 +158,7 @@ class PipecatCascadedAdapter:
             on_notice=self.on_notice,
             on_status=_guarded_status if self.on_status is not None else None,
             on_audio_level=_guarded_audio_level if self.on_audio_level is not None else None,
+            on_error=self._on_tracker_error,
             silence_timeout_ms=self.settings.silence_timeout_ms,
             debug_frames=self.debug_frames,
             provider_label=f"{self.settings.cascade_llm_provider} segmented pipeline",
@@ -384,6 +386,37 @@ class PipecatCascadedAdapter:
         """Suppress automatic LLM turn generation until the speaker taps Continue."""
         self._assessment_hold = bool(enabled)
         logger.info("Cascaded voice session %s assessment_hold=%s", self._session_id, self._assessment_hold)
+
+    async def _on_tracker_error(self, message: str) -> None:
+        """Speak a short apology instead of leaving the speaker in silence.
+
+        A failed tool call or provider error would otherwise abort the turn with no
+        audio at all, which feels like the assistant simply stopped responding.
+        """
+        if self._stopping or self._paused or self._timed_sequence_active:
+            return
+        tts = self._tts
+        mods = self._mods or {}
+        tts_speak_cls = mods.get("TTSSpeakFrame")
+        if tts is None or tts_speak_cls is None:
+            return
+        now = time.monotonic()
+        if now - self._last_error_fallback_at < 20.0:
+            return
+        self._last_error_fallback_at = now
+        lowered = message.lower()
+        if "tool" in lowered:
+            text = "Sorry, that tool did not work just now. Could you say that again?"
+        else:
+            text = "Sorry, something went wrong on my side. Could you say that again?"
+        try:
+            try:
+                frame = tts_speak_cls(text, append_to_context=False)
+            except TypeError:
+                frame = tts_speak_cls(text)
+            await tts.queue_frame(frame)
+        except Exception:
+            logger.exception("Could not speak the tool-error fallback")
 
     async def release_assessment_turn(
         self,

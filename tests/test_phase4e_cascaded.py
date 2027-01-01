@@ -404,6 +404,17 @@ class Phase4ECascadedTests(unittest.TestCase):
         self.assertIn("Voice pipeline mode: segmented", output)
         self.assertIn("stt=faster_whisper, llm=openai_compat, tts=piper", output)
 
+
+    def test_failed_tool_result_tells_the_model_to_speak_instead_of_going_silent(self) -> None:
+        from care_assistant.voice.pipecat_gemini import _with_tool_failure_guidance
+
+        failed = _with_tool_failure_guidance({"error": "tool exploded"})
+        self.assertIn("error", failed)
+        self.assertIn("tell the user", failed["note"])
+        # Successful results and non-dict payloads pass through untouched.
+        self.assertNotIn("note", _with_tool_failure_guidance({"word_count": 16}))
+        self.assertEqual(_with_tool_failure_guidance("plain text"), "plain text")
+
     def test_timed_sequence_runner_exact_gaps_and_abort(self) -> None:
         async def _scenario() -> None:
             events: list[tuple[object, ...]] = []

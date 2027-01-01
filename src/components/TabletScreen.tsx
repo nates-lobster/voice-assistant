@@ -239,8 +239,23 @@ const PREVIEW_PRESETS: PreviewPreset[] = [
       phase_id: 'trial_1',
       phase_label: 'Trial 1 — Recall Words',
       await_manual_continue: true,
-      instruction: 'Say every word you remember out loud. Take all the time you need, then tap Continue.',
+      instruction: 'Say every word you remember out loud. Take all the time you need, then press Done.',
       phase_started_at: '2020-01-01T00:00:00Z',
+      assessment_buttons: { next: true, done: true },
+      phase_index: 0,
+      phase_total: 10,
+      phase_steps: [
+        { phase_id: 'trial_1', label: 'Trial 1' },
+        { phase_id: 'trial_2', label: 'Trial 2' },
+        { phase_id: 'trial_3', label: 'Trial 3' },
+        { phase_id: 'trial_4', label: 'Trial 4' },
+        { phase_id: 'trial_5', label: 'Trial 5' },
+        { phase_id: 'list_b_interference', label: 'List B' },
+        { phase_id: 'short_delay_free', label: 'Short free recall' },
+        { phase_id: 'short_delay_cued', label: 'Short cued recall' },
+        { phase_id: 'long_delay_free', label: 'Long free recall' },
+        { phase_id: 'recognition', label: 'Recognition' },
+      ],
     },
   },
   {
@@ -374,6 +389,15 @@ export function TabletScreen({
   const brainGamePayload = scene === 'brain_game' ? payload.brain_game : undefined;
   const isAssessmentHold = scene === 'assessment_neutral';
   const hasVisualPrompt = Boolean(live.visual_prompt) && scene !== 'assessment_neutral';
+  // Hard-coded assessment buttons: "Next" once the instructions have finished being
+  // read, "Done" once the speaker has answered. Both stay locked while the model is
+  // still talking, so the phase can never advance (or be skipped) mid-instruction.
+  const [assessmentStage, setAssessmentStage] = useState<'instructions' | 'answer'>('instructions');
+  useEffect(() => {
+    setAssessmentStage('instructions');
+  }, [payload.phase_id, payload.phase_started_at]);
+  const assessmentModelSpeaking =
+    state === 'responding' || state === 'processing' || state === 'connecting';
 
   const mediaTracks: AmbientTrack[] = useMemo(
     () =>
@@ -569,6 +593,21 @@ export function TabletScreen({
     return (filtered.length > 0 ? filtered : userOnly).slice(-8);
   }, [live.recent_turns, payload.phase_started_at]);
   const lastAssessmentTurnText = assessmentUserTurns[assessmentUserTurns.length - 1]?.text ?? '';
+  // "Next" becomes "Done" the moment the speaker has actually answered this phase.
+  // Strict filter (no previous-turn fallback): a stale turn from the last phase must
+  // not make the button read "Done" before the speaker has said anything.
+  const assessmentTurnsThisPhase = useMemo(() => {
+    const cutoff = Date.parse(payload.phase_started_at ?? '');
+    if (Number.isNaN(cutoff)) return [];
+    return (live.recent_turns ?? []).filter((t) => {
+      if (t.role !== 'user' || !(t.text || '').trim()) return false;
+      const ts = Date.parse(t.timestamp);
+      return Number.isNaN(ts) || ts >= cutoff;
+    });
+  }, [live.recent_turns, payload.phase_started_at]);
+  const assessmentAnswerReady =
+    assessmentStage === 'answer' || assessmentTurnsThisPhase.length > 0;
+  const assessmentButtonLocked = assessmentModelSpeaking;
 
   useEffect(() => {
     if (assessmentScrollRef.current) {
@@ -1354,19 +1393,54 @@ export function TabletScreen({
                 </div>
               )}
 
-              {/* Neutral Assessment Capture Box (Live User Transcript Only + Manual Continue Gate) */}
+              {/* Neutral Assessment Capture Box (Live User Transcript Only + Hard-coded Next/Done gate) */}
               {isAssessmentHold && (
                 <div className="space-y-5">
+                  {/* Phase stepper: which step of the assessment we are on. */}
+                  {payload.phase_steps && payload.phase_steps.length > 0 && (
+                    <ol className="flex flex-wrap gap-1.5" aria-label="Assessment steps">
+                      {payload.phase_steps.map((step, idx) => {
+                        const current = idx === (payload.phase_index ?? -1);
+                        const done = idx < (payload.phase_index ?? -1);
+                        return (
+                          <li
+                            key={`${step.phase_id}-${idx}`}
+                            className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${
+                              current
+                                ? 'border-sky-300/80 bg-sky-300/20 text-sky-100'
+                                : done
+                                  ? 'border-emerald-300/40 bg-emerald-300/10 text-emerald-200/90'
+                                  : 'border-slate-600/50 bg-slate-800/40 text-slate-400'
+                            }`}
+                          >
+                            <span className="flex h-4 w-4 items-center justify-center rounded-full bg-slate-900/60 text-[10px]">
+                              {done ? '✓' : idx + 1}
+                            </span>
+                            <span className="whitespace-nowrap">{step.label}</span>
+                          </li>
+                        );
+                      })}
+                    </ol>
+                  )}
                   <div>
                     <div className="text-xs font-medium tracking-[0.06em] text-sky-200/75 uppercase">
                       {payload.phase_label || payload.label || 'Memory Check-In'}
+                      {typeof payload.phase_index === 'number' && typeof payload.phase_total === 'number' && (
+                        <span className="ml-2 text-sky-200/50">
+                          Step {payload.phase_index + 1} of {payload.phase_total}
+                        </span>
+                      )}
                     </div>
                     <h2 className="mt-1 font-display text-2xl font-semibold text-slate-50">
-                      Take your time speaking
+                      {assessmentModelSpeaking
+                        ? 'Listen to the instructions'
+                        : assessmentAnswerReady
+                          ? 'Take your time speaking'
+                          : 'Ready when you are'}
                     </h2>
                     <p className="mt-1.5 text-sm leading-relaxed text-slate-300/85">
                       {payload.instruction ||
-                        'Your words appear below as you speak. When you are ready to move on, tap Continue.'}
+                        'Your words appear below as you speak. When you are ready to move on, tap Done.'}
                     </p>
                   </div>
 
@@ -1398,11 +1472,35 @@ export function TabletScreen({
 
                   <button
                     type="button"
-                    onClick={() => send({ type: 'assessment_continue' })}
-                    className="inline-flex min-h-[58px] w-full items-center justify-center rounded-2xl bg-sky-300 px-6 py-3.5 text-lg font-semibold text-slate-950 transition-colors hover:bg-sky-200 active:scale-[0.99]"
+                    disabled={assessmentButtonLocked}
+                    onClick={() => {
+                      if (assessmentAnswerReady) {
+                        send({ type: 'assessment_continue' });
+                        return;
+                      }
+                      // "Next": instructions are done, the speaker starts answering.
+                      setAssessmentStage('answer');
+                      send({ type: 'assessment_next' });
+                    }}
+                    className={`inline-flex min-h-[58px] w-full items-center justify-center rounded-2xl px-6 py-3.5 text-lg font-semibold transition-colors ${
+                      assessmentButtonLocked
+                        ? 'cursor-not-allowed bg-slate-700/60 text-slate-300/70'
+                        : 'bg-sky-300 text-slate-950 hover:bg-sky-200 active:scale-[0.99]'
+                    }`}
                   >
-                    Continue
+                    {assessmentButtonLocked
+                      ? 'Listening to instructions…'
+                      : assessmentAnswerReady
+                        ? 'Done'
+                        : 'Next'}
                   </button>
+                  <p className="text-center text-xs text-slate-400">
+                    {assessmentButtonLocked
+                      ? 'The instructions are still being read — this unlocks when they finish.'
+                      : assessmentAnswerReady
+                        ? 'Press Done when you have said every word you remember.'
+                        : 'Press Next when you are ready to answer.'}
+                  </p>
                 </div>
               )}
 

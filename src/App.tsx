@@ -1081,6 +1081,13 @@ export default function App() {
       handleSimulateState('idle', 'idle', '');
     } else if (payload.type === 'assessment_continue') {
       handleSimulateState('responding', 'active', '');
+    } else if (payload.type === 'assessment_next') {
+      // "Next" only switches the hard-coded button to "Done"; the model stays quiet.
+      setLive((prev) => ({
+        ...prev,
+        notice: 'Go ahead — take your time, then press Done.',
+        updated_at: new Date().toISOString(),
+      }));
     } else if (payload.type === 'choice_selected') {
       setLive((prev) => ({
         ...prev,

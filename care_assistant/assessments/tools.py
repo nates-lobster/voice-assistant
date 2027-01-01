@@ -22,6 +22,27 @@ from care_assistant.memory.base import MemoryStore
 from care_assistant.memory.tools import LiveToolSpec
 
 
+# Speaker-authorization gate: while a phase is on screen the model is NOT allowed to
+# advance on its own. The gate opens only when the speaker taps the hard-coded "Done"
+# button (or the run is cleared). This is what stops the model from moving on before the
+# speaker finished, or stalling while it waits for the speaker.
+_GATE: dict[str, bool] = {"held": False, "released": False}
+
+
+def release_assessment_gate() -> None:
+    """Open the advance gate (called when the speaker presses the Done button)."""
+    _GATE["held"] = False
+    _GATE["released"] = True
+
+
+def _set_gate(held: bool) -> None:
+    if held:
+        _GATE["held"] = True
+        _GATE["released"] = False
+    else:
+        _GATE["held"] = False
+
+
 def _turns_to_payload(turns: list[TranscriptTurn]) -> list[dict[str, Any]]:
     return [
         {
@@ -50,10 +71,40 @@ def build_assessment_tools(
 
     def _toggle_hold(enabled: bool) -> None:
         if set_assessment_hold is not None:
+            _set_gate(enabled)
             try:
                 set_assessment_hold(enabled)
             except Exception:
                 pass
+
+    def _with_done_hint(text: str) -> str:
+        """Make sure every phase tells the speaker what the on-screen button does."""
+        base = (text or "").strip() or "Take all the time you need."
+        if "done" in base.lower() and "press" in base.lower():
+            return base
+        return f"{base} Press Done when you are finished."
+
+    def _phase_progress(phase: Any) -> dict[str, Any]:
+        """Index/total + per-phase labels so the tablet can draw a real stepper."""
+        phase_id = str(getattr(phase, "phase_id", ""))
+        for protocol in protocols.values():
+            ids = [str(getattr(p, "phase_id", "")) for p in protocol.phases]
+            if phase_id not in ids:
+                continue
+            idx = ids.index(phase_id)
+            return {
+                "phase_index": idx,
+                "phase_total": len(ids),
+                "phase_steps": [
+                    {
+                        "phase_id": pid,
+                        "label": str(getattr(p, "label", "") or "").strip()
+                        or f"Step {i + 1}",
+                    }
+                    for i, (pid, p) in enumerate(zip(ids, protocol.phases))
+                ],
+            }
+        return {}
 
     async def _emit_phase_display(phase: Any, *, hold_immediately: bool = True) -> None:
         policy = str(getattr(phase, "display_policy", "neutral_only")).strip().lower()
@@ -79,7 +130,7 @@ def build_assessment_tools(
                 },
             )
         else:
-            # Distraction-free recall screen showing live spoken transcript + Continue gate.
+            # Distraction-free recall screen showing live spoken transcript + Next/Done gate.
             await on_phase_display(
                 "assessment_neutral",
                 {
@@ -88,7 +139,11 @@ def build_assessment_tools(
                     "phase_id": phase_id,
                     "phase_started_at": utc_now_iso(),
                     "await_manual_continue": True,
-                    "instruction": getattr(phase, "instruction_to_speaker", "") or "Take all the time you need, then press Continue when finished.",
+                    **_phase_progress(phase),
+                    # Hard-coded tablet buttons: "Next" unlocks when the model finishes
+                    # reading the instructions, "Done" advances the phase.
+                    "assessment_buttons": {"next": True, "done": True},
+                    "instruction": _with_done_hint(getattr(phase, "instruction_to_speaker", "")),
                 },
             )
 
@@ -217,8 +272,10 @@ def build_assessment_tools(
                 "instruction": (
                     "Deliver ONLY this phase now. Follow administration_guidelines strictly. "
                     "Do NOT score, grade, diagnose, or reveal future lists. "
+                    "The tablet shows hard-coded buttons: 'Next' unlocks when your instructions "
+                    "finish being read, and 'Done' appears while the speaker answers. "
                     "Do NOT interrupt or advance while the user pauses to think — wait quietly "
-                    "until the user presses Continue on screen or explicitly confirms they are completely done."
+                    "until the user presses Done on screen or explicitly confirms they are completely done."
                     f"{read_hint} "
                     "When the speaker finishes this phase, call advance_assessment_phase."
                 ),
@@ -237,6 +294,43 @@ def build_assessment_tools(
             "protocol": protocol.to_live_payload(),
         }
 
+    def _speaker_says_done(meta: dict[str, Any]) -> bool:
+        """True when the latest user turn in this phase explicitly signals completion."""
+        start_idx = int(meta.get("phase_start_index", 0))
+        try:
+            turns = get_session_turns()
+        except Exception:
+            return False
+        for turn in reversed(turns[start_idx:]):
+            if turn.role != "user":
+                continue
+            text = (turn.text or "").lower()
+            if not text:
+                continue
+            return any(
+                phrase in text
+                for phrase in (
+                    "that's all",
+                    "thats all",
+                    "that is all",
+                    "that's everything",
+                    "that is everything",
+                    "i am done",
+                    "i'm done",
+                    "im done",
+                    "all done",
+                    "i am finished",
+                    "i'm finished",
+                    "nothing else",
+                    "i don't remember any more",
+                    "i do not remember any more",
+                    "no more words",
+                    "that's it",
+                    "thats it",
+                )
+            )
+        return False
+
     async def _advance_assessment_phase(args: dict[str, Any]) -> dict[str, Any]:
         run_id = str(args.get("run_id", "")).strip()
         phase_notes = str(args.get("phase_notes", "")).strip()
@@ -249,6 +343,21 @@ def build_assessment_tools(
 
         current_idx = int(meta["current_phase_index"])
         current_phase = protocol.phases[current_idx]
+        # Voice-only escape hatch: the speaker explicitly saying they are done counts as
+        # pressing Done (no tablet attached, or they never touched it).
+        if _GATE["held"] and not _GATE["released"] and _speaker_says_done(meta):
+            _GATE["released"] = True
+        if _GATE["held"] and not _GATE["released"]:
+            return {
+                "advanced": False,
+                "waiting_for_speaker": True,
+                "instruction": (
+                    "The speaker has NOT finished this phase yet — the tablet still shows the "
+                    "'Next'/'Done' button for this phase. Do NOT advance, do NOT ask the next "
+                    "question. Stay on this phase and wait quietly until the speaker presses "
+                    "Done on the tablet (that sends the continue signal)."
+                ),
+            }
         _toggle_hold(False)
         _close_open_phase(meta, notes=phase_notes)
 
@@ -334,7 +443,7 @@ def build_assessment_tools(
             "run_id": run_id,
             "instruction": (
                 "Deliver ONLY this phase now. Do NOT interrupt or rush while the user thinks; "
-                "wait quietly until they tap Continue or confirm they are done."
+                "wait quietly until they press Done on screen or confirm they are done."
                 f"{read_hint}"
             ).strip(),
             "protocol": protocol.to_phase_payload(next_idx),
@@ -487,7 +596,9 @@ def build_assessment_tools(
                     "phase_id": str(getattr(phase, "phase_id", "")),
                     "phase_started_at": utc_now_iso(),
                     "await_manual_continue": True,
-                    "instruction": "Speak all the words you remember, then tap Continue when finished.",
+                    "assessment_buttons": {"next": True, "done": True},
+                    **_phase_progress(phase),
+                    "instruction": "Speak all the words you remember, then press Done when finished.",
                 },
             )
         return {
@@ -497,7 +608,7 @@ def build_assessment_tools(
             "instruction": (
                 "The word list has been read aloud at steady exact timing. "
                 "Do NOT repeat the words and do NOT interrupt while the user thinks — invite the speaker "
-                "to tell you every word they remember and press Continue on screen when they are finished."
+                "to tell you every word they remember and press Done on screen when they are finished."
             ),
         }
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import array
 import asyncio
+import logging
 import math
 import re
 import time
@@ -18,10 +19,13 @@ from typing import Any
 from care_assistant.core.events import SessionState, TranscriptTurn
 from care_assistant.voice.speech_text import normalize_for_speech
 
+logger = logging.getLogger(__name__)
+
 TranscriptCallback = Callable[[TranscriptTurn], Awaitable[None]]
 NoticeCallback = Callable[[str], Awaitable[None]]
 StatusCallback = Callable[[SessionState, str], Awaitable[None]]
 AudioLevelCallback = Callable[[float], Awaitable[None]]
+ErrorCallback = Callable[[str], Awaitable[None]]
 
 
 def compute_pcm16_rms(pcm_bytes: bytes) -> float:
@@ -269,6 +273,7 @@ class TranscriptAndAudioTracker:
         on_notice: NoticeCallback | None = None,
         on_status: StatusCallback | None = None,
         on_audio_level: AudioLevelCallback | None = None,
+        on_error: ErrorCallback | None = None,
         audio_level_interval_s: float = 0.04,
         silence_timeout_ms: int = 1800,
         speech_rms_threshold: float = 350.0,
@@ -282,6 +287,7 @@ class TranscriptAndAudioTracker:
         self.on_notice = on_notice
         self.on_status = on_status
         self.on_audio_level = on_audio_level
+        self.on_error = on_error
         self.audio_level_interval_s = max(0.01, float(audio_level_interval_s))
         self.silence_timeout_s = max(0.2, silence_timeout_ms / 1000.0)
         self.speech_rms_threshold = speech_rms_threshold
@@ -423,10 +429,22 @@ class TranscriptAndAudioTracker:
             and (now - self._processing_started_at) >= self.response_warn_s
         ):
             self._reported_no_response = True
+            stall_s = int(self.response_warn_s)
             await self._emit_notice(
-                f"Still waiting after {self.response_warn_s:.0f}s with 0 output chunks from {self.provider_label}. "
+                f"Still waiting after {stall_s}s with 0 output chunks from {self.provider_label}. "
                 "Try running with `--greet` and/or `--debug-frames` to check the response path."
             )
+            # Never leave the speaker in dead air: the adapter either speaks a short
+            # apology or nudges the model to keep the conversation going.
+            if self.on_error is not None:
+                try:
+                    await self.on_error(
+                        f"No response from {self.provider_label} within {stall_s}s."
+                    )
+                except Exception:
+                    logger.exception("on_error callback failed")
+            # Also stop showing PROCESSING forever — the UI should offer the mic again.
+            await self.set_state(SessionState.LISTENING, "Still listening — say that again?")
 
     async def record_output_audio(
         self,
@@ -742,16 +760,24 @@ class TranscriptAndAudioTracker:
 
     async def report_error(self, message: str) -> None:
         cleaned = message.strip()
-        if cleaned:
-            hint = ""
-            lowered = cleaned.lower()
-            if "tool call validation failed" in lowered or "not in request.tools" in lowered:
-                hint = (
-                    " The model called a tool name that is not available in this session; "
-                    "only the tools listed in the 'Available tools' section of the system "
-                    "prompt can be called."
-                )
-            await self._emit_notice(f"Pipeline error: {cleaned}{hint}")
+        if not cleaned:
+            return
+        hint = ""
+        lowered = cleaned.lower()
+        if "tool call validation failed" in lowered or "not in request.tools" in lowered:
+            hint = (
+                " The model called a tool name that is not available in this session; "
+                "only the tools listed in the 'Available tools' section of the system "
+                "prompt can be called."
+            )
+        await self._emit_notice(f"Pipeline error: {cleaned}{hint}")
+        # Never leave the speaker in silence after a failed turn: the adapter decides
+        # how to speak or nudge (TTS fallback / model nudge).
+        if self.on_error is not None:
+            try:
+                await self.on_error(cleaned)
+            except Exception:
+                logger.exception("on_error callback failed")
 
     async def _emit_notice(self, message: str) -> None:
         if self.on_notice is not None:

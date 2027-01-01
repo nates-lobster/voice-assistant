@@ -197,6 +197,12 @@ export interface ScenePayload {
   phase_label?: string;
   phase_started_at?: string;
   await_manual_continue?: boolean;
+  /** Hard-coded assessment buttons rendered by the tablet screen. */
+  assessment_buttons?: { next?: boolean; done?: boolean };
+  /** Phase stepper: zero-based index, total phases, and per-phase labels. */
+  phase_index?: number;
+  phase_total?: number;
+  phase_steps?: { phase_id: string; label: string }[];
   instruction?: string;
   timer?: TimerPayload;
   web_card?: WebCardPayload;
