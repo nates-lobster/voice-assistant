@@ -1456,7 +1456,7 @@ export function TabletScreen({
               {/* Coach Tier Interactive Brain Games */}
               {brainGamePayload && (
                 <CoachGamesPanel
-                  initialGame={brainGamePayload.game ?? 'number_span'}
+                  initialGame={brainGamePayload.game ?? 'dual_n_back'}
                   onSaveScore={async (scorePayload) => {
                     if (onSaveGameScore) await onSaveGameScore(scorePayload);
                   }}
@@ -1524,7 +1524,7 @@ export function TabletScreen({
           <button
             type="button"
             onClick={() =>
-              onSimulateState('listening', 'brain_game', '', { brain_game: { game: 'number_span' } })
+              onSimulateState('listening', 'brain_game', '', { brain_game: { game: 'dual_n_back' } })
             }
             className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-2xl border border-sky-300/35 bg-sky-400/15 px-4 py-2 text-sm font-medium text-sky-100 backdrop-blur-md transition-colors hover:bg-sky-400/25 whitespace-nowrap shrink-0"
           >

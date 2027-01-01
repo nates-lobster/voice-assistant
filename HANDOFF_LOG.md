@@ -676,3 +676,26 @@
 - **Recommended next step:**
   - Run `uv run pytest && uv run ruff check .` and preview the Memory Assistant dashboard + Tablet Screen (`npm run build && uv run care-assistant --dry-run`) on target hardware.
 
+
+---
+
+### 2026-12-28T21:40-08:00 — Agent B (Architect) — Expanded Brain Lab tests, SaaS tier authority pruning & workspace onboarding
+- **Branch:** `main` (current workspace)
+- **Files touched:**
+  - `prompts/tier_coach.md`, `prompts/tier_helper.md`, `prompts/tier_caretaker.md`
+  - `care_assistant/memory/tools.py`, `care_assistant/memory/sqlite_store.py`, `care_assistant/core/orchestrator.py`, `care_assistant/core/entrypoint.py`, `care_assistant/web/server.py`
+  - `src/types.ts`, `src/lib/api.ts`, `src/lib/previewData.ts`, `src/App.tsx`, `src/components/AccountSetupModal.tsx`, `src/components/BrainLabView.tsx`, `src/components/CoachGamesPanel.tsx`, `src/components/OverviewView.tsx`, `src/components/PersonalizationView.tsx`, `src/components/CalendarView.tsx`, `src/components/AssessmentsView.tsx`, `src/components/TabletScreen.tsx`
+  - `tests/test_v8_tier_authority.py`, `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - **Voice & Memory Authority Split:** Updated `build_memory_tools` (`allow_direct_fact_writes`), `SessionOrchestrator.tool_factory`, and `entrypoint.py` so `coach` and `helper` users hold live write authority (`upsert_patient_fact`, `delete_patient_fact`), omit dementia caregiver guidance/check-in notes/review queue generation (`caregiver_review_items` suppressed outside `caretaker`), and rewrite `prompts/tier_coach.md` + `prompts/tier_helper.md` for crisp direct/accountable behavior. Kept `caretaker` strictly locked to read-only `patient_facts` + `propose_memory_candidate`.
+  - **6-Game Cognitive & Brain Lab Suite:** Expanded `CoachGamesPanel.tsx` and `/api/games/score` to support `dual_n_back` (1–3 Back spatial + spoken letter), `n_back` (1–3 Back), `number_span` (Forward & Backward), `stroop` (color-word interference + RT/cost), `trail_making` (Part A 1–16 & Part B alternating 1-A-2-B…8-H), and `go_no_go` (impulse & reaction sprint), paired with a dedicated `BrainLabView.tsx` benchmark and trend dashboard.
+  - **Production SaaS Workspace & Onboarding:** Removed `Tablet Screen` from primary navigation and replaced `"Open Tablet View"` header CTA with `Account & Plan` (`AccountSetupModal` backed by `/api/settings/account` or `localStorage`), pruned nav/cards/widgets strictly by tier across `App.tsx`, `OverviewView.tsx`, `PersonalizationView.tsx`, and `CalendarView.tsx`, and added `DELETE /api/memory/facts?key=...`. Kept `?view=tablet` and subtle footer preview link for hardware kiosk verification.
+- **Interface / `.env` / SQLite schema changes:**
+  - Added `allow_direct_fact_writes`, `include_unverified_review_tools`, and `fact_source` kwargs to `build_memory_tools` (default `allow_direct_fact_writes=False` preserves Phase 2 safety contract).
+  - Added `tool_factory: Callable[[str], Sequence[Any]] | None` on `SessionOrchestrator`.
+  - Added `delete_patient_fact`, `get_account_profile`, and `set_account_profile` on `SQLiteMemoryStore`.
+  - Added API routes: `GET/POST /api/settings/account`, `DELETE /api/memory/facts?key=...`, and extended `/api/games/score` allowed types (`dual_n_back`, `n_back`, `number_span`, `stroop`, `trail_making`, `go_no_go`).
+- **Errors / blockers / open questions:**
+  - Verified offline via `python3 -m unittest discover -s tests`, `python3 -m compileall`, `compile_applet`, and `lint_applet`. Live microphone/speaker hardware and live cloud SaaS multi-tenant auth/WebRTC calling remain outside offline container scope.
+- **Recommended next step:**
+  - Decide on cloud infrastructure options (hosted auth/Postgres vs local SQLite hub sync, Stripe billing, WebRTC TURN/LiveKit for video calling, and wearable/push integrations) and run hardware audio verification when deploying on device.

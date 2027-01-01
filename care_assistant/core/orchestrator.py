@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -38,6 +38,7 @@ class SessionOrchestrator:
         memory: MemoryStore | None = None,
         analyzer: PostSessionAnalyzer | None = None,
         tools: Sequence[Any] = (),
+        tool_factory: Callable[[str], Sequence[Any]] | None = None,
         assessment_protocols: dict[str, Any] | None = None,
         assessment_analyzer: Any | None = None,
         idle_timeout_s: float = 0.0,
@@ -49,12 +50,14 @@ class SessionOrchestrator:
         self.memory = memory
         self.analyzer: PostSessionAnalyzer = analyzer or NoOpPostSessionAnalyzer()
         self.tools = tuple(tools)
+        self.tool_factory = tool_factory
         self.assessment_protocols: dict[str, Any] = dict(assessment_protocols or {})
         self.assessment_analyzer = assessment_analyzer
         self.idle_timeout_s = max(0.0, float(idle_timeout_s))
 
         self._state: SessionState = SessionState.IDLE
         self._active_session_id: str | None = None
+        self._active_tier: str = settings.care_tier
         self._paused: bool = False
         self._turns: list[TranscriptTurn] = []
         self._stop_event = asyncio.Event()
@@ -266,7 +269,9 @@ class SessionOrchestrator:
         if session_context:
             system_prompt = f"{system_prompt.rstrip()}\n\n---\n\n{session_context}"
 
+        session_tools = tuple(self.tool_factory(active_tier)) if self.tool_factory is not None else self.tools
         self._active_session_id = session_id
+        self._active_tier = active_tier
         self._paused = False
         self._turns = []
 
@@ -280,7 +285,7 @@ class SessionOrchestrator:
 
         await self._pause_trigger()
         try:
-            await self.voice.start(session_id=session_id, system_prompt=system_prompt, tools=self.tools)
+            await self.voice.start(session_id=session_id, system_prompt=system_prompt, tools=session_tools)
         except Exception as exc:
             self._active_session_id = None
             self._state = SessionState.IDLE
@@ -380,11 +385,16 @@ class SessionOrchestrator:
 
         if self.memory is not None and self.settings.features.enable_memory:
             try:
-                facts = list(self.memory.list_patient_facts())[:8]
+                facts = list(self.memory.list_patient_facts())[:10]
             except Exception:
                 facts = []
             if facts:
-                lines.append("- Verified profile details & routines (read-only):")
+                if resolved_tier == "caretaker":
+                    lines.append("- Verified profile details & routines (read-only):")
+                else:
+                    lines.append(
+                        "- Personal profile details & preferences (directly updatable via upsert_patient_fact / delete_patient_fact):"
+                    )
                 for fact in facts:
                     key = getattr(fact, "fact_key", None) or (fact.get("fact_key") if isinstance(fact, dict) else "")
                     category = getattr(fact, "category", None) or (fact.get("category") if isinstance(fact, dict) else "")
@@ -393,7 +403,20 @@ class SessionOrchestrator:
                         label = f"{category} / {key}" if category and key else (key or category or "note")
                         lines.append(f"  - {label}: {value}")
 
-        if self.memory is not None and self.settings.features.enable_memory:
+        if resolved_tier == "coach" and self.memory is not None and self.settings.features.enable_memory:
+            try:
+                recent_scores = list(self.memory.list_assessment_scores(limit=4))
+            except Exception:
+                recent_scores = []
+            if recent_scores:
+                lines.append("- Recent Brain Lab benchmarks (reference naturally to push or critique performance):")
+                for sc in recent_scores:
+                    pid = str(sc.get("protocol_id", "")).strip()
+                    stext = str(sc.get("summary_text", "")).strip()
+                    if pid and stext:
+                        lines.append(f"  - {pid}: {stext}")
+
+        if resolved_tier == "caretaker" and self.memory is not None and self.settings.features.enable_memory:
             list_candidates = getattr(self.memory, "list_memory_candidates", None)
             if callable(list_candidates):
                 try:
@@ -420,27 +443,31 @@ class SessionOrchestrator:
                             lines.append(f"  - {topic} — Respond gently without arguing or confirming as literal fact.")
 
         if self.memory is not None and self.settings.features.enable_memory:
-            list_due_notes = getattr(self.memory, "list_due_prompt_notes", None)
-            if callable(list_due_notes):
-                try:
-                    due_notes = list(list_due_notes(limit=8))
-                except Exception:
-                    due_notes = []
-                active_notes = [
-                    n for n in due_notes
-                    if str(n.get("prompt_note", "")).strip() or str(n.get("title", "")).strip()
-                ]
-                if active_notes:
-                    lines.append(
-                        "- Caregiver Check-In Notes, Questions & Instructions for today (bring up naturally when appropriate):"
-                    )
-                    for item in active_notes:
-                        cat = str(item.get("category", "checkin")).strip()
-                        title = str(item.get("title", "")).strip()
-                        note = str(item.get("prompt_note", "")).strip()
-                        prio = str(item.get("priority", "medium")).strip()
-                        detail = f"{title} — {note}" if note and title else (note or title)
-                        lines.append(f"  - [{cat} / {prio}] {detail}")
+            if resolved_tier in {"caretaker", "helper"}:
+                list_due_notes = getattr(self.memory, "list_due_prompt_notes", None)
+                if callable(list_due_notes):
+                    try:
+                        due_notes = list(list_due_notes(limit=8))
+                    except Exception:
+                        due_notes = []
+                    active_notes = [
+                        n for n in due_notes
+                        if str(n.get("prompt_note", "")).strip() or str(n.get("title", "")).strip()
+                    ]
+                    if active_notes:
+                        header = (
+                            "- Caregiver Check-In Notes, Questions & Instructions for today (bring up naturally when appropriate):"
+                            if resolved_tier == "caretaker"
+                            else "- Today's personal reminders & routine items (mention concisely only if helpful):"
+                        )
+                        lines.append(header)
+                        for item in active_notes:
+                            cat = str(item.get("category", "checkin")).strip()
+                            title = str(item.get("title", "")).strip()
+                            note = str(item.get("prompt_note", "")).strip()
+                            prio = str(item.get("priority", "medium")).strip()
+                            detail = f"{title} — {note}" if note and title else (note or title)
+                            lines.append(f"  - [{cat} / {prio}] {detail}")
 
             if resolved_tier == "helper":
                 list_checklists = getattr(self.memory, "list_checklists", None)
@@ -466,8 +493,9 @@ class SessionOrchestrator:
                         f"{i.get('title', 'item')} ({i.get('kind', 'media')})"
                         for i in gallery_items[:6]
                     )
+                    gallery_label = "Caregiver gallery" if resolved_tier == "caretaker" else "Saved media library"
                     lines.append(
-                        f"- Caregiver gallery has {len(gallery_items)} saved item(s) available locally "
+                        f"- {gallery_label} has {len(gallery_items)} saved item(s) available locally "
                         f"(check before web search): {sample_titles}."
                     )
 
@@ -527,7 +555,7 @@ class SessionOrchestrator:
                 if self.memory is not None and self.settings.features.enable_memory:
                     self.memory.save_session_summary(summary)
                     add_review = getattr(self.memory, "add_review_item", None)
-                    if callable(add_review):
+                    if callable(add_review) and self._active_tier == "caretaker":
                         for item in summary.get("review_items") or []:
                             try:
                                 add_review(

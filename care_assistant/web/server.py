@@ -434,6 +434,22 @@ def _make_handler(
                     self._send_json(HTTPStatus.OK, {"care_tier": active_tier})
                     return
 
+                if path == "/api/settings/account":
+                    fallback = str(bridge_state.snapshot().get("care_tier", "caretaker"))
+                    profile = (
+                        store.get_account_profile(default_tier=fallback)
+                        if store is not None and store.db_path.is_file()
+                        else {
+                            "display_name": "",
+                            "primary_goal": "",
+                            "care_tier": fallback,
+                            "onboarded": False,
+                            "updated_at": "",
+                        }
+                    )
+                    self._send_json(HTTPStatus.OK, profile)
+                    return
+
                 if path == "/api/calendar":
                     target_date = (
                         query.get("date", [None])[0]
@@ -765,7 +781,45 @@ def _make_handler(
                     if store is not None:
                         store.set_care_tier(requested_tier)
                     bridge_state.set_care_tier(requested_tier)
+                    bridge_state.notify_data_updated("account")
                     self._send_json(HTTPStatus.OK, {"ok": True, "care_tier": requested_tier})
+                    return
+
+                if path == "/api/settings/account":
+                    body = self._read_json_body()
+                    if body is None:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body."})
+                        return
+                    requested_tier = str(
+                        body.get("care_tier", bridge_state.snapshot().get("care_tier", "caretaker"))
+                    ).strip().lower()
+                    if requested_tier not in {"coach", "helper", "caretaker"}:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "Field 'care_tier' must be coach, helper, or caretaker."},
+                        )
+                        return
+                    display_name = str(body.get("display_name", "")).strip()
+                    primary_goal = str(body.get("primary_goal", "")).strip()
+                    onboarded = bool(body.get("onboarded", True))
+                    if store is not None:
+                        profile = store.set_account_profile(
+                            display_name=display_name,
+                            primary_goal=primary_goal,
+                            care_tier=requested_tier,
+                            onboarded=onboarded,
+                        )
+                    else:
+                        profile = {
+                            "display_name": display_name,
+                            "primary_goal": primary_goal,
+                            "care_tier": requested_tier,
+                            "onboarded": onboarded,
+                            "updated_at": "",
+                        }
+                    bridge_state.set_care_tier(requested_tier)
+                    bridge_state.notify_data_updated("account")
+                    self._send_json(HTTPStatus.OK, {"ok": True, "account": profile})
                     return
 
                 if path == "/api/checkins":
@@ -895,10 +949,23 @@ def _make_handler(
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body."})
                         return
                     game_type = str(body.get("game_type", "")).strip().lower()
-                    if game_type not in {"number_span", "n_back"}:
+                    allowed_games = {
+                        "number_span",
+                        "n_back",
+                        "dual_n_back",
+                        "stroop",
+                        "trail_making",
+                        "go_no_go",
+                    }
+                    if game_type not in allowed_games:
                         self._send_json(
                             HTTPStatus.BAD_REQUEST,
-                            {"error": "Field 'game_type' must be 'number_span' or 'n_back'."},
+                            {
+                                "error": (
+                                    "Field 'game_type' must be one of: "
+                                    + ", ".join(sorted(allowed_games))
+                                )
+                            },
                         )
                         return
                     sess_id = f"tablet-{datetime.now().astimezone().date().isoformat()}"
@@ -994,6 +1061,23 @@ def _make_handler(
                         return
                     bridge_state.notify_data_updated("checklists")
                     self._send_json(HTTPStatus.OK, {"ok": True})
+                    return
+
+                if path == "/api/memory/facts":
+                    if store is None:
+                        self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Memory store is disabled."})
+                        return
+                    query = parse_qs(parsed.query)
+                    fact_key = (query.get("key", [""])[0] or "").strip()
+                    if not fact_key:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Query parameter 'key' is required."})
+                        return
+                    deleted_ok = store.delete_patient_fact(fact_key)
+                    if not deleted_ok:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Fact not found."})
+                        return
+                    bridge_state.notify_data_updated("facts")
+                    self._send_json(HTTPStatus.OK, {"ok": True, "deleted_key": fact_key})
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found."})

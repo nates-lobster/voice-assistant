@@ -12,6 +12,7 @@ export type SessionState =
 
 export type ViewId =
   | 'overview'
+  | 'brain_lab'
   | 'calendar'
   | 'personalization'
   | 'memory'
@@ -19,6 +20,22 @@ export type ViewId =
   | 'sessions'
   | 'gallery'
   | 'tablet';
+
+export type CognitiveGameId =
+  | 'dual_n_back'
+  | 'n_back'
+  | 'number_span'
+  | 'stroop'
+  | 'trail_making'
+  | 'go_no_go';
+
+export interface AccountProfile {
+  display_name: string;
+  primary_goal: string;
+  care_tier: CareTier;
+  onboarded: boolean;
+  updated_at?: string;
+}
 
 export interface TranscriptTurn {
   session_id: string;
@@ -181,7 +198,7 @@ export interface ScenePayload {
   timer?: TimerPayload;
   web_card?: WebCardPayload;
   checklist?: CareChecklist;
-  brain_game?: { game?: 'number_span' | 'n_back' };
+  brain_game?: { game?: CognitiveGameId };
 }
 
 export interface LiveSnapshot {
@@ -391,7 +408,7 @@ export interface CalendarResponse {
 }
 
 export interface CoachGameScoreInput {
-  game_type: 'number_span' | 'n_back';
+  game_type: CognitiveGameId;
   summary_text: string;
   metrics: Record<string, unknown>;
   rationale: Record<string, unknown>;

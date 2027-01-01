@@ -1,4 +1,5 @@
 import type {
+  AccountProfile,
   AssessmentRun,
   AssessmentScore,
   CalendarResponse,
@@ -53,6 +54,17 @@ export const bridgeApi = {
       method: 'POST',
       body: JSON.stringify({ care_tier: careTier }),
     }),
+  getAccount: () => fetchJson<AccountProfile>('/api/settings/account'),
+  setAccount: (payload: {
+    display_name: string;
+    primary_goal: string;
+    care_tier: CareTier;
+    onboarded: boolean;
+  }) =>
+    fetchJson<{ ok: boolean; account: AccountProfile }>('/api/settings/account', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   getSessions: () => fetchJson<{ sessions: SessionRecord[] }>('/api/sessions'),
   getSessionDetail: (sessionId: string) =>
     fetchJson<SessionDetail>(`/api/sessions/${encodeURIComponent(sessionId)}`),
@@ -73,6 +85,10 @@ export const bridgeApi = {
     fetchJson<{ ok: boolean }>('/api/memory/facts', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  deleteFact: (factKey: string) =>
+    fetchJson<{ ok: boolean }>(`/api/memory/facts?key=${encodeURIComponent(factKey)}`, {
+      method: 'DELETE',
     }),
   getAssessments: (protocolId?: string) =>
     fetchJson<{ scores: AssessmentScore[]; runs: AssessmentRun[] }>(

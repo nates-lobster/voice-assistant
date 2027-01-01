@@ -2,14 +2,19 @@ import { useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
+  Brain,
   CalendarClock,
   CheckCircle2,
   Info,
   ListChecks,
   MessageSquareWarning,
+  Play,
 } from 'lucide-react';
 import type {
+  AssessmentScore,
+  CareChecklist,
   CareTier,
+  CognitiveGameId,
   MemoryCandidate,
   OverviewPayload,
   ReviewCustomOption,
@@ -30,7 +35,11 @@ export type ReviewItemOutcome =
 interface OverviewViewProps {
   overview: OverviewPayload;
   careTier: CareTier;
+  scores?: AssessmentScore[];
+  checklists?: CareChecklist[];
   onNavigate: (view: ViewId, sessionId?: string) => void;
+  onLaunchGame?: (game: CognitiveGameId) => void;
+  onToggleChecklistItem?: (checklistId: number, itemId?: string, resetAll?: boolean) => Promise<void>;
   onReviewItemAction?: (
     itemId: number,
     status: ReviewItemOutcome,
@@ -45,20 +54,35 @@ const URGENCY_RANK: Record<string, number> = {
   low: 3,
 };
 
-const TIER_SUMMARY_COPY: Record<CareTier, { label: string; detail: string }> = {
-  coach: {
-    label: 'Coach Mode',
-    detail: 'Casual buddy prompts plus Number Span & N-Back brain games on the tablet.',
-  },
-  helper: {
-    label: 'Helper Mode',
-    detail: 'Everyday organization, timers, music/video search, and interactive Leaving the House checklists.',
-  },
-  caretaker: {
-    label: 'Caretaker Mode',
-    detail: 'Full Memory Assistant alerts, Personalization guardrails, check-in scheduling, and simplified tablet UI.',
-  },
-};
+const COACH_QUICK_DRILLS: Array<{ id: CognitiveGameId; title: string; subtitle: string }> = [
+  { id: 'dual_n_back', title: 'Dual N-Back', subtitle: 'Simultaneous spatial + letter memory' },
+  { id: 'stroop', title: 'Stroop Interference', subtitle: 'Ink vs word color reaction cost' },
+  { id: 'trail_making', title: 'Trail-Making A / B', subtitle: 'Alternating speed & set shifting' },
+  { id: 'go_no_go', title: 'Go / No-Go Sprint', subtitle: 'Impulse control & RT (ms)' },
+  { id: 'n_back', title: '1–3 Back Focus', subtitle: 'Continuous stream pattern match' },
+  { id: 'number_span', title: 'Number Span', subtitle: 'Forward & backward digit ladder' },
+];
+
+function bestScoreLabel(scores: AssessmentScore[], pid: CognitiveGameId, suffix: string): string {
+  const rows = scores.filter((s) => s.protocol_id === pid);
+  if (!rows.length) return '—';
+  if (pid === 'trail_making') {
+    const times = rows
+      .map((r) => r.metrics.elapsed_s)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    return times.length ? `${Math.min(...times).toFixed(1)}s` : '—';
+  }
+  const vals = rows
+    .map((r) =>
+      typeof r.metrics.accuracy_pct === 'number'
+        ? r.metrics.accuracy_pct
+        : typeof r.metrics.max_span === 'number'
+          ? r.metrics.max_span
+          : r.metrics.score
+    )
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  return vals.length ? `${Math.max(...vals)}${suffix}` : '—';
+}
 
 function urgencyStyles(urgency: string): { card: string; label: string; badge: string; icon: typeof AlertTriangle } {
   if (urgency === 'urgent') {
@@ -168,7 +192,11 @@ function optionButtonClass(style?: string): string {
 export function OverviewView({
   overview,
   careTier,
+  scores = [],
+  checklists = [],
   onNavigate,
+  onLaunchGame,
+  onToggleChecklistItem,
   onReviewItemAction,
 }: OverviewViewProps) {
   const [draftNotes, setDraftNotes] = useState<Record<number, string>>({});
@@ -177,6 +205,328 @@ export function OverviewView({
   const [busyId, setBusyId] = useState<number | null>(null);
   const [feedback, setFeedback] = useState('');
 
+  const latest = overview.latest_summary;
+  const sessions: SessionRecord[] = overview.recent_sessions.slice(0, 6);
+  const dueCheckins = overview.due_checkins ?? [];
+
+  // ================= COACH TIER OVERVIEW =================
+  if (careTier === 'coach') {
+    const coachStats = [
+      { label: 'Cognitive drills logged', value: String(scores.length) },
+      { label: 'Dual N-Back best', value: bestScoreLabel(scores, 'dual_n_back', '%') },
+      { label: 'Stroop best', value: bestScoreLabel(scores, 'stroop', '%') },
+      { label: 'Fastest Trail-Making', value: bestScoreLabel(scores, 'trail_making', '') },
+    ];
+
+    return (
+      <div className="space-y-10">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+              Coach Performance Overview
+            </h1>
+            <p className="mt-1 text-sm text-slate-600">
+              Direct cognitive drills, personal-best telemetry, and unfiltered feedback. Your profile updates directly by voice.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('brain_lab')}
+            className="inline-flex items-center gap-1.5 rounded-md bg-teal-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-teal-800 whitespace-nowrap shrink-0"
+          >
+            <Brain className="h-3.5 w-3.5" aria-hidden="true" />
+            Open Brain Lab
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 border-y border-slate-200 bg-white lg:grid-cols-4">
+          {coachStats.map((stat, idx) => (
+            <div
+              key={stat.label}
+              className={`px-5 py-5 ${idx > 0 ? 'border-t border-slate-200 lg:border-t-0 lg:border-l' : ''}`}
+            >
+              <div className="text-xs font-medium text-slate-500">{stat.label}</div>
+              <div className="mt-2 font-mono text-2xl font-medium tracking-tight text-slate-900 tabular-nums">
+                {stat.value}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <section className="space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold text-slate-900">Quick-Launch Cognitive Drills</h2>
+            <button
+              type="button"
+              onClick={() => onNavigate('brain_lab')}
+              className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-800"
+            >
+              View full lab &amp; trends
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {COACH_QUICK_DRILLS.map((drill) => (
+              <button
+                key={drill.id}
+                type="button"
+                onClick={() => {
+                  if (onLaunchGame) onLaunchGame(drill.id);
+                  else onNavigate('brain_lab');
+                }}
+                className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white p-4 text-left transition-colors hover:border-teal-600/50 hover:bg-slate-50/70"
+              >
+                <div>
+                  <div className="text-sm font-semibold text-slate-900">{drill.title}</div>
+                  <div className="mt-0.5 text-xs text-slate-500">{drill.subtitle}</div>
+                </div>
+                <Play className="h-4 w-4 shrink-0 text-teal-700" aria-hidden="true" />
+              </button>
+            ))}
+          </div>
+        </section>
+
+        <section className="space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold text-slate-900">Recent Coach Sessions</h2>
+            <button
+              type="button"
+              onClick={() => onNavigate('sessions')}
+              className="text-xs font-medium text-teal-700 hover:text-teal-800"
+            >
+              View all transcripts
+            </button>
+          </div>
+          {latest && (
+            <div className="rounded-lg border border-slate-200 bg-white p-5">
+              <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500">
+                <span className="font-mono text-slate-700">{latest.session_id}</span>
+                <span>·</span>
+                <span>{formatDateTime(latest.created_at)}</span>
+              </div>
+              <p className="mt-2 text-sm leading-relaxed text-slate-700">{latest.summary_text}</p>
+            </div>
+          )}
+          <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+            <table className="w-full min-w-[540px] text-left text-sm">
+              <thead className="border-b border-slate-200 text-xs font-medium text-slate-500">
+                <tr>
+                  <th className="px-5 py-3">Session</th>
+                  <th className="px-5 py-3">Started</th>
+                  <th className="px-5 py-3 text-right">Duration</th>
+                  <th className="px-5 py-3">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {sessions.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="px-5 py-6 text-center text-slate-500">
+                      No sessions recorded yet.
+                    </td>
+                  </tr>
+                ) : (
+                  sessions.map((sess) => (
+                    <tr
+                      key={sess.session_id}
+                      onClick={() => onNavigate('sessions', sess.session_id)}
+                      className="cursor-pointer transition-colors hover:bg-slate-50"
+                    >
+                      <td className="px-5 py-3 font-mono text-xs text-slate-800">{sess.session_id}</td>
+                      <td className="px-5 py-3 text-slate-600 tabular-nums">{formatDateTime(sess.started_at)}</td>
+                      <td className="px-5 py-3 text-right font-mono text-xs text-slate-600 tabular-nums">
+                        {formatDuration(sess.started_at, sess.ended_at)}
+                      </td>
+                      <td className="px-5 py-3 text-slate-700">{humanizeKey(sess.status)}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    );
+  }
+
+  // ================= HELPER TIER OVERVIEW =================
+  if (careTier === 'helper') {
+    const helperStats = [
+      { label: 'Active checklists', value: checklists.length },
+      { label: 'Reminders scheduled', value: overview.counts.due_checkins ?? dueCheckins.length },
+      { label: 'Saved preferences', value: overview.counts.verified_facts },
+      { label: 'Sessions logged', value: overview.counts.sessions },
+    ];
+
+    return (
+      <div className="space-y-10">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+              Daily Organization Overview
+            </h1>
+            <p className="mt-1 text-sm text-slate-600">
+              Active checklists, upcoming reminders, and direct self-managed preferences with zero nagging.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('calendar')}
+            className="inline-flex items-center gap-1.5 rounded-md bg-teal-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-teal-800 whitespace-nowrap shrink-0"
+          >
+            <ListChecks className="h-3.5 w-3.5" aria-hidden="true" />
+            Manage Agenda &amp; Checklists
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 border-y border-slate-200 bg-white lg:grid-cols-4">
+          {helperStats.map((stat, idx) => (
+            <div
+              key={stat.label}
+              className={`px-5 py-5 ${idx > 0 ? 'border-t border-slate-200 lg:border-t-0 lg:border-l' : ''}`}
+            >
+              <div className="text-xs font-medium text-slate-500">{stat.label}</div>
+              <div className="mt-2 font-mono text-2xl font-medium tracking-tight text-slate-900 tabular-nums">
+                {stat.value}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Interactive Today's Checklists */}
+        <section className="space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold text-slate-900">Today’s Checklists</h2>
+            <button
+              type="button"
+              onClick={() => onNavigate('calendar')}
+              className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-800"
+            >
+              Edit checklists
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+          {checklists.length === 0 ? (
+            <div className="rounded-lg border border-slate-200 bg-white p-5 text-sm text-slate-600">
+              No checklists yet. Create one in Agenda &amp; Checklists.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              {checklists.map((chk) => {
+                const done = chk.items.filter((i) => i.checked).length;
+                return (
+                  <div key={chk.id} className="rounded-lg border border-slate-200 bg-white p-5 space-y-3">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <h3 className="text-sm font-semibold text-slate-900">{chk.title}</h3>
+                      <span className="font-mono text-xs text-slate-500 tabular-nums">
+                        {done}/{chk.items.length}
+                      </span>
+                    </div>
+                    <div className="divide-y divide-slate-100 border-t border-slate-100">
+                      {chk.items.map((item) => (
+                        <label
+                          key={item.id}
+                          className="flex cursor-pointer items-center gap-3 py-2 text-sm text-slate-800"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={item.checked}
+                            onChange={() => void onToggleChecklistItem?.(chk.id, item.id, false)}
+                            className="h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                          />
+                          <span className={item.checked ? 'text-slate-400 line-through' : ''}>
+                            {item.label}
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {dueCheckins.length > 0 && (
+          <section className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold text-slate-900">Upcoming Personal Reminders</h2>
+              <button
+                type="button"
+                onClick={() => onNavigate('calendar')}
+                className="text-xs font-medium text-teal-700 hover:text-teal-800"
+              >
+                Open agenda
+              </button>
+            </div>
+            <div className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white">
+              {dueCheckins.slice(0, 4).map((chk) => (
+                <div key={chk.id} className="flex flex-col gap-1 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <div className="text-sm font-medium text-slate-900">{chk.title}</div>
+                    {chk.prompt_note && <div className="text-xs text-slate-600">{chk.prompt_note}</div>}
+                  </div>
+                  <div className="font-mono text-xs text-slate-500 tabular-nums shrink-0">
+                    {formatDateTime(chk.scheduled_at)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        <section className="space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold text-slate-900">Recent Sessions</h2>
+            <button
+              type="button"
+              onClick={() => onNavigate('sessions')}
+              className="text-xs font-medium text-teal-700 hover:text-teal-800"
+            >
+              View all
+            </button>
+          </div>
+          <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+            <table className="w-full min-w-[540px] text-left text-sm">
+              <thead className="border-b border-slate-200 text-xs font-medium text-slate-500">
+                <tr>
+                  <th className="px-5 py-3">Session</th>
+                  <th className="px-5 py-3">Started</th>
+                  <th className="px-5 py-3 text-right">Duration</th>
+                  <th className="px-5 py-3">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {sessions.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="px-5 py-6 text-center text-slate-500">
+                      No sessions recorded yet.
+                    </td>
+                  </tr>
+                ) : (
+                  sessions.map((sess) => (
+                    <tr
+                      key={sess.session_id}
+                      onClick={() => onNavigate('sessions', sess.session_id)}
+                      className="cursor-pointer transition-colors hover:bg-slate-50"
+                    >
+                      <td className="px-5 py-3 font-mono text-xs text-slate-800">{sess.session_id}</td>
+                      <td className="px-5 py-3 text-slate-600 tabular-nums">{formatDateTime(sess.started_at)}</td>
+                      <td className="px-5 py-3 text-right font-mono text-xs text-slate-600 tabular-nums">
+                        {formatDuration(sess.started_at, sess.ended_at)}
+                      </td>
+                      <td className="px-5 py-3 text-slate-700">{humanizeKey(sess.status)}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    );
+  }
+
+  // ================= CARETAKER TIER OVERVIEW =================
   const reviewItems: ReviewItem[] = [...(overview.review_items ?? [])]
     .filter((i) => i.status === 'pending')
     .sort((a, b) => (URGENCY_RANK[a.urgency] ?? 9) - (URGENCY_RANK[b.urgency] ?? 9));
@@ -186,14 +536,10 @@ export function OverviewView({
     { label: 'Sessions logged', value: overview.counts.sessions },
     { label: 'Urgent / high alerts', value: overview.counts.urgent_review_items ?? urgentCount },
     { label: 'Personalization queue', value: overview.counts.pending_candidates },
-    { label: 'Scheduled check-ins due', value: overview.counts.due_checkins ?? overview.due_checkins?.length ?? 0 },
+    { label: 'Scheduled check-ins due', value: overview.counts.due_checkins ?? dueCheckins.length },
   ];
 
-  const latest = overview.latest_summary;
   const pending: MemoryCandidate[] = overview.pending_candidates;
-  const sessions: SessionRecord[] = overview.recent_sessions.slice(0, 6);
-  const dueCheckins = overview.due_checkins ?? [];
-  const tierInfo = TIER_SUMMARY_COPY[careTier] ?? TIER_SUMMARY_COPY.caretaker;
 
   async function submitDynamicOption(item: ReviewItem, option: ReviewCustomOption) {
     if (!onReviewItemAction) return;
@@ -243,14 +589,14 @@ export function OverviewView({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-            Memory Assistant Overview
+            Caregiver Overview
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            {tierInfo.label} · {tierInfo.detail}
+            Prioritized alerts, hallucination &amp; event review, personalization guardrails, and proactive check-ins.
           </p>
         </div>
         <div className="text-xs text-slate-500">
-          <span>Assistant state: </span>
+          <span>Companion status: </span>
           <span className="font-medium text-slate-800">{stateLabel(overview.live.state)}</span>
         </div>
       </div>
@@ -275,29 +621,6 @@ export function OverviewView({
           </div>
         ))}
       </div>
-
-      {careTier === 'helper' && (
-        <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-teal-200 bg-teal-50/60 px-5 py-4">
-          <div className="flex items-center gap-3">
-            <ListChecks className="h-5 w-5 text-teal-700 shrink-0" aria-hidden="true" />
-            <div>
-              <div className="text-sm font-semibold text-slate-900">
-                Helper Routine Checklists Active
-              </div>
-              <div className="text-xs text-slate-600">
-                Manage “Leaving the House” &amp; morning checklists or launch them on the tablet.
-              </div>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => onNavigate('calendar')}
-            className="rounded-md bg-teal-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-teal-800 whitespace-nowrap shrink-0"
-          >
-            Open Checklists
-          </button>
-        </div>
-      )}
 
       {/* Dynamic Review Containers (urgent first) */}
       <section className="space-y-4">

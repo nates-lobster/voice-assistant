@@ -224,15 +224,11 @@ def _create_orchestrator(
     )
     orchestrator_ref.append(orchestrator)
 
-    tools: list[LiveToolSpec] = []
-    if memory is not None:
-        tools.extend(
-            build_memory_tools(
-                memory,
-                get_active_session_id=lambda: orchestrator.active_session_id,
-                include_checkins=settings.features.enable_checkins,
-            )
-        )
+    def _build_shared_tools() -> list[LiveToolSpec]:
+        shared: list[LiveToolSpec] = []
+        return shared
+
+    shared_tools: list[LiveToolSpec] = _build_shared_tools()
 
     proactive_gate: ProactivePolicyGate | None = None
     if settings.features.enable_scheduler and memory is not None:
@@ -290,6 +286,10 @@ def _create_orchestrator(
                 else None
             )
             orchestrator.set_assessment_scoring(protocols, rubric_analyzer)
+
+    if False:
+        pass
+    tools = shared_tools
 
     if settings.features.enable_web_display or bridge_state is not None:
         tools.extend(
@@ -403,8 +403,33 @@ def _create_orchestrator(
             )
         )
 
-    if tools:
-        orchestrator.set_tools([_wrap_tool_with_status_cue(spec, display) for spec in tools])
+    def _build_tools_for_tier(tier: str) -> tuple[LiveToolSpec, ...]:
+        clean_tier = (tier or settings.care_tier).strip().lower()
+        tier_tools: list[LiveToolSpec] = []
+        if memory is not None:
+            is_independent = clean_tier in {"coach", "helper"}
+            tier_tools.extend(
+                build_memory_tools(
+                    memory,
+                    get_active_session_id=lambda: orchestrator.active_session_id,
+                    include_checkins=settings.features.enable_checkins,
+                    allow_direct_fact_writes=is_independent,
+                    include_unverified_review_tools=(not is_independent),
+                    fact_source=f"voice_{clean_tier}",
+                )
+            )
+        tier_tools.extend(tools)
+        return tuple(_wrap_tool_with_status_cue(spec, display) for spec in tier_tools)
+
+    orchestrator.tool_factory = _build_tools_for_tier
+    initial_tier = (
+        memory.get_care_tier(default=settings.care_tier)
+        if memory is not None and callable(getattr(memory, "get_care_tier", None))
+        else settings.care_tier
+    )
+    initial_tools = _build_tools_for_tier(initial_tier)
+    if initial_tools:
+        orchestrator.set_tools(initial_tools)
 
     return orchestrator
 
@@ -416,6 +441,8 @@ _TOOL_STATUS_CUES: dict[str, str] = {
     "get_local_weather": "Let me check the weather for you…",
     "get_patient_fact": "Let me check my notes…",
     "list_patient_facts": "Let me check my notes…",
+    "upsert_patient_fact": "Updating your profile…",
+    "delete_patient_fact": "Removing that note…",
     "list_unverified_notes": "Let me check my notes…",
     "propose_memory_candidate": "Let me jot that down…",
     "log_cognitive_checkin": "Let me jot that down…",

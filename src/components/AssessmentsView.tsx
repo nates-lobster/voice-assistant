@@ -26,7 +26,13 @@ function extractPrimaryMetric(score: AssessmentScore): { value: number; max: num
   if (cvltTotal !== null) {
     return { value: cvltTotal, max: 80, label: 'Trials 1–5 Total' };
   }
-  for (const key of ['immediate_free_recall_count', 'score', 'total_score', 'correct_count']) {
+  if (score.protocol_id === 'trail_making' && typeof m.elapsed_s === 'number' && Number.isFinite(m.elapsed_s)) {
+    return { value: m.elapsed_s, max: null, label: 'Completion (sec)' };
+  }
+  if (typeof m.accuracy_pct === 'number' && Number.isFinite(m.accuracy_pct) && score.protocol_id !== 'number_span') {
+    return { value: m.accuracy_pct, max: 100, label: 'Accuracy (%)' };
+  }
+  for (const key of ['immediate_free_recall_count', 'max_span', 'score', 'total_score', 'correct_count']) {
     const raw = m[key];
     if (typeof raw === 'number' && Number.isFinite(raw)) {
       const target =

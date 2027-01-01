@@ -397,6 +397,15 @@ class SQLiteMemoryStore:
                 ).fetchall()
         return [dict(row) for row in rows]
 
+    def delete_patient_fact(self, fact_key: str) -> bool:
+        """Delete a profile fact by key (used by Coach/Helper direct voice edits or dashboard)."""
+        clean_key = fact_key.strip()
+        if not clean_key:
+            return False
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM patient_facts WHERE fact_key = ?", (clean_key,))
+            return int(cur.rowcount or 0) > 0
+
     def start_session(
         self,
         session_id: str,
@@ -1853,7 +1862,57 @@ class SQLiteMemoryStore:
         if clean not in {"coach", "helper", "caretaker"}:
             raise ValueError(f"Invalid care_tier: {care_tier!r} (expected coach, helper, or caretaker).")
         self.set_setting("care_tier", clean)
+        existing_profile = self.get_setting("account_profile")
+        if isinstance(existing_profile, dict):
+            existing_profile["care_tier"] = clean
+            existing_profile["updated_at"] = utc_now_iso()
+            self.set_setting("account_profile", existing_profile)
         return clean
+
+    def get_account_profile(self, default_tier: str = "caretaker") -> dict[str, Any]:
+        tier = self.get_care_tier(default=default_tier)
+        raw = self.get_setting("account_profile")
+        if isinstance(raw, dict):
+            return {
+                "display_name": str(raw.get("display_name", "")).strip(),
+                "primary_goal": str(raw.get("primary_goal", "")).strip(),
+                "care_tier": tier,
+                "onboarded": bool(raw.get("onboarded", False)),
+                "updated_at": str(raw.get("updated_at", "")),
+            }
+        return {
+            "display_name": "",
+            "primary_goal": "",
+            "care_tier": tier,
+            "onboarded": False,
+            "updated_at": "",
+        }
+
+    def set_account_profile(
+        self,
+        *,
+        display_name: str,
+        primary_goal: str = "",
+        care_tier: str,
+        onboarded: bool = True,
+    ) -> dict[str, Any]:
+        clean_tier = self.set_care_tier(care_tier)
+        profile = {
+            "display_name": display_name.strip(),
+            "primary_goal": primary_goal.strip(),
+            "care_tier": clean_tier,
+            "onboarded": bool(onboarded),
+            "updated_at": utc_now_iso(),
+        }
+        self.set_setting("account_profile", profile)
+        if profile["display_name"]:
+            self.upsert_patient_fact(
+                "preferred_name",
+                "basic_facts",
+                profile["display_name"],
+                source="account_setup",
+            )
+        return profile
 
     # --- Daily Calendar, Timeline & Proactive Check-In Manager ---
 

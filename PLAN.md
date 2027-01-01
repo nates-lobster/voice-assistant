@@ -186,7 +186,7 @@ Single local file at `SQLITE_DB_PATH` (default: `data/assistant.db`). Enable `PR
    - `sync_outbox` *(schema v5 — append-only push queue: `id`, `entity_type`, `entity_id`, `payload_json`, `created_at`, `acked_at`)*
    - `sync_state` *(schema v5 — key/value cursor: `device_id`, `last_pulled_cursor`, `last_synced_at`)*
    - `gallery_items`, `caregiver_review_items` *(schema v6 — expanded in v7 with `item_type` (`fact_candidate | event_claim | observation_concern | follow_up`), `follow_up_question`, `custom_options_json`, `caregiver_response_label`)*
-   - `app_settings` *(schema v7 — persistent UI/product preferences including `care_tier`: `coach | helper | caretaker`)*
+   - `app_settings` *(schema v7 — persistent UI/product preferences including `care_tier`: `coach | helper | caretaker`, and `account_profile` JSON)*
    - `scheduled_checkins` *(schema v7 — daily calendar timeline items, caregiver questions/instructions injected into live context, and routine-auto adjustment metadata)*
    - `care_checklists` *(schema v7 — Helper-tier interactive checklists such as "Leaving the House")*
    - Server-side hub DB tables: `caregiver_users`, `devices`, `caregiver_device_access`, plus mirrored synced entity tables scoped by `device_id`.
@@ -360,13 +360,16 @@ Why add it as an option:
   - [x] Automatic kiosk scene switching via `on_phase_display` in `build_assessment_tools` (`assessment_neutral` for `neutral_only`, Yes/No `choices` card for `yes_no_card`, returning to `active` on pause/finish)
 - [ ] Confirm voice engine runs normally whether kiosk browser or sync hub is connected or offline
 - [x] CLI interim review tool (`scripts/review_data.py`) to inspect summaries, review/promote/contextualize candidates, and view longitudinal assessment scores before the web UI is built
-- [x] **Memory Assistant v7 Upgrade (6-pillar release):**
+- [x] **Memory Assistant v7–v8 SaaS & Tier Authority Upgrade:**
   - [x] Centralized top secrets block + `${VAR}` substitution in `.env.example` / `config.py` (Gemini, Anthropic, OpenAI, Groq, Deepgram, AssemblyAI, Cartesia, ElevenLabs, Brave, AWS/Polly)
   - [x] Dynamic review containers (`fact_candidate` vs `event_claim` w/o Reject vs `observation_concern` with AI `follow_up_question` & `custom_options`)
   - [x] CVLT manual **Continue** gate (`assessment_continue`), distraction-free **Live Transcript Only** tablet capture box, and expanded CVLT scoring (`serial_clustering_pairs`, `recall_consistency_pct`, `intrusions_total`, `phase_breakdown`)
-  - [x] Reorganized **Personalization** view (`Basic Facts`, `Medical Info`, `Personality`, `Routines`, `Family`, `Caregiver Guidance`)
+  - [x] Reorganized **Personalization** view (`Basic Facts`, `Medical Info`, `Personality`, `Routines`, `Family`, `Caregiver Guidance`) + direct fact removal (`DELETE /api/memory/facts`) for self-managed tiers
   - [x] **Daily Calendar, Timeline & Check-In Manager** with 14-day interaction chart, caregiver instructions/questions injected into live context, and routine auto-adjustment (`AdaptiveSchedulePlanner.auto_adjust_checkins`)
-  - [x] **3 Selectable Product Tiers (`Coach` | `Helper` | `Caretaker`)**: `prompts/tier_*.md`, Coach **Number Span** & **N-Back** brain games saving to `assessment_scores`, Helper **Checklists** (`show_checklist` tool + interactive tablet UI), Caretaker full Memory Assistant suite
+  - [x] **3 Selectable Product Tiers (`Coach` | `Helper` | `Caretaker`) with End-to-End Authority & UI Pruning**:
+    - Tier-scoped voice tools via `SessionOrchestrator.tool_factory`: `coach`/`helper` grant live `upsert_patient_fact` & `delete_patient_fact` self-authority, while `caretaker` enforces strict read-only `patient_facts` + `propose_memory_candidate` queue and suppresses review items outside `caretaker`
+    - Expanded **Brain Lab** (`dual_n_back`, `n_back`, `number_span`, `stroop`, `trail_making`, `go_no_go`) saving structured metrics to `assessment_scores`
+    - **SaaS Account Setup / Plan Selection** (`GET/POST /api/settings/account` + `AccountSetupModal`), tier-pruned workspace navigation, and hardware `Tablet Screen` removed from primary SaaS chrome (`?view=tablet` preserved for kiosk preview)
 
 ### Phase 6 — Caregiver–Patient Voice / Video Calling (Future Goal — Hooks Only)
 - [x] Reserve `CallAdapter` Protocol, `CALL_SIGNAL_TYPES`, `CallSignalEnvelope`, and `NoOpCallAdapter` in `care_assistant/comms/base.py`

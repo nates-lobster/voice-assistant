@@ -3,24 +3,27 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   BookmarkCheck,
+  Brain,
   Calendar,
   Images,
   LayoutDashboard,
   MessageSquareText,
-  MonitorSmartphone,
   RefreshCw,
+  UserCog,
 } from 'lucide-react';
 import type {
+  AccountProfile,
   AssessmentRun,
   AssessmentScore,
   CalendarResponse,
   CareChecklist,
   CareTier,
   CoachGameScoreInput,
+  CognitiveGameId,
   GalleryItem,
   KioskScene,
   LiveSnapshot,
@@ -56,10 +59,52 @@ import { CalendarView } from './components/CalendarView';
 import { GalleryView } from './components/GalleryView';
 import { SessionsView } from './components/SessionsView';
 import { AssessmentsView } from './components/AssessmentsView';
+import { BrainLabView } from './components/BrainLabView';
+import { AccountSetupModal } from './components/AccountSetupModal';
 import { TabletScreen } from './components/TabletScreen';
 
 function todayIsoDate(): string {
   return new Date().toISOString().slice(0, 10);
+}
+
+const ACCOUNT_STORAGE_KEY = 'memory_assistant_account_v1';
+
+const DEFAULT_ACCOUNT: AccountProfile = {
+  display_name: '',
+  primary_goal: '',
+  care_tier: 'caretaker',
+  onboarded: false,
+};
+
+function readLocalAccount(): AccountProfile | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(ACCOUNT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AccountProfile>;
+    const tier =
+      parsed.care_tier === 'coach' || parsed.care_tier === 'helper' || parsed.care_tier === 'caretaker'
+        ? parsed.care_tier
+        : 'caretaker';
+    return {
+      display_name: typeof parsed.display_name === 'string' ? parsed.display_name : '',
+      primary_goal: typeof parsed.primary_goal === 'string' ? parsed.primary_goal : '',
+      care_tier: tier,
+      onboarded: Boolean(parsed.onboarded),
+      updated_at: parsed.updated_at,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalAccount(account: AccountProfile): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(ACCOUNT_STORAGE_KEY, JSON.stringify(account));
+  } catch {
+    // Ignore storage quota issues.
+  }
 }
 
 function getInitialRoute(): { view: ViewId; kiosk: boolean } {
@@ -69,6 +114,7 @@ function getInitialRoute(): { view: ViewId; kiosk: boolean } {
   const kiosk = params.get('kiosk') === '1' || params.get('kiosk') === 'true';
   if (
     viewParam === 'tablet' ||
+    viewParam === 'brain_lab' ||
     viewParam === 'calendar' ||
     viewParam === 'personalization' ||
     viewParam === 'memory' ||
@@ -84,20 +130,41 @@ function getInitialRoute(): { view: ViewId; kiosk: boolean } {
   return { view: 'overview', kiosk: false };
 }
 
-const NAV_ITEMS: Array<{ id: ViewId; label: string; icon: typeof LayoutDashboard }> = [
-  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-  { id: 'calendar', label: 'Calendar & Check-Ins', icon: Calendar },
-  { id: 'personalization', label: 'Personalization', icon: BookmarkCheck },
-  { id: 'assessments', label: 'Assessments', icon: Activity },
-  { id: 'sessions', label: 'Sessions', icon: MessageSquareText },
-  { id: 'gallery', label: 'Gallery', icon: Images },
-  { id: 'tablet', label: 'Tablet Screen', icon: MonitorSmartphone },
-];
+type NavItem = { id: ViewId; label: string; icon: typeof LayoutDashboard };
+
+function getNavItemsForTier(tier: CareTier): NavItem[] {
+  if (tier === 'coach') {
+    return [
+      { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+      { id: 'brain_lab', label: 'Brain Lab', icon: Brain },
+      { id: 'personalization', label: 'Profile & Directives', icon: BookmarkCheck },
+      { id: 'sessions', label: 'Sessions', icon: MessageSquareText },
+    ];
+  }
+  if (tier === 'helper') {
+    return [
+      { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+      { id: 'calendar', label: 'Agenda & Checklists', icon: Calendar },
+      { id: 'brain_lab', label: 'Focus Drills', icon: Brain },
+      { id: 'personalization', label: 'Preferences & Notes', icon: BookmarkCheck },
+      { id: 'sessions', label: 'Sessions', icon: MessageSquareText },
+      { id: 'gallery', label: 'Library', icon: Images },
+    ];
+  }
+  return [
+    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+    { id: 'calendar', label: 'Calendar & Check-Ins', icon: Calendar },
+    { id: 'personalization', label: 'Personalization', icon: BookmarkCheck },
+    { id: 'assessments', label: 'Assessments', icon: Activity },
+    { id: 'sessions', label: 'Sessions', icon: MessageSquareText },
+    { id: 'gallery', label: 'Gallery', icon: Images },
+  ];
+}
 
 const TIER_OPTIONS: Array<{ id: CareTier; label: string; hint: string }> = [
-  { id: 'coach', label: 'Coach', hint: 'Buddy + Brain Games' },
-  { id: 'helper', label: 'Helper', hint: 'Tasks & Checklists' },
-  { id: 'caretaker', label: 'Caretaker', hint: 'Full Memory Care' },
+  { id: 'coach', label: 'Coach', hint: 'Brutal accountability + Brain Lab' },
+  { id: 'helper', label: 'Helper', hint: 'Daily agenda, checklists & drills' },
+  { id: 'caretaker', label: 'Caretaker', hint: 'Full memory care & review lock' },
 ];
 
 export default function App() {
@@ -109,6 +176,10 @@ export default function App() {
   const [sseConnected, setSseConnected] = useState(false);
 
   const [careTier, setCareTier] = useState<CareTier>('caretaker');
+  const [account, setAccount] = useState<AccountProfile>(DEFAULT_ACCOUNT);
+  const [showAccountModal, setShowAccountModal] = useState(false);
+  const [selectedGame, setSelectedGame] = useState<CognitiveGameId>('dual_n_back');
+
   const [live, setLive] = useState<LiveSnapshot>(PREVIEW_LIVE);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
@@ -137,7 +208,7 @@ export default function App() {
   const loadLiveData = useCallback(
     async (dateOverride?: string) => {
       const targetDate = dateOverride ?? selectedDate;
-      const [ov, sessRes, candRes, factsRes, assessRes, galleryRes, reviewRes, calRes, chkRes] =
+      const [ov, sessRes, candRes, factsRes, assessRes, galleryRes, reviewRes, calRes, chkRes, accRes] =
         await Promise.all([
           bridgeApi.getOverview(),
           bridgeApi.getSessions(),
@@ -148,10 +219,14 @@ export default function App() {
           bridgeApi.getReviewItems('pending'),
           bridgeApi.getCalendar(targetDate),
           bridgeApi.getChecklists(true),
+          bridgeApi.getAccount().catch(() => null),
         ]);
-      const resolvedTier = (ov.care_tier ?? ov.live.care_tier ?? 'caretaker') as CareTier;
+      const resolvedTier = (accRes?.care_tier ?? ov.care_tier ?? ov.live.care_tier ?? 'caretaker') as CareTier;
       if (resolvedTier === 'coach' || resolvedTier === 'helper' || resolvedTier === 'caretaker') {
         setCareTier(resolvedTier);
+      }
+      if (accRes) {
+        setAccount(accRes);
       }
       setLive(ov.live);
       setSessions(sessRes.sessions);
@@ -164,13 +239,17 @@ export default function App() {
       setCalendar(calRes);
       setChecklists(chkRes.checklists);
       setSelectedSessionId((prev) => prev ?? sessRes.sessions[0]?.session_id ?? null);
+      return accRes;
     },
     [selectedDate]
   );
 
   const loadPreviewData = useCallback(() => {
-    setCareTier('caretaker');
-    setLive(PREVIEW_LIVE);
+    const stored = readLocalAccount();
+    const resolvedAccount = stored ?? DEFAULT_ACCOUNT;
+    setAccount(resolvedAccount);
+    setCareTier(resolvedAccount.care_tier);
+    setLive({ ...PREVIEW_LIVE, care_tier: resolvedAccount.care_tier });
     setSessions(PREVIEW_SESSIONS);
     setCandidates(PREVIEW_CANDIDATES);
     setFacts(PREVIEW_FACTS);
@@ -195,6 +274,7 @@ export default function App() {
     });
     setChecklists(PREVIEW_CHECKLISTS);
     setSelectedSessionId((prev) => prev ?? PREVIEW_SESSIONS[0]?.session_id ?? null);
+    return resolvedAccount;
   }, []);
 
   useEffect(() => {
@@ -206,9 +286,12 @@ export default function App() {
       if (!active) return;
       if (ok) {
         try {
-          await loadLiveData();
+          const accRes = await loadLiveData();
           if (!active) return;
           setMode('live');
+          if (accRes && !accRes.onboarded && !initial.kiosk && initial.view !== 'tablet') {
+            setShowAccountModal(true);
+          }
           unsubscribe = subscribeLiveEvents({
             onSnapshot: (snap) => setLive(snap),
             onStatus: (payload) =>
@@ -270,15 +353,28 @@ export default function App() {
           // Fall back to clearly labeled preview data if bridge stops responding.
         }
       }
-      loadPreviewData();
+      const previewAccount = loadPreviewData();
       setMode('preview');
+      if (!previewAccount.onboarded && !initial.kiosk && initial.view !== 'tablet') {
+        setShowAccountModal(true);
+      }
     })();
 
     return () => {
       active = false;
       if (unsubscribe) unsubscribe();
     };
-  }, [loadLiveData, loadPreviewData]);
+  }, [initial.kiosk, initial.view, loadLiveData, loadPreviewData]);
+
+  const navItems = useMemo(() => getNavItemsForTier(careTier), [careTier]);
+
+  useEffect(() => {
+    if (view === 'tablet') return;
+    const normalized = view === 'memory' ? 'personalization' : view;
+    if (!navItems.some((item) => item.id === normalized)) {
+      setView('overview');
+    }
+  }, [navItems, view]);
 
   useEffect(() => {
     if (!selectedSessionId) {
@@ -314,13 +410,49 @@ export default function App() {
     if (sessionId) setSelectedSessionId(sessionId);
   };
 
+  const handleLaunchGame = (game: CognitiveGameId) => {
+    setSelectedGame(game);
+    setView('brain_lab');
+  };
+
   const handleSelectTier = async (nextTier: CareTier) => {
     setCareTier(nextTier);
+    setAccount((prev) => {
+      const updated: AccountProfile = { ...prev, care_tier: nextTier, onboarded: true };
+      if (mode === 'preview') writeLocalAccount(updated);
+      return updated;
+    });
     setLive((prev) => ({ ...prev, care_tier: nextTier }));
     if (mode === 'live') {
       await bridgeApi.setTier(nextTier);
       await loadLiveData();
     }
+  };
+
+  const handleSaveAccount = async (nextAccount: AccountProfile) => {
+    setCareTier(nextAccount.care_tier);
+    setAccount(nextAccount);
+    setLive((prev) => ({ ...prev, care_tier: nextAccount.care_tier }));
+    if (mode === 'live') {
+      await bridgeApi.setAccount(nextAccount);
+      await loadLiveData();
+    } else {
+      writeLocalAccount(nextAccount);
+    }
+    setShowAccountModal(false);
+  };
+
+  const handleCloseAccountModal = () => {
+    if (!account.onboarded) {
+      const dismissed: AccountProfile = { ...account, care_tier: careTier, onboarded: true };
+      setAccount(dismissed);
+      if (mode === 'live') {
+        void bridgeApi.setAccount(dismissed).catch(() => {});
+      } else {
+        writeLocalAccount(dismissed);
+      }
+    }
+    setShowAccountModal(false);
   };
 
   const handleRefresh = async () => {
@@ -634,12 +766,21 @@ export default function App() {
         fact_key: factKey,
         category,
         fact_value: factValue,
-        source: 'caregiver_dashboard',
+        source: careTier === 'caretaker' ? 'caregiver_dashboard' : 'user_dashboard',
         updated_at: now,
       };
       const exists = prev.some((f) => f.fact_key === factKey);
       return exists ? prev.map((f) => (f.fact_key === factKey ? entry : f)) : [...prev, entry];
     });
+  };
+
+  const handleDeleteFact = async (factKey: string) => {
+    if (mode === 'live') {
+      await bridgeApi.deleteFact(factKey);
+      await loadLiveData();
+      return;
+    }
+    setFacts((prev) => prev.filter((f) => f.fact_key !== factKey));
   };
 
   const handleReviewItemAction = async (
@@ -988,7 +1129,7 @@ export default function App() {
         </div>
 
         <nav className="flex gap-1 overflow-x-auto px-3 pb-3 md:flex-col md:overflow-visible md:pb-6" aria-label="Main navigation">
-          {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+          {navItems.map(({ id, label, icon: Icon }) => {
             const active = view === id || (id === 'personalization' && view === 'memory');
             return (
               <button
@@ -1009,24 +1150,41 @@ export default function App() {
         </nav>
 
         <div className="mt-auto hidden border-t border-slate-100 px-6 py-4 text-xs text-slate-500 md:block">
-          {mode === 'live'
-            ? sseConnected
-              ? 'Connected to local bridge'
-              : 'Reconnecting to local bridge…'
-            : 'Preview data · Offline mode'}
+          <div>
+            {mode === 'live'
+              ? sseConnected
+                ? 'Synced with companion hub'
+                : 'Reconnecting to companion hub…'
+              : 'Preview workspace · Offline'}
+          </div>
+          <button
+            type="button"
+            onClick={() => setView('tablet')}
+            className="mt-1.5 text-[11px] font-medium text-slate-400 underline-offset-2 hover:text-slate-600 hover:underline"
+          >
+            Hardware kiosk preview
+          </button>
         </div>
       </aside>
 
       {/* Main workspace column */}
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-16 items-center justify-between gap-6 border-b border-slate-200 bg-white px-6 lg:px-10">
-          <div className="truncate text-sm text-slate-500">
-            {mode === 'preview'
-              ? 'Preview dataset · Connect local bridge for live SQLite records'
-              : `Memory Assistant · Local SQLite · ${careTier[0].toUpperCase()}${careTier.slice(1)} Tier`}
+          <div className="truncate text-sm text-slate-600">
+            <span className="font-medium text-slate-900">
+              {account.display_name ? account.display_name : 'Memory Assistant'}
+            </span>
+            <span className="mx-2 text-slate-300">·</span>
+            <span>{careTier[0].toUpperCase()}{careTier.slice(1)} Plan</span>
+            {account.primary_goal && (
+              <>
+                <span className="mx-2 hidden text-slate-300 sm:inline">·</span>
+                <span className="hidden text-slate-500 sm:inline">{account.primary_goal}</span>
+              </>
+            )}
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
             {mode === 'live' && (
               <button
                 type="button"
@@ -1040,10 +1198,11 @@ export default function App() {
             )}
             <button
               type="button"
-              onClick={() => setView('tablet')}
-              className="rounded-md bg-teal-700 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-teal-800 whitespace-nowrap shrink-0"
+              onClick={() => setShowAccountModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-md bg-teal-700 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-teal-800 whitespace-nowrap shrink-0"
             >
-              Open Tablet View
+              <UserCog className="h-3.5 w-3.5" aria-hidden="true" />
+              Account & Plan
             </button>
           </div>
         </header>
@@ -1055,8 +1214,19 @@ export default function App() {
             <OverviewView
               overview={overviewPayload}
               careTier={careTier}
+              scores={scores}
+              checklists={checklists}
               onNavigate={handleNavigate}
+              onLaunchGame={handleLaunchGame}
+              onToggleChecklistItem={handleToggleChecklistItem}
               onReviewItemAction={handleReviewItemAction}
+            />
+          ) : view === 'brain_lab' ? (
+            <BrainLabView
+              scores={scores}
+              runs={runs}
+              initialGame={selectedGame}
+              onSaveScore={handleSaveGameScore}
             />
           ) : view === 'calendar' ? (
             <CalendarView
@@ -1079,10 +1249,12 @@ export default function App() {
             />
           ) : view === 'personalization' || view === 'memory' ? (
             <PersonalizationView
+              careTier={careTier}
               candidates={candidates}
               facts={facts}
               onReview={handleReviewCandidate}
               onUpsertFact={handleUpsertFact}
+              onDeleteFact={handleDeleteFact}
             />
           ) : view === 'gallery' ? (
             <GalleryView
@@ -1105,6 +1277,15 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {showAccountModal && (
+        <AccountSetupModal
+          initialAccount={{ ...account, care_tier: careTier }}
+          isFirstRun={!account.onboarded}
+          onComplete={handleSaveAccount}
+          onClose={handleCloseAccountModal}
+        />
+      )}
     </div>
   );
 }
