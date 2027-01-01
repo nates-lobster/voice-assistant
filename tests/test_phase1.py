@@ -12,7 +12,12 @@ from care_assistant.core.config import ConfigError, load_settings
 from care_assistant.core.entrypoint import run_check
 from care_assistant.core.events import SessionEvent, SessionEventType, SessionState, TranscriptTurn
 from care_assistant.core.orchestrator import SessionOrchestrator
-from care_assistant.core.prompts import PromptLoadError, load_system_prompt
+from care_assistant.core.prompts import (
+    PromptLoadError,
+    append_tool_catalog,
+    build_tool_catalog,
+    load_system_prompt,
+)
 from care_assistant.triggers.terminal import parse_terminal_command
 from care_assistant.voice.mock import MockVoiceSessionAdapter
 
@@ -115,6 +120,53 @@ class Phase1Tests(unittest.TestCase):
 
         full_prompt = load_system_prompt(Path("prompts"), include_checkins=True)
         self.assertIn("Cognitive Check-In Script", full_prompt)
+
+
+    def test_tool_catalog_lists_exactly_the_registered_tools(self) -> None:
+        class _Tool:
+            def __init__(self, name: str, description: str) -> None:
+                self.name = name
+                self.description = description
+
+        tools = (
+            _Tool("show_gallery", "Open saved family photos."),
+            _Tool("play_music", "Play music."),
+        )
+        catalog = build_tool_catalog(tools)
+        self.assertIn("## Available tools", catalog)
+        self.assertIn("`show_gallery` — Open saved family photos.", catalog)
+        self.assertIn("`play_music` — Play music.", catalog)
+        # The catalog is the only place tool names come from, so no stray names.
+        self.assertEqual(catalog.count("- `"), 2)
+
+        # Duplicate names collapse; empty tool sets render nothing at all.
+        dup = build_tool_catalog((_Tool("play_music", "Play music."), _Tool("play_music", "Again.")))
+        self.assertEqual(dup.count("- `"), 1)
+        self.assertEqual(build_tool_catalog(()), "")
+        self.assertEqual(build_tool_catalog(None), "")
+
+    def test_append_tool_catalog_keeps_prompt_and_appends_section(self) -> None:
+        class _Tool:
+            name = "set_timer"
+            description = "Set a timer."
+
+        prompt = "Base prompt."
+        with_tools = append_tool_catalog(prompt, (_Tool(),))
+        self.assertTrue(with_tools.startswith("Base prompt."))
+        self.assertIn("## Available tools", with_tools)
+        self.assertIn("`set_timer`", with_tools)
+        self.assertIn("never invent a tool name", with_tools)
+        # No tools -> the prompt is untouched.
+        self.assertEqual(append_tool_catalog(prompt, ()), prompt)
+
+    def test_persona_prompt_does_not_hardcode_tool_names(self) -> None:
+        persona = Path("prompts/persona.md").read_text(encoding="utf-8")
+        # The hard-coded list drifted from what is actually registered (e.g.
+        # `search_images` is only registered with ENABLE_WEB_SEARCH=true), which is
+        # what makes models invent tool names like `show_images`.
+        self.assertNotIn("`search_images`", persona)
+        self.assertNotIn("`show_gallery`", persona)
+        self.assertIn("Available tools", persona)
 
     def test_load_system_prompt_missing_file_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

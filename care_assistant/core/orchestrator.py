@@ -18,7 +18,7 @@ from care_assistant.core.events import (
     TranscriptTurn,
     same_dialog_turn,
 )
-from care_assistant.core.prompts import load_system_prompt
+from care_assistant.core.prompts import append_tool_catalog, load_system_prompt
 from care_assistant.display.base import DisplayAdapter
 from care_assistant.memory.base import MemoryStore
 from care_assistant.triggers.base import TriggerAdapter
@@ -284,6 +284,10 @@ class SessionOrchestrator:
             system_prompt = f"{system_prompt.rstrip()}\n\n---\n\n{session_context}"
 
         session_tools = tuple(self.tool_factory(active_tier)) if self.tool_factory is not None else self.tools
+        # The prompt must advertise exactly the tools that are actually registered:
+        # providers such as Groq reject any call to a name that is not in the
+        # request's tool list, so a stale/hallucinated tool name aborts the turn.
+        system_prompt = append_tool_catalog(system_prompt, session_tools)
         self._active_session_id = session_id
         self._active_tier = active_tier
         self._paused = False

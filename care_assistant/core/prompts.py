@@ -26,6 +26,61 @@ def _read_prompt_file(path: Path, *, app_name: str) -> str:
     return content.replace("{{APP_NAME}}", app_name)
 
 
+def _tool_name_and_description(tool: object) -> tuple[str, str] | None:
+    name = getattr(tool, "name", None)
+    if not isinstance(name, str) or not name.strip():
+        return None
+    description = getattr(tool, "description", "") or ""
+    return name.strip(), " ".join(str(description).split())
+
+
+def build_tool_catalog(tools: object) -> str:
+    """Render the exact tools available this session as a system-prompt section.
+
+    Provider APIs such as Groq reject any tool call whose name is not in the
+    request's tool list, so the prompt must never advertise a tool that is not
+    registered. Building the list from the live tool specs (instead of a
+    hard-coded paragraph) keeps the two in sync for every feature-flag and tier
+    combination.
+    """
+    if not tools:
+        return ""
+    entries: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for tool in tools:  # type: ignore[union-attr]
+        parsed = _tool_name_and_description(tool)
+        if parsed is None:
+            continue
+        name, description = parsed
+        if name in seen:
+            continue
+        seen.add(name)
+        entries.append((name, description))
+    if not entries:
+        return ""
+
+    lines = [
+        "## Available tools",
+        "",
+        "These are the only tools you can call. Use the exact names below: never invent a "
+        "tool name, never rename or shorten one, and never call a tool that is not listed "
+        "here. If none of them fit what the person asked for, say so in your own words "
+        "instead of calling anything.",
+        "",
+    ]
+    for name, description in entries:
+        lines.append(f"- `{name}` — {description}" if description else f"- `{name}`")
+    return "\n".join(lines)
+
+
+def append_tool_catalog(system_prompt: str, tools: object) -> str:
+    """Append the live tool catalog to a system prompt (no-op when there are no tools)."""
+    catalog = build_tool_catalog(tools)
+    if not catalog:
+        return system_prompt
+    return f"{system_prompt.rstrip()}\n\n---\n\n{catalog}"
+
+
 def load_system_prompt(
     prompts_dir: Path,
     *,

@@ -743,7 +743,15 @@ class TranscriptAndAudioTracker:
     async def report_error(self, message: str) -> None:
         cleaned = message.strip()
         if cleaned:
-            await self._emit_notice(f"Pipeline error: {cleaned}")
+            hint = ""
+            lowered = cleaned.lower()
+            if "tool call validation failed" in lowered or "not in request.tools" in lowered:
+                hint = (
+                    " The model called a tool name that is not available in this session; "
+                    "only the tools listed in the 'Available tools' section of the system "
+                    "prompt can be called."
+                )
+            await self._emit_notice(f"Pipeline error: {cleaned}{hint}")
 
     async def _emit_notice(self, message: str) -> None:
         if self.on_notice is not None:

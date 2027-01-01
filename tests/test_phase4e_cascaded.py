@@ -19,7 +19,15 @@ from care_assistant.voice.pipecat_cascaded import (
     _build_pipecat_service,
     _build_user_aggregator_params,
 )
-from care_assistant.voice.pipecat_gemini import PipecatGeminiLiveAdapter
+from care_assistant.core.prompts import build_tool_catalog
+from care_assistant.tools.home_commands import build_home_command_tools
+from care_assistant.tools.web_lookup import build_web_lookup_tools
+from care_assistant.display.base import DisplayAdapter
+from care_assistant.voice.pipecat_gemini import (
+    PipecatGeminiLiveAdapter,
+    _format_tools_for_pipecat,
+    _register_tool_handlers,
+)
 from care_assistant.voice.timed_sequence import run_timed_word_sequence
 
 _CASCADED_ENV = {
@@ -536,6 +544,73 @@ class Phase4ECascadedTests(unittest.TestCase):
             legacy_kwargs={"voice_id": "v"},
         )
         self.assertEqual(legacy.kwargs, {"api_key": "k", "voice_id": "v"})
+
+
+    def test_every_live_tool_is_advertised_registered_and_listed_in_the_prompt(self) -> None:
+        """Groq rejects any call to a tool that is not in request.tools, so all three
+        views of the tool set (schema, handler registry, prompt catalog) must agree."""
+
+        class _Display(DisplayAdapter):
+            async def show_status(self, state, message: str = "") -> None:  # type: ignore[override]
+                pass
+
+            async def show_transcript(self, turn) -> None:  # type: ignore[override]
+                pass
+
+            async def show_notice(self, message: str) -> None:  # type: ignore[override]
+                pass
+
+            async def show_scene(self, scene: str, payload=None) -> None:  # type: ignore[override]
+                pass
+
+        async def _scenario() -> None:
+            tools = tuple(
+                build_home_command_tools(_Display(), gallery_lookup=lambda kind, query: [])
+            ) + tuple(
+                build_web_lookup_tools(brave_api_key="test-key", gallery_lookup=lambda kind, query: [])
+            )
+            names = [spec.name for spec in tools]
+            self.assertEqual(len(names), len(set(names)), "tool names must be unique")
+            self.assertGreaterEqual(len(names), 8)
+
+            # 1. The provider-facing schema advertises every tool.
+            formatted = _format_tools_for_pipecat(tools)
+            advertised: set[str] = set()
+            if isinstance(formatted, list):
+                for group in formatted:
+                    for decl in group.get("function_declarations", []):
+                        advertised.add(decl["name"])
+            else:  # ToolsSchema when pipecat is installed
+                advertised = {schema.name for schema in formatted.standard_tools}
+            self.assertEqual(advertised, set(names))
+
+            # 2. Every tool has a callable handler registered on the LLM service.
+            llm = _FakeLLM()
+            _register_tool_handlers(llm, tools)
+            self.assertEqual(set(llm.registered_functions), set(names))
+
+            # 3. The prompt catalog lists exactly those names and no others.
+            catalog = build_tool_catalog(tools)
+            for name in names:
+                self.assertIn(f"`{name}`", catalog)
+            self.assertEqual(catalog.count("- `"), len(names))
+            self.assertNotIn("`show_images`", catalog)
+
+            # 4. Each registered handler actually runs and returns a result.
+            results: list[object] = []
+
+            async def _collect(result: object) -> None:
+                results.append(result)
+
+            for name, callback in llm.registered_functions.items():
+                call = type("Call", (), {})()
+                call.arguments = {}
+                call.result_callback = _collect
+                await callback(call)  # type: ignore[operator]
+            self.assertEqual(len(results), len(names))
+            self.assertTrue(all(isinstance(item, dict) for item in results))
+
+        asyncio.run(_scenario())
 
     def test_cascaded_adapter_pipeline_topology_and_timed_tts(self) -> None:
         async def _scenario() -> None:
