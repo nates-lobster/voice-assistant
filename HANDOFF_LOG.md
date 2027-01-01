@@ -720,3 +720,20 @@
 - **Recommended next step:**
   - Run live voice test on Arch Linux / Raspberry Pi 4B (`npm run build && uv run care-assistant --dry-run` and live audio session) to tune waveform mouth sensitivity (`pcm16_to_normalized_level`) and verify talking/thinking transitions on real TTS output.
 
+---
+
+### 2026-12-31T17:11-08:00 — Agent B (Architect) — Fixed tools UnboundLocalError during orchestrator startup
+- **Branch:** `main` (current workspace)
+- **Files touched:**
+  - `care_assistant/core/entrypoint.py`, `tests/test_assessments_and_demo.py`, `HANDOFF_LOG.md`
+- **What changed:**
+  - Fixed `UnboundLocalError: cannot access local variable 'tools' where it is not associated with a value` in `care_assistant/core/entrypoint.py` by initializing `tools: list[LiveToolSpec] = []` prior to conditional assessment tool registration and removing the conflicting late assignment.
+  - Added unit test `test_create_orchestrator_with_demo_web_and_assessments` in `tests/test_assessments_and_demo.py` verifying full orchestrator initialization with assessments, demo mode, web display, and memory enabled.
+- **Interface / `.env` / SQLite schema changes:**
+  - None.
+- **Errors / blockers / open questions:**
+  - Verified offline via `python3 -m unittest discover -s tests` (118 tests passed), `compile_applet`, and `lint_applet`.
+- **Recommended next step:**
+  - Pull latest changes on Arch Linux and re-run `uv run care-assistant --demo --web`.
+
+

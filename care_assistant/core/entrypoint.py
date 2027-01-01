@@ -231,11 +231,7 @@ def _create_orchestrator(
     )
     orchestrator_ref.append(orchestrator)
 
-    def _build_shared_tools() -> list[LiveToolSpec]:
-        shared: list[LiveToolSpec] = []
-        return shared
-
-    shared_tools: list[LiveToolSpec] = _build_shared_tools()
+    tools: list[LiveToolSpec] = []
 
     proactive_gate: ProactivePolicyGate | None = None
     if settings.features.enable_scheduler and memory is not None:
@@ -263,6 +259,7 @@ def _create_orchestrator(
                 if proactive_gate is not None
                 else None
             )
+
             async def _on_phase_display(scene: str, payload: dict[str, Any]) -> None:
                 show_fn = getattr(display, "show_scene", None)
                 if callable(show_fn):
@@ -293,10 +290,6 @@ def _create_orchestrator(
                 else None
             )
             orchestrator.set_assessment_scoring(protocols, rubric_analyzer)
-
-    if False:
-        pass
-    tools = shared_tools
 
     if settings.features.enable_web_display or bridge_state is not None:
         tools.extend(

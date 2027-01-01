@@ -11,6 +11,7 @@ from care_assistant.assessments.analyzer import LocalAssessmentRubricAnalyzer
 from care_assistant.assessments.registry import load_assessment_protocols
 from care_assistant.assessments.tools import build_assessment_tools
 from care_assistant.core.config import load_settings
+from care_assistant.core.entrypoint import _create_orchestrator
 from care_assistant.core.events import SessionEvent, SessionEventType, SessionState, TranscriptTurn
 from care_assistant.core.orchestrator import SessionOrchestrator
 from care_assistant.display.terminal import NoOpDisplayAdapter
@@ -320,6 +321,32 @@ class AssessmentsAndDemoTests(unittest.TestCase):
             await adapter.stop()
 
         asyncio.run(_scenario())
+
+    def test_create_orchestrator_with_demo_web_and_assessments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "assistant.db"
+            settings = load_settings(
+                env_file=None,
+                environ={
+                    "APP_NAME": "care-assistant",
+                    "SQLITE_DB_PATH": str(db_path),
+                    "DEMO_MODE": "true",
+                    "ENABLE_MEMORY": "true",
+                    "ENABLE_ASSESSMENTS": "true",
+                    "ENABLE_WEB_DISPLAY": "true",
+                    "ENABLE_SCHEDULER": "true",
+                    "VOICE_PIPELINE_MODE": "unified",
+                },
+            )
+            orch = _create_orchestrator(settings, dry_run=True)
+            self.assertIsNotNone(orch)
+            self.assertIsNotNone(orch.tool_factory)
+            tools = orch.tool_factory("caretaker")
+            tool_names = {t.name for t in tools}
+            self.assertIn("start_assessment_run", tool_names)
+            self.assertIn("end_conversation", tool_names)
+            self.assertIn("present_screen_choices", tool_names)
+            self.assertIn("get_patient_fact", tool_names)
 
 
 if __name__ == "__main__":
