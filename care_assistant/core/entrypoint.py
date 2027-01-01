@@ -58,6 +58,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print redacted configuration summary, verify Markdown prompts, and exit.",
     )
     parser.add_argument(
+        "--check-live",
+        action="store_true",
+        help="Like --check, but also make one real request per configured provider "
+        "(Groq, Deepgram, Brave, Gemini, OpenAI, Anthropic, ElevenLabs, Cartesia, Open-Meteo).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Run the interactive terminal loop with a simulated voice adapter (no API/mic).",
@@ -281,6 +287,12 @@ def _create_orchestrator(
                 and hasattr(voice, "speak_timed_sequence")
                 else None
             )
+            speak_list_fn = (
+                (lambda words, gap_s: voice.speak_word_list(words, gap_s=gap_s))
+                if settings.voice_pipeline_mode == "segmented"
+                and hasattr(voice, "speak_word_list")
+                else None
+            )
             hold_fn = getattr(voice, "set_assessment_hold", None)
             tools.extend(
                 build_assessment_tools(
@@ -291,6 +303,7 @@ def _create_orchestrator(
                     on_delay_scheduled=on_delay,
                     on_phase_display=_on_phase_display,
                     speak_timed_sequence=speak_timed_fn,
+                    speak_word_list=speak_list_fn,
                     set_assessment_hold=hold_fn if callable(hold_fn) else None,
                 )
             )
@@ -616,6 +629,7 @@ def run_check(settings: Settings) -> int:
         )
     else:
         print("Web lookup tools disabled (set ENABLE_WEB_SEARCH=true and/or BRAVE_API_KEY).")
+    print("Tip: `uv run care-assistant --check-live` makes a real request to every configured provider.")
 
     if settings.features.enable_sync:
         print(
@@ -650,8 +664,17 @@ def main(argv: list[str] | None = None) -> int:
 
     _configure_logging(settings.log_level)
 
-    if args.check:
-        return run_check(settings)
+    if args.check or args.check_live:
+        code = run_check(settings)
+        if code != 0:
+            return code
+        if args.check_live:
+            from care_assistant.core.key_probe import format_probe_report, probe_keys
+
+            results = probe_keys(settings)
+            print(format_probe_report(results))
+            return 1 if any(r.status == "fail" for r in results) else 0
+        return 0
 
     if not args.dry_run:
         try:

@@ -31,6 +31,9 @@ uv sync --extra dev
 # Verify redacted config & Markdown prompts
 uv run care-assistant --check
 
+# Also make one REAL request per configured provider (Groq/Deepgram/Brave/Gemini/...)
+uv run care-assistant --check-live
+
 # Test interactive terminal lifecycle without mic or API key
 uv run care-assistant --dry-run
 

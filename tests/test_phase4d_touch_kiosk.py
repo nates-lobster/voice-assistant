@@ -99,7 +99,8 @@ class Phase4DTouchKioskTests(unittest.TestCase):
                 # React tablet screen: a Next/Done button plus the phase stepper.
                 self.assertIn(b'id="assessment-actions"', html)
                 self.assertIn(b'id="assessment-next-btn"', html)
-                self.assertIn(b'id="phase-steps"', html)
+                self.assertIn(b'id="phase-progress"', html)
+                self.assertIn(b'id="phase-progress-fill"', html)
                 self.assertIn(b"assessment_next", html)
                 self.assertIn(b"assessment_continue", html)
                 self.assertIn(b'id="mascot"', html)

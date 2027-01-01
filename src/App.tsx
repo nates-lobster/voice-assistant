@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BookmarkCheck,
@@ -104,6 +104,14 @@ function writeLocalAccount(account: AccountProfile): void {
   }
 }
 
+function filterTurnsAfterLoad<T extends { timestamp?: string }>(turns: T[], cutoff: number): T[] {
+  if (!cutoff || !Array.isArray(turns)) return turns;
+  return turns.filter((turn) => {
+    const ts = Date.parse(turn.timestamp ?? '');
+    return Number.isNaN(ts) || ts >= cutoff;
+  });
+}
+
 function getInitialRoute(): { view: ViewId; kiosk: boolean } {
   if (typeof window === 'undefined') return { view: 'overview', kiosk: false };
   const params = new URLSearchParams(window.location.search);
@@ -179,6 +187,9 @@ export default function App() {
   const [selectedGame, setSelectedGame] = useState<CognitiveGameId>('dual_n_back');
 
   const [live, setLive] = useState<LiveSnapshot>(PREVIEW_LIVE);
+  // Turns older than this are never displayed (page load / new activity), even though
+  // they stay in the model's context.
+  const loadCutoffRef = useRef<number>(0);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [sessionDetail, setSessionDetail] = useState<SessionDetail | null>(null);
@@ -288,7 +299,17 @@ export default function App() {
             setShowAccountModal(true);
           }
           unsubscribe = subscribeLiveEvents({
-            onSnapshot: (snap) => setLive(snap),
+            onSnapshot: (snap) =>
+              setLive((prev) => {
+                // A fresh page load must not replay the previous conversation on screen.
+                // The dialog stays in the LLM context; only the visible transcript resets.
+                const first = prev.session_id === null && prev.recent_turns.length === 0;
+                if (first) loadCutoffRef.current = Date.now();
+                return {
+                  ...snap,
+                  recent_turns: filterTurnsAfterLoad(snap.recent_turns, loadCutoffRef.current),
+                };
+              }),
             onStatus: (payload) =>
               setLive((prev) => {
                 const isNewSession =
@@ -300,11 +321,13 @@ export default function App() {
                 // and always clear the screen when a conversation ends or restarts.
                 const cleared =
                   payload.state === 'idle' || payload.state === 'ended' || isNewSession;
-                const serverTurns = Array.isArray(payload.recent_turns)
+                const rawTurns = Array.isArray(payload.recent_turns)
                   ? payload.recent_turns
                   : cleared
                     ? []
                     : prev.recent_turns;
+                // Never display turns that predate this page load / activity.
+                const serverTurns = filterTurnsAfterLoad(rawTurns, loadCutoffRef.current);
                 return {
                   ...prev,
                   state: payload.state,
@@ -335,6 +358,13 @@ export default function App() {
                   prev.session_id && turn.session_id && prev.session_id !== turn.session_id
                     ? { ...prev, recent_turns: [] as TranscriptTurn[] }
                     : prev;
+                if (
+                  turn.timestamp &&
+                  Date.parse(turn.timestamp) < loadCutoffRef.current &&
+                  !turn.streaming
+                ) {
+                  return base;
+                }
                 const last = base.recent_turns[base.recent_turns.length - 1];
                 // Same dialog turn: streamed chunks update the last row in place instead
                 // of appending one line per word. Turn ids make this exact; without ids

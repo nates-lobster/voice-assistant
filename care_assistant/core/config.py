@@ -21,6 +21,7 @@ _REASONING_EFFORT_VALUES = {"", "none", "default", "low", "medium", "high"}
 _KEYLESS_STT_PROVIDERS = {"faster_whisper"}
 _KEYLESS_TTS_PROVIDERS = {"piper", "kokoro"}
 _PIPER_SYNTHESIS_MODES = {"turn", "sentence"}
+_ASSESSMENT_WORD_PACING_MODES = {"timed", "list", "list_pauses"}
 _DEFAULT_FILLER_PHRASES = ("Got it.", "One sec.", "Let me check.")
 _ENV_REF_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -86,6 +87,9 @@ class Settings:
     piper_length_scale: float = 1.15
     piper_sentence_silence: float = 0.25
     piper_synthesis_mode: str = "turn"
+    # How CVLT-style word lists are spoken: "list" (one synthesis, comma pauses),
+    # "list_pauses" (one synthesis with provider pause tags), or "timed" (per word).
+    assessment_word_pacing: str = "list"
     enable_filler_audio: bool = False
     filler_phrases: tuple[str, ...] = _DEFAULT_FILLER_PHRASES
     turn_detection_mode: str = "silence"
@@ -286,6 +290,11 @@ class Settings:
             errors.append("PIPER_LENGTH_SCALE must be > 0.")
         if self.piper_sentence_silence < 0:
             errors.append("PIPER_SENTENCE_SILENCE must be >= 0.")
+        if self.assessment_word_pacing not in _ASSESSMENT_WORD_PACING_MODES:
+            errors.append(
+                f"Invalid ASSESSMENT_WORD_PACING: {self.assessment_word_pacing!r} "
+                "(expected 'list', 'list_pauses' or 'timed')."
+            )
         if self.piper_synthesis_mode not in _PIPER_SYNTHESIS_MODES:
             errors.append(
                 f"Invalid PIPER_SYNTHESIS_MODE: {self.piper_synthesis_mode!r} "
@@ -332,6 +341,7 @@ class Settings:
             "piper_length_scale": self.piper_length_scale,
             "piper_sentence_silence": self.piper_sentence_silence,
             "piper_synthesis_mode": self.piper_synthesis_mode,
+            "assessment_word_pacing": self.assessment_word_pacing,
             "enable_filler_audio": self.enable_filler_audio,
             "turn_detection_mode": self.turn_detection_mode,
             "vad_stop_secs": self.vad_stop_secs,
@@ -724,6 +734,7 @@ def load_settings(
         raise ConfigError("PIPER_SENTENCE_SILENCE must be >= 0.")
 
     piper_synthesis_mode = _get_str(source, "PIPER_SYNTHESIS_MODE", "turn").lower()
+    assessment_word_pacing = _get_str(source, "ASSESSMENT_WORD_PACING", "list").lower()
     if piper_synthesis_mode not in _PIPER_SYNTHESIS_MODES:
         raise ConfigError(
             f"Invalid PIPER_SYNTHESIS_MODE: {piper_synthesis_mode!r} "
@@ -807,6 +818,7 @@ def load_settings(
         piper_length_scale=piper_length_scale,
         piper_sentence_silence=piper_sentence_silence,
         piper_synthesis_mode=piper_synthesis_mode,
+        assessment_word_pacing=assessment_word_pacing,
         enable_filler_audio=_parse_bool(
             _get_str(source, "ENABLE_FILLER_AUDIO", ""),
             default=False,

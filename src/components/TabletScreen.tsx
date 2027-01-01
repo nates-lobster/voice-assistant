@@ -598,16 +598,18 @@ export function TabletScreen({
     container.scrollTop = container.scrollHeight;
   }, [visibleTurns.length, lastTurnText, isIdle]);
 
+  // Only the turns spoken *in this phase* are shown: the screen refreshes on every new
+  // activity instead of carrying the previous conversation forward.
   const assessmentUserTurns = useMemo(() => {
-    const userOnly = live.recent_turns.filter((t) => t.role === 'user' && t.text.trim());
-    if (!payload.phase_started_at) return userOnly.slice(-8);
-    const cutoff = Date.parse(payload.phase_started_at);
-    if (Number.isNaN(cutoff)) return userOnly.slice(-8);
-    const filtered = userOnly.filter((t) => {
-      const ts = Date.parse(t.timestamp);
-      return Number.isNaN(ts) || ts >= cutoff;
-    });
-    return (filtered.length > 0 ? filtered : userOnly).slice(-8);
+    const cutoff = Date.parse(payload.phase_started_at ?? '');
+    if (Number.isNaN(cutoff)) return [];
+    return (live.recent_turns ?? [])
+      .filter((t) => {
+        if (t.role !== 'user' || !(t.text || '').trim()) return false;
+        const ts = Date.parse(t.timestamp);
+        return Number.isNaN(ts) || ts >= cutoff;
+      })
+      .slice(-8);
   }, [live.recent_turns, payload.phase_started_at]);
   const lastAssessmentTurnText = assessmentUserTurns[assessmentUserTurns.length - 1]?.text ?? '';
   // "Next" becomes "Done" the moment the speaker has actually answered this phase.
@@ -1413,40 +1415,32 @@ export function TabletScreen({
               {/* Neutral Assessment Capture Box (Live User Transcript Only + Hard-coded Next/Done gate) */}
               {isAssessmentHold && (
                 <div className="space-y-5">
-                  {/* Phase stepper: which step of the assessment we are on. */}
-                  {payload.phase_steps && payload.phase_steps.length > 0 && (
-                    <ol className="flex flex-wrap gap-1.5" aria-label="Assessment steps">
-                      {payload.phase_steps.map((step, idx) => {
-                        const current = idx === (payload.phase_index ?? -1);
-                        const done = idx < (payload.phase_index ?? -1);
-                        return (
-                          <li
-                            key={`${step.phase_id}-${idx}`}
-                            className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${
-                              current
-                                ? 'border-sky-300/80 bg-sky-300/20 text-sky-100'
-                                : done
-                                  ? 'border-emerald-300/40 bg-emerald-300/10 text-emerald-200/90'
-                                  : 'border-slate-600/50 bg-slate-800/40 text-slate-400'
-                            }`}
-                          >
-                            <span className="flex h-4 w-4 items-center justify-center rounded-full bg-slate-900/60 text-[10px]">
-                              {done ? '✓' : idx + 1}
-                            </span>
-                            <span className="whitespace-nowrap">{step.label}</span>
-                          </li>
-                        );
-                      })}
-                    </ol>
-                  )}
+                  {/* Progress bar: one bar, not a row of 11 step chips. */}
+                  <div className="space-y-1.5" aria-label="Assessment progress">
+                    <div className="flex items-center justify-between text-[11px] font-medium tracking-[0.06em] text-sky-200/70 uppercase">
+                      <span>Progress</span>
+                      <span className="tabular-nums">
+                        {typeof payload.phase_index === 'number' && typeof payload.phase_total === 'number'
+                          ? `Step ${payload.phase_index + 1} of ${payload.phase_total}`
+                          : ''}
+                      </span>
+                    </div>
+                    <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-700/50">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-sky-400 to-emerald-300 transition-[width] duration-500"
+                        style={{
+                          width: `${
+                            typeof payload.phase_index === 'number' && typeof payload.phase_total === 'number' && payload.phase_total > 0
+                              ? Math.max(6, Math.min(100, Math.round(((payload.phase_index + 1) / payload.phase_total) * 100)))
+                              : 8
+                          }%`,
+                        }}
+                      />
+                    </div>
+                  </div>
                   <div>
                     <div className="text-xs font-medium tracking-[0.06em] text-sky-200/75 uppercase">
                       {payload.phase_label || payload.label || 'Memory Check-In'}
-                      {typeof payload.phase_index === 'number' && typeof payload.phase_total === 'number' && (
-                        <span className="ml-2 text-sky-200/50">
-                          Step {payload.phase_index + 1} of {payload.phase_total}
-                        </span>
-                      )}
                     </div>
                     <h2 className="mt-1 font-display text-2xl font-semibold text-slate-50">
                       {assessmentModelSpeaking
