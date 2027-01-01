@@ -296,13 +296,22 @@ export default function App() {
                   ((prev.state === 'idle' || prev.state === 'ended') &&
                     payload.state !== 'idle' &&
                     payload.state !== 'ended');
+                // The server owns the dialog: trust its rows whenever it sends them,
+                // and always clear the screen when a conversation ends or restarts.
+                const cleared =
+                  payload.state === 'idle' || payload.state === 'ended' || isNewSession;
+                const serverTurns = Array.isArray(payload.recent_turns)
+                  ? payload.recent_turns
+                  : cleared
+                    ? []
+                    : prev.recent_turns;
                 return {
                   ...prev,
                   state: payload.state,
                   message: payload.message,
                   session_id: payload.session_id,
                   audio_level: payload.state === 'responding' ? prev.audio_level : 0,
-                  recent_turns: isNewSession ? [] : prev.recent_turns,
+                  recent_turns: serverTurns,
                   scene:
                     payload.state === 'idle' || payload.state === 'ended'
                       ? 'idle'
@@ -327,11 +336,16 @@ export default function App() {
                     ? { ...prev, recent_turns: [] as TranscriptTurn[] }
                     : prev;
                 const last = base.recent_turns[base.recent_turns.length - 1];
+                // Same dialog turn: streamed chunks update the last row in place instead
+                // of appending one line per word. Turn ids make this exact; without ids
+                // fall back to the streaming flag.
                 const isStreamingUpdate =
                   last !== undefined &&
                   last.session_id === turn.session_id &&
                   last.role === turn.role &&
-                  (Boolean(last.streaming) || Boolean(turn.streaming));
+                  (last.turn_id != null && turn.turn_id != null
+                    ? last.turn_id === turn.turn_id
+                    : Boolean(last.streaming) || Boolean(turn.streaming));
 
                 if (isStreamingUpdate) {
                   const updatedLast: TranscriptTurn = {
@@ -339,6 +353,7 @@ export default function App() {
                     text: turn.text,
                     timestamp: turn.timestamp,
                     streaming: Boolean(turn.streaming),
+                    turn_id: turn.turn_id ?? last.turn_id ?? null,
                   };
                   return {
                     ...base,
@@ -352,6 +367,7 @@ export default function App() {
                   last !== undefined &&
                   last.session_id === turn.session_id &&
                   last.role === turn.role &&
+                  (last.turn_id == null || turn.turn_id == null) &&
                   normalize(last.text) === normalize(turn.text);
                 if (isDup) {
                   return base;
@@ -1178,7 +1194,7 @@ export default function App() {
           </p>
         </div>
 
-        <nav className="flex gap-1 overflow-x-auto px-3 pb-3 md:flex-col md:overflow-visible md:pb-6" aria-label="Main navigation">
+        <nav className="no-scrollbar flex gap-1 overflow-x-auto px-3 pb-3 md:flex-col md:overflow-visible md:pb-6" aria-label="Main navigation">
           {navItems.map(({ id, label, icon: Icon }) => {
             const active = view === id || (id === 'personalization' && view === 'memory');
             return (

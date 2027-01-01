@@ -23,7 +23,7 @@ from care_assistant.voice.pipecat_cascaded import (
     _build_speech_text_sanitizer,
     _build_whole_turn_text_buffer,
 )
-from care_assistant.voice.pipecat_gemini import _build_output_observer
+from care_assistant.voice.pipecat_gemini import _build_context_aggregators, _build_output_observer
 from care_assistant.voice.piper_runtime import DEFAULT_PIPER_SAMPLE_RATE, FillerAudioBank
 from care_assistant.voice.speech_text import normalize_for_speech
 
@@ -345,6 +345,45 @@ class HomeAndSpeechTests(unittest.TestCase):
             self.assertEqual(turns.count("I am here"), 2)  # one streaming + one finalized
 
         asyncio.run(_scenario())
+
+
+    def test_each_new_chat_builds_a_fresh_llm_context(self) -> None:
+        """A new chat must start a fresh LLM chat, not continue the old context."""
+
+        class _FakeContext:
+            def __init__(self, messages=None, tools=None) -> None:  # type: ignore[no-untyped-def]
+                self.messages = list(messages or [])
+                self.tools = tools
+
+        class _FakePair:
+            def __init__(self, context: object) -> None:
+                self.context = context
+
+            def user(self) -> object:
+                return object()
+
+            def assistant(self) -> object:
+                return object()
+
+        mods = {"LLMContext": _FakeContext, "LLMContextAggregatorPair": _FakePair}
+
+        _user1, _assistant1, context1 = _build_context_aggregators(
+            mods, llm=object(), system_prompt="system prompt", tools=()
+        )
+        _user2, _assistant2, context2 = _build_context_aggregators(
+            mods, llm=object(), system_prompt="system prompt", tools=()
+        )
+
+        # Each session gets its own context object: no turn history leaks across chats.
+        self.assertIsNotNone(context1)
+        self.assertIsNotNone(context2)
+        self.assertIsNot(context1, context2)
+        self.assertEqual(context1.messages, [{"role": "system", "content": "system prompt"}])
+        self.assertEqual(context2.messages, [{"role": "system", "content": "system prompt"}])
+
+        # Accumulating a turn in one chat never shows up in the next one.
+        context1.messages.append({"role": "user", "content": "hello"})
+        self.assertEqual(len(context2.messages), 1)
 
     def test_filler_processor_triggers_on_tool_call_start(self) -> None:
         async def _scenario() -> None:

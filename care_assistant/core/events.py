@@ -53,3 +53,19 @@ class TranscriptTurn:
     text: str
     timestamp: str = field(default_factory=utc_now_iso)
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+def same_dialog_turn(previous: TranscriptTurn, current: TranscriptTurn) -> bool:
+    """True when ``current`` is another chunk of the same streamed dialog turn.
+
+    Streamed turns carry a ``turn_id`` in their metadata, so a growing utterance
+    always collapses into one row. Turns without ids (legacy producers) still
+    merge while either side is flagged as streaming.
+    """
+    if previous.role != current.role or previous.session_id != current.session_id:
+        return False
+    prev_id = previous.metadata.get("turn_id")
+    turn_id = current.metadata.get("turn_id")
+    if prev_id is not None and turn_id is not None:
+        return prev_id == turn_id
+    return bool(previous.metadata.get("streaming")) or bool(current.metadata.get("streaming"))

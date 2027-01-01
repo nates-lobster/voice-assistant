@@ -334,6 +334,7 @@ class PipecatGeminiLiveAdapter:
 
         if tracker is not None:
             replayed = getattr(self, "_audio_gate", None)
+            await tracker.flush_user_turn()
             await tracker.flush_assistant_turn(return_to_listening=False)
             await tracker.report_summary(
                 replayed_chunks=replayed.buffered_replayed_chunks if replayed is not None else 0
@@ -480,7 +481,7 @@ class PipecatGeminiLiveAdapter:
                 async def _on_user_turn(_agg: Any, _strategy: Any, message: Any) -> None:
                     text = _extract_transcript_text(message)
                     if text:
-                        await tracker.record_user_transcript(text)
+                        await tracker.record_user_turn_final(text)
             except Exception:
                 logger.debug("on_user_turn_stopped hook unavailable")
 

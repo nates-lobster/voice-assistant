@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from care_assistant.core.config import ConfigError, load_settings
-from care_assistant.core.events import SessionEvent, SessionEventType
+from care_assistant.core.events import SessionEvent, SessionEventType, TranscriptTurn
 from care_assistant.core.orchestrator import SessionOrchestrator
 from care_assistant.display.terminal import NoOpDisplayAdapter
 from care_assistant.triggers.composite import CompositeTriggerAdapter
@@ -227,6 +227,66 @@ class Phase4And4ATests(unittest.TestCase):
 
         asyncio.run(_scenario())
 
+
+    def test_orchestrator_merges_streamed_user_turn_chunks_into_one_entry(self) -> None:
+        async def _scenario() -> None:
+            settings = load_settings(
+                environ={"PROMPTS_DIR": str(Path("prompts")), "ENABLE_MEMORY": "false"}
+            )
+            orch = SessionOrchestrator(
+                settings,
+                trigger=_OrderRecordingTrigger([]),
+                display=NoOpDisplayAdapter(),
+                voice=_OrderRecordingVoice([]),
+            )
+            # Word-sized user chunks of one utterance share a turn id.
+            for chunk in ["Hi", "Hi how", "Hi how are you"]:
+                await orch.handle_transcript(
+                    TranscriptTurn(
+                        session_id="s1",
+                        role="user",
+                        text=chunk,
+                        metadata={"streaming": True, "turn_id": "user-1"},
+                    )
+                )
+            await orch.handle_transcript(
+                TranscriptTurn(
+                    session_id="s1",
+                    role="user",
+                    text="Hi how are you",
+                    metadata={"streaming": False, "turn_id": "user-1"},
+                )
+            )
+            await orch.handle_transcript(
+                TranscriptTurn(
+                    session_id="s1",
+                    role="assistant",
+                    text="I am well",
+                    metadata={"streaming": False, "turn_id": "assistant-2"},
+                )
+            )
+            self.assertEqual(
+                [(t.role, t.text, bool(t.metadata.get("streaming"))) for t in orch._turns],
+                [
+                    ("user", "Hi how are you", False),
+                    ("assistant", "I am well", False),
+                ],
+            )
+
+            # A brand new user utterance with a fresh turn id is its own turn.
+            await orch.handle_transcript(
+                TranscriptTurn(
+                    session_id="s1",
+                    role="user",
+                    text="Yes",
+                    metadata={"streaming": True, "turn_id": "user-3"},
+                )
+            )
+            self.assertEqual(len(orch._turns), 3)
+            self.assertEqual(orch._turns[-1].text, "Yes")
+
+        asyncio.run(_scenario())
+
     def test_orchestrator_resumes_trigger_if_voice_start_fails(self) -> None:
         async def _scenario() -> None:
             log: list[str] = []
@@ -302,7 +362,7 @@ class Phase4And4ATests(unittest.TestCase):
             await tracker.record_assistant_text("I hear that you ")
             await tracker.record_assistant_text("would like to add pizza.")
             # Streaming deltas are visible immediately; the duplicate never doubled the buffer.
-            streamed = [t for t in turns if t[2]]
+            streamed = [t for t in turns if t[2] and t[0] == "assistant"]
             self.assertEqual(
                 streamed,
                 [
@@ -314,8 +374,10 @@ class Phase4And4ATests(unittest.TestCase):
             # Secondary aggregator turn-stopped hook carrying same text is ignored.
             await tracker.record_assistant_turn_final("I hear that you would like to add pizza.")
 
-            # In the next turn, saying "Yes" again IS recorded.
+            # In the next turn, saying "Yes" again IS recorded (as a fresh streaming turn).
             await tracker.record_user_transcript("Yes")
+            self.assertEqual(turns[-1], ("user", "Yes", True))
+            await tracker.flush_user_turn()
 
             finalized = [(role, text) for role, text, streaming in turns if not streaming]
             self.assertEqual(

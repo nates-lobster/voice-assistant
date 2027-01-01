@@ -11,7 +11,13 @@ from typing import Any
 
 from care_assistant.analysis.base import NoOpPostSessionAnalyzer, PostSessionAnalyzer
 from care_assistant.core.config import Settings
-from care_assistant.core.events import SessionEvent, SessionEventType, SessionState, TranscriptTurn
+from care_assistant.core.events import (
+    SessionEvent,
+    SessionEventType,
+    SessionState,
+    TranscriptTurn,
+    same_dialog_turn,
+)
 from care_assistant.core.prompts import load_system_prompt
 from care_assistant.display.base import DisplayAdapter
 from care_assistant.memory.base import MemoryStore
@@ -170,11 +176,9 @@ class SessionOrchestrator:
     async def handle_transcript(self, turn: TranscriptTurn) -> None:
         """Receive a side-channel transcript turn from the voice adapter."""
         is_streaming = bool(turn.metadata.get("streaming"))
-        if (
-            self._turns
-            and self._turns[-1].role == turn.role
-            and self._turns[-1].metadata.get("streaming")
-        ):
+        if self._turns and same_dialog_turn(self._turns[-1], turn):
+            # Streamed chunks replace the previous row of the same turn instead of
+            # accumulating one entry per word.
             self._turns[-1] = turn
         else:
             self._turns.append(turn)

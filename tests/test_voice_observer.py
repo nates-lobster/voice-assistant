@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import struct
 import unittest
 
@@ -160,7 +161,9 @@ class VoiceObserverTests(unittest.TestCase):
             await tracker.record_assistant_text("Hello! ")
             await tracker.record_assistant_text("How are you?")
             # Streaming deltas emit live turns; the final flush emits one finalized turn.
-            streaming_turns = [t for t in turns if t.metadata.get("streaming")]
+            streaming_turns = [
+                t for t in turns if t.metadata.get("streaming") and t.role == "assistant"
+            ]
             self.assertEqual([t.text for t in streaming_turns], ["Hello!", "Hello! How are you?"])
 
             await tracker.flush_assistant_turn()
@@ -248,13 +251,23 @@ class VoiceObserverTests(unittest.TestCase):
         asyncio.run(_scenario())
 
     def test_clean_whisper_transcript_strips_trailing_ghost_only(self) -> None:
+        # A trailing ghost phrase is stripped from any message, including a message
+        # that is *only* the ghost (it becomes empty and is dropped entirely).
         self.assertEqual(clean_whisper_transcript("I like tea. Thank you."), "I like tea.")
-        self.assertEqual(clean_whisper_transcript("Thank you. Thank you."), "Thank you.")
-        self.assertEqual(clean_whisper_transcript("Thank you."), "Thank you.")
+        self.assertEqual(clean_whisper_transcript("Thank you. Thank you."), "")
+        self.assertEqual(clean_whisper_transcript("Thank you."), "")
+        self.assertEqual(clean_whisper_transcript("thank you so much"), "")
         self.assertEqual(
             clean_whisper_transcript("Sounds lovely. Thanks for watching!"),
             "Sounds lovely.",
         )
+        # Genuine sentences that merely contain the words are preserved.
+        self.assertEqual(
+            clean_whisper_transcript("Thank you for the soup, I really liked it."),
+            "Thank you for the soup, I really liked it.",
+        )
+        self.assertEqual(clean_whisper_transcript("I like tea."), "I like tea.")
+        self.assertEqual(clean_whisper_transcript("   "), "")
 
     def test_assistant_dedup_survives_response_started(self) -> None:
         async def _scenario() -> None:
@@ -575,6 +588,109 @@ class VoiceObserverTests(unittest.TestCase):
 
         bridge.update_status(SessionState.LISTENING, "Listening")
         self.assertEqual(bridge.snapshot()["audio_level"], 0.0)
+
+    def test_user_speech_chunks_stream_into_one_turn_and_finalize_once(self) -> None:
+        async def _scenario() -> None:
+            turns: list[TranscriptTurn] = []
+
+            async def _on_transcript(turn: TranscriptTurn) -> None:
+                turns.append(turn)
+
+            tracker = TranscriptAndAudioTracker("s-user-stream", on_transcript=_on_transcript)
+            # Gemini Live sends user speech word by word, with no leading spaces.
+            for chunk in ["Hi", "how", "are", "you"]:
+                await tracker.record_user_transcript(chunk)
+            self.assertEqual([t.text for t in turns], ["Hi", "Hi how", "Hi how are", "Hi how are you"])
+            self.assertTrue(all(t.metadata.get("streaming") for t in turns))
+            # Every chunk belongs to the same dialog turn, so the UI merges them.
+            self.assertEqual(len({t.metadata.get("turn_id") for t in turns}), 1)
+
+            # The assistant starts responding -> the user turn is finalized once.
+            await tracker.record_assistant_text("I am well")
+            finalized_user = [t for t in turns if t.role == "user" and not t.metadata.get("streaming")]
+            self.assertEqual([t.text for t in finalized_user], ["Hi how are you"])
+            self.assertEqual(finalized_user[0].metadata.get("turn_id"), turns[0].metadata.get("turn_id"))
+
+        asyncio.run(_scenario())
+
+    def test_user_turn_that_is_only_thank_you_is_dropped_entirely(self) -> None:
+        async def _scenario() -> None:
+            turns: list[TranscriptTurn] = []
+
+            async def _on_transcript(turn: TranscriptTurn) -> None:
+                turns.append(turn)
+
+            tracker = TranscriptAndAudioTracker("s-thanks", on_transcript=_on_transcript)
+            await tracker.record_user_transcript("Thank you.")
+            await tracker.flush_user_turn()
+            self.assertEqual(turns, [])
+
+            # A real sentence with a trailing ghost keeps the sentence and drops the ghost.
+            await tracker.record_user_transcript("I like tea. Thank you.")
+            self.assertEqual(turns[-1].text, "I like tea.")
+            self.assertTrue(turns[-1].metadata.get("streaming"))
+            await tracker.flush_user_turn()
+            self.assertEqual(turns[-1].text, "I like tea.")
+            self.assertFalse(turns[-1].metadata.get("streaming"))
+
+        asyncio.run(_scenario())
+
+    def test_web_bridge_status_event_carries_dialog_and_ended_clears_it(self) -> None:
+        bridge = WebBridgeState(app_name="test-app")
+        bridge.append_turn(
+            TranscriptTurn(session_id="sess-1", role="assistant", text="Hi", timestamp="2026-12-31T20:00:00Z")
+        )
+        sub = bridge.subscribe()
+        bridge.update_status(SessionState.RESPONDING, "Speaking", session_id="sess-1")
+        # Clients get the dialog with the status event, so they never render stale rows.
+        event = ""
+        while True:
+            raw = sub.get_nowait()
+            if raw.startswith("event: status"):
+                event = raw
+                break
+        payload = json.loads(event.split("data: ", 1)[1])
+        self.assertEqual([t["text"] for t in payload["recent_turns"]], ["Hi"])
+        bridge.unsubscribe(sub)
+
+        bridge.update_status(SessionState.ENDED, "Ended", session_id="sess-1")
+        self.assertEqual(bridge.snapshot()["recent_turns"], [])
+
+    def test_web_bridge_merges_by_turn_id_and_keeps_separate_turns_apart(self) -> None:
+        bridge = WebBridgeState(app_name="test-app")
+        for chunk in ["Hi", "Hi how", "Hi how are you"]:
+            bridge.append_turn(
+                TranscriptTurn(
+                    session_id="sess-1",
+                    role="user",
+                    text=chunk,
+                    timestamp="2026-12-31T20:00:00Z",
+                    metadata={"streaming": True, "turn_id": "user-1"},
+                )
+            )
+        bridge.append_turn(
+            TranscriptTurn(
+                session_id="sess-1",
+                role="user",
+                text="Hi how are you",
+                timestamp="2026-12-31T20:00:01Z",
+                metadata={"streaming": False, "turn_id": "user-1"},
+            )
+        )
+        # A new utterance with a fresh turn id starts a new row instead of merging.
+        bridge.append_turn(
+            TranscriptTurn(
+                session_id="sess-1",
+                role="user",
+                text="Yes",
+                timestamp="2026-12-31T20:00:05Z",
+                metadata={"streaming": True, "turn_id": "user-2"},
+            )
+        )
+        rows = bridge.snapshot()["recent_turns"]
+        self.assertEqual([r["text"] for r in rows], ["Hi how are you", "Yes"])
+        self.assertFalse(rows[0]["streaming"])
+        self.assertTrue(rows[1]["streaming"])
 
 
 if __name__ == "__main__":

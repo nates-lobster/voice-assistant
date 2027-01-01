@@ -131,11 +131,14 @@ _WHISPER_TRAILING_GHOST_RE = re.compile(
 
 
 def clean_whisper_transcript(text: str) -> str:
-    """Clean trailing Whisper silence hallucinations while preserving genuine phrases.
+    """Strip Whisper silence hallucinations, including a trailing "thank you".
 
-    - If another sentence precedes a trailing ghost phrase (e.g. ``"I like tea. Thank you."``
-      or ``"Thank you. Thank you."``), only the trailing ghost copy is stripped.
-    - If the entire utterance is a single ``"Thank you."``, it is left intact.
+    The trailing ghost phrase is always removed, in any message and in any
+    position of the sentence: ``"I like tea. Thank you."`` becomes
+    ``"I like tea."`` and a bare ``"Thank you."`` becomes ``""`` (the whole
+    utterance is dropped so it never reaches the model or the transcript).
+    Repeated ghosts are stripped until nothing is left, and phrases that merely
+    *contain* the words (``"Thank you for the soup"``) are preserved.
     """
     cleaned = " ".join(text.split())
     if not cleaned:
@@ -144,11 +147,7 @@ def clean_whisper_transcript(text: str) -> str:
         match = _WHISPER_TRAILING_GHOST_RE.search(cleaned)
         if not match:
             break
-        prefix = cleaned[: match.start()].strip()
-        if not prefix:
-            # Standalone phrase — keep it so a genuine "Thank you." is never dropped.
-            break
-        cleaned = prefix.rstrip(",; ")
+        cleaned = cleaned[: match.start()].strip().rstrip(",; ")
         if not cleaned:
             return ""
     return cleaned
@@ -305,11 +304,17 @@ class TranscriptAndAudioTracker:
         self._reported_output_active = False
         self._reported_no_response = False
         self._assistant_buffer = ""
+        self._assistant_turn_id: str | None = None
         self._last_assistant_chunk = ""
         self._last_assistant_chunk_at = 0.0
         self._last_emitted_assistant_key = ""
         self._recent_assistant_keys: deque[tuple[str, float]] = deque(maxlen=16)
+        self._user_buffer = ""
+        self._user_turn_id: str | None = None
+        self._last_user_chunk = ""
+        self._last_user_chunk_at = 0.0
         self._last_user_text = ""
+        self._turn_seq = 0
         self._last_speech_at: float | None = None
         self._processing_started_at: float | None = None
         self.last_output_audio_at: float | None = None
@@ -349,6 +354,9 @@ class TranscriptAndAudioTracker:
         """Emit a status transition only when the state actually changes."""
         if state == self.current_state:
             return
+        if state in {SessionState.IDLE, SessionState.ENDED, SessionState.PAUSED} and self._user_buffer:
+            # The turn is over (chat ended/paused) even if no assistant text arrived.
+            await self.flush_user_turn()
         self.current_state = state
         if state is SessionState.PROCESSING:
             self._processing_started_at = self._clock()
@@ -467,6 +475,9 @@ class TranscriptAndAudioTracker:
         # cannot wipe dedup state before on_assistant_turn_stopped arrives.
         self._last_assistant_chunk = ""
         self._last_assistant_chunk_at = 0.0
+        if self._user_buffer:
+            # The model started its turn, so the user's utterance is complete.
+            await self.flush_user_turn()
         if self.current_state is SessionState.PAUSED:
             return
         if is_speaking:
@@ -480,14 +491,45 @@ class TranscriptAndAudioTracker:
             return
         await self.set_state(SessionState.PROCESSING, "Model preparing response...")
 
+    def _next_turn_id(self, role: str) -> str:
+        self._turn_seq += 1
+        return f"{role}-{self._turn_seq}"
+
     async def record_user_transcript(self, text: str) -> None:
+        """Record a user speech chunk, merging it into one live user turn.
+
+        Speech-to-text providers stream user speech word by word. Every chunk is
+        appended to the current utterance buffer and re-emitted as the same
+        ``streaming`` turn, so the UI renders one line that grows in place
+        instead of one row per word.
+        """
         cleaned = clean_whisper_transcript(text)
-        if not cleaned or cleaned == self._last_user_text:
+        if not cleaned:
             return
-        self._last_user_text = cleaned
+        now = time.monotonic()
+        # Guard against the same chunk arriving twice from parallel hooks (they
+        # arrive back-to-back, unlike genuinely repeated words such as "no no").
+        if cleaned == self._last_user_chunk and (now - self._last_user_chunk_at) < 0.05:
+            return
+        self._last_user_chunk = cleaned
+        self._last_user_chunk_at = now
+
+        buffer = _join_text_delta(self._user_buffer, cleaned)
+        if not buffer or buffer == self._user_buffer:
+            return
+        if buffer == self._last_user_text:
+            return
+        self._user_buffer = buffer
+        turn_id = self._user_turn_id or self._next_turn_id("user")
+        self._user_turn_id = turn_id
         if self.on_transcript is not None:
             await self.on_transcript(
-                TranscriptTurn(session_id=self.session_id, role="user", text=cleaned)
+                TranscriptTurn(
+                    session_id=self.session_id,
+                    role="user",
+                    text=buffer,
+                    metadata={"streaming": True, "turn_id": turn_id},
+                )
             )
         recently_spoke = (
             self.last_output_audio_at is not None
@@ -495,6 +537,64 @@ class TranscriptAndAudioTracker:
         )
         if self.current_state in {SessionState.LISTENING, SessionState.HEARING} and not recently_spoke:
             await self.set_state(SessionState.PROCESSING, "Transcript received — waiting for reply...")
+
+    async def flush_user_turn(self) -> str:
+        """Finalize the buffered user utterance and clear it.
+
+        Called when the user's turn ends (assistant starts responding, the turn
+        aggregator reports the final user message, the session pauses or ends).
+        """
+        text = self._user_buffer.strip()
+        turn_id = self._user_turn_id
+        self._user_buffer = ""
+        self._user_turn_id = None
+        self._last_user_chunk = ""
+        self._last_user_chunk_at = 0.0
+        if not text:
+            return ""
+        self._last_user_text = text
+        # The turn id lets the UI merge this finalized row into the streaming one,
+        # so a repeated utterance still gets its own turn without duplicating rows.
+        if self.on_transcript is not None:
+            await self.on_transcript(
+                TranscriptTurn(
+                    session_id=self.session_id,
+                    role="user",
+                    text=text,
+                    metadata={"streaming": False, "turn_id": turn_id or self._next_turn_id("user")},
+                )
+            )
+        return text
+
+    async def record_user_turn_final(self, text: str) -> None:
+        """Accept the aggregated final user message (aggregator hook)."""
+        cleaned = clean_whisper_transcript(text)
+        if not cleaned:
+            await self.flush_user_turn()
+            return
+        buffer = self._user_buffer
+        if buffer:
+            norm_buffer = _normalize_transcript_key(buffer)
+            norm_cleaned = _normalize_transcript_key(cleaned)
+            if norm_cleaned == norm_buffer or norm_cleaned.endswith(norm_buffer):
+                # The aggregated message only completes what we already streamed.
+                self._user_buffer = cleaned if norm_cleaned != norm_buffer else buffer
+                await self.flush_user_turn()
+                return
+            await self.flush_user_turn()
+            buffer = ""
+        if not buffer and cleaned == self._last_user_text:
+            return
+        self._last_user_text = cleaned
+        if self.on_transcript is not None:
+            await self.on_transcript(
+                TranscriptTurn(
+                    session_id=self.session_id,
+                    role="user",
+                    text=cleaned,
+                    metadata={"streaming": False, "turn_id": self._next_turn_id("user")},
+                )
+            )
 
     async def record_assistant_text(self, text: str, *, insert_spaces: bool = True) -> None:
         """Buffer a streaming assistant transcript chunk and emit the live turn text.
@@ -505,6 +605,9 @@ class TranscriptAndAudioTracker:
         """
         if not text:
             return
+        if self._user_buffer:
+            # The assistant starts responding: the user's turn is over.
+            await self.flush_user_turn()
         if not text.strip():
             # Whitespace-only chunk: still matters for joining ("Hello" + " " + "world"),
             # but there is nothing new to show on screen yet.
@@ -525,12 +628,14 @@ class TranscriptAndAudioTracker:
         await self.set_state(SessionState.RESPONDING, "Model responding...")
         clean_stream = normalize_for_speech(self._assistant_buffer)
         if clean_stream and self.on_transcript is not None:
+            turn_id = self._assistant_turn_id or self._next_turn_id("assistant")
+            self._assistant_turn_id = turn_id
             await self.on_transcript(
                 TranscriptTurn(
                     session_id=self.session_id,
                     role="assistant",
                     text=clean_stream,
-                    metadata={"streaming": True},
+                    metadata={"streaming": True, "turn_id": turn_id},
                 )
             )
 
@@ -545,6 +650,19 @@ class TranscriptAndAudioTracker:
             return
         norm = _normalize_transcript_key(cleaned)
         if self._was_recently_emitted_assistant(norm):
+            # The streaming row for this turn is already on screen: close it out with the
+            # same turn id instead of appending a duplicate row.
+            if self._assistant_turn_id is not None and self.on_transcript is not None:
+                turn_id = self._assistant_turn_id
+                self._assistant_turn_id = None
+                await self.on_transcript(
+                    TranscriptTurn(
+                        session_id=self.session_id,
+                        role="assistant",
+                        text=cleaned,
+                        metadata={"streaming": False, "turn_id": turn_id},
+                    )
+                )
             return
         self._record_emitted_assistant(norm)
         self._last_user_text = ""
@@ -554,7 +672,7 @@ class TranscriptAndAudioTracker:
                     session_id=self.session_id,
                     role="assistant",
                     text=cleaned,
-                    metadata={"streaming": False},
+                    metadata={"streaming": False, "turn_id": self._next_turn_id("assistant")},
                 )
             )
 
@@ -562,7 +680,9 @@ class TranscriptAndAudioTracker:
         """Emit any buffered assistant text and warn if a turn produced zero audio."""
         text = normalize_for_speech(self._assistant_buffer)
         audio_in_turn = self.output_audio_chunks_in_turn
+        turn_id = self._assistant_turn_id
         self._assistant_buffer = ""
+        self._assistant_turn_id = None
         self._last_assistant_chunk = ""
         self._last_assistant_chunk_at = 0.0
         self._last_speech_at = None
@@ -578,9 +698,15 @@ class TranscriptAndAudioTracker:
                             session_id=self.session_id,
                             role="assistant",
                             text=text,
-                            metadata={"streaming": False},
+                            metadata={
+                                "streaming": False,
+                                "turn_id": turn_id or self._next_turn_id("assistant"),
+                            },
                         )
                     )
+        # A user utterance that never got a reply still belongs to its own turn.
+        if self._user_buffer:
+            await self.flush_user_turn()
         if text and audio_in_turn == 0:
             await self._emit_notice(
                 f"Model sent text with 0 audio chunks in this turn — check {self.provider_label} audio/TTS configuration."

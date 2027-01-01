@@ -27,6 +27,30 @@ logger = logging.getLogger(__name__)
 ClientActionCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 
+def _merges_into_previous_turn(previous: dict[str, Any] | None, turn: dict[str, Any]) -> bool:
+    """True when ``turn`` is another chunk of the same dialog turn.
+
+    Streaming turns carry a ``turn_id`` minted by the transcript tracker, so a
+    growing utterance always collapses into one row even after the turn was
+    finalized once. Turns without ids (older clients) still merge while either
+    side is flagged as streaming, so word-sized chunks never split into rows.
+    """
+    if not previous:
+        return False
+    if previous.get("role") != turn.get("role"):
+        return False
+    if previous.get("session_id") != turn.get("session_id"):
+        return False
+    prev_id = previous.get("turn_id")
+    turn_id = turn.get("turn_id")
+    if prev_id is not None and turn_id is not None:
+        return prev_id == turn_id
+    if prev_id is None and turn_id is None:
+        return bool(previous.get("streaming")) or bool(turn.get("streaming"))
+    # One side is missing an id (legacy producer): fall back to the streaming flag.
+    return bool(previous.get("streaming")) or bool(turn.get("streaming"))
+
+
 class WebBridgeState:
     """Thread-safe live snapshot and SSE fan-out hub for `LocalWebBridgeServer`."""
 
@@ -129,11 +153,12 @@ class WebBridgeState:
                 if self._session_id and session_id != self._session_id:
                     self._recent_turns.clear()
                 self._session_id = session_id
-            # A new conversation always starts with a clean dialog.
-            if state in {SessionState.CONNECTING, SessionState.LISTENING} and previous_state in {
-                SessionState.IDLE,
-                SessionState.ENDED,
-            }:
+            # A new conversation always starts with a clean dialog, and ending a
+            # conversation clears the screen instead of leaving the old dialog up.
+            if state in {SessionState.IDLE, SessionState.ENDED} or (
+                state in {SessionState.CONNECTING, SessionState.LISTENING}
+                and previous_state in {SessionState.IDLE, SessionState.ENDED}
+            ):
                 self._recent_turns.clear()
             if state in {SessionState.IDLE, SessionState.ENDED} and self._scene != "idle":
                 weather = self._scene_payload.get("weather")
@@ -171,34 +196,36 @@ class WebBridgeState:
                     "state": self._state.value,
                     "message": self._message,
                     "session_id": self._session_id,
+                    # Clients treat the server as the source of truth for the dialog.
+                    "recent_turns": list(self._recent_turns),
                     "updated_at": self._updated_at,
                 },
             )
 
     def append_turn(self, turn: TranscriptTurn) -> None:
         is_streaming = bool(turn.metadata.get("streaming"))
+        turn_id = turn.metadata.get("turn_id")
         entry = {
             "session_id": turn.session_id,
             "role": turn.role,
             "text": turn.text,
             "timestamp": turn.timestamp,
             "streaming": is_streaming,
+            "turn_id": turn_id if isinstance(turn_id, str) else None,
         }
         with self._lock:
             # A new conversation starts a new dialog: never mix turns across sessions.
             if self._session_id and turn.session_id != self._session_id:
                 self._recent_turns.clear()
             self._session_id = turn.session_id
-            if (
-                self._recent_turns
-                and self._recent_turns[-1].get("role") == turn.role
-                and self._recent_turns[-1].get("session_id") == turn.session_id
-                and (self._recent_turns[-1].get("streaming") or is_streaming)
+            if _merges_into_previous_turn(
+                self._recent_turns[-1] if self._recent_turns else None, entry
             ):
-                self._recent_turns[-1]["text"] = turn.text
-                self._recent_turns[-1]["timestamp"] = turn.timestamp
-                self._recent_turns[-1]["streaming"] = is_streaming
-                merged = dict(self._recent_turns[-1])
+                last = self._recent_turns[-1]
+                last["text"] = turn.text
+                last["timestamp"] = turn.timestamp
+                last["streaming"] = is_streaming
+                merged = dict(last)
             else:
                 self._recent_turns.append(entry)
                 merged = entry
@@ -311,6 +338,10 @@ def _default_kiosk_html(app_name: str) -> str:
       --glow: rgba(100, 116, 139, 0.14);
     }
     * { box-sizing: border-box; }
+    /* Never show scrollbars anywhere in the kiosk: the caption and every other
+       scroll container scroll silently. */
+    html, body { scrollbar-width: none; -ms-overflow-style: none; }
+    *::-webkit-scrollbar { width: 0; height: 0; display: none; }
     body {
       margin: 0;
       min-height: 100vh;
@@ -325,6 +356,7 @@ def _default_kiosk_html(app_name: str) -> str:
       padding: 1.25rem 1rem;
       text-align: center;
       overflow-x: hidden;
+      overflow-y: hidden;
       transition: background-image 0.5s ease;
     }
     .view {
@@ -1081,6 +1113,7 @@ def _default_kiosk_html(app_name: str) -> str:
     }
 
     let lastState = 'idle', lastScene = 'idle', lastMsg = '';
+    let lastTurns = [], lastSessionId = null;
     const startTap = () => { sendAction({ type: 'start_session' }); };
     const mascot = createJellyMascot(el('mascot'), 'idle', () => {
       const isIdleNow = lastScene === 'idle' && (lastState === 'idle' || lastState === 'ended');
@@ -1124,8 +1157,14 @@ def _default_kiosk_html(app_name: str) -> str:
       else if (lastScene === 'choices' && s.scene_payload && s.scene_payload.prompt) el('status').textContent = s.scene_payload.prompt;
       else el('status').textContent = lastMsg || statusLabels[lastState] || 'Ready';
 
+      // Keep the last known dialog when an event carries no transcript, and drop it
+      // as soon as the session changes or the conversation ends.
+      if (Array.isArray(s.recent_turns)) lastTurns = s.recent_turns;
+      if (s.session_id && lastSessionId && s.session_id !== lastSessionId) lastTurns = [];
+      if (s.session_id) lastSessionId = s.session_id;
+      if (lastState === 'idle' || lastState === 'ended') lastTurns = [];
       const cap = el('caption');
-      const turns = (s.recent_turns || []).filter((t) => t.role !== 'system' && (t.text || '').trim()).slice(-6);
+      const turns = (lastTurns || []).filter((t) => t.role !== 'system' && (t.text || '').trim()).slice(-6);
       if (turns.length && lastScene !== 'assessment_neutral' && lastState !== 'processing') {
         cap.textContent = '';
         turns.forEach((t) => {
@@ -1243,6 +1282,7 @@ class WebDisplayAdapter:
             "scene": self._scene,
             "scene_payload": payload,
             "notice": self._notice,
+            "session_id": self._session_id,
             "recent_turns": list(self._recent_turns),
             "updated_at": utc_now_iso(),
         }
@@ -1278,11 +1318,12 @@ class WebDisplayAdapter:
         self._status_message = message
         if state is not SessionState.RESPONDING:
             self._audio_level = 0.0
-        # A new conversation starts a new dialog: clear the rolling transcript on wake.
-        if state in {SessionState.CONNECTING, SessionState.LISTENING} and previous_state in {
-            SessionState.IDLE,
-            SessionState.ENDED,
-        }:
+        # A new conversation starts a new dialog: clear the rolling transcript on wake,
+        # and clear it again when the conversation ends so nothing stale stays on screen.
+        if state in {SessionState.IDLE, SessionState.ENDED} or (
+            state in {SessionState.CONNECTING, SessionState.LISTENING}
+            and previous_state in {SessionState.IDLE, SessionState.ENDED}
+        ):
             self._recent_turns.clear()
         if state in {SessionState.IDLE, SessionState.ENDED} and self._scene != "idle":
             self._scene = "idle"
@@ -1308,29 +1349,28 @@ class WebDisplayAdapter:
 
     async def show_transcript(self, turn: TranscriptTurn) -> None:
         is_streaming = bool(turn.metadata.get("streaming"))
+        turn_id = turn.metadata.get("turn_id")
         # A new conversation starts a new dialog: never mix turns across sessions.
         if self._session_id is not None and turn.session_id != self._session_id:
             self._recent_turns.clear()
         self._session_id = turn.session_id
-        if (
-            self._recent_turns
-            and self._recent_turns[-1].get("role") == turn.role
-            and self._recent_turns[-1].get("session_id") == turn.session_id
-            and (self._recent_turns[-1].get("streaming") or is_streaming)
+        entry = {
+            "session_id": turn.session_id,
+            "role": turn.role,
+            "text": turn.text,
+            "timestamp": turn.timestamp,
+            "streaming": is_streaming,
+            "turn_id": turn_id if isinstance(turn_id, str) else None,
+        }
+        if _merges_into_previous_turn(
+            self._recent_turns[-1] if self._recent_turns else None, entry
         ):
-            self._recent_turns[-1]["text"] = turn.text
-            self._recent_turns[-1]["timestamp"] = turn.timestamp
-            self._recent_turns[-1]["streaming"] = is_streaming
+            last = self._recent_turns[-1]
+            last["text"] = turn.text
+            last["timestamp"] = turn.timestamp
+            last["streaming"] = is_streaming
         else:
-            self._recent_turns.append(
-                {
-                    "session_id": turn.session_id,
-                    "role": turn.role,
-                    "text": turn.text,
-                    "timestamp": turn.timestamp,
-                    "streaming": is_streaming,
-                }
-            )
+            self._recent_turns.append(entry)
         if self.bridge_state is not None:
             self.bridge_state.append_turn(turn)
         await self._broadcast()
