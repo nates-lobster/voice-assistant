@@ -737,3 +737,33 @@
   - Pull latest changes on Arch Linux and re-run `uv run care-assistant --demo --web`.
 
 
+---
+
+### 2027-01-01T00:00+00:00 — Arena Agent — Fixed missing transcript spaces, streaming on-screen dialog, hidden scrollbars & new-session dialog reset
+- **Branch:** `arena/55783518-voice-assistant`
+- **Files touched:**
+  - `care_assistant/voice/observer.py`
+  - `care_assistant/voice/pipecat_gemini.py`
+  - `care_assistant/voice/pipecat_cascaded.py`
+  - `care_assistant/display/web.py`
+  - `src/App.tsx`, `src/components/TabletScreen.tsx`
+  - `tests/test_voice_observer.py`, `tests/test_home_and_speech.py`, `tests/test_phase4.py`, `tests/test_phase5a_web_display.py`
+  - `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - **Root cause of `"I’macalmcompanion..."`:** `_join_text_delta` was a no-op stub — both branches returned `buffer + chunk`. Gemini Live streams word-sized `outputTranscription` chunks that sometimes omit the leading space, so every word boundary was glued. Rewrote it to insert a single space at word seams (`insert_spaces=True`, default) while leaving chunks with existing whitespace, closing punctuation, contractions (`I'` + `m`), decimals (`3.` + `5`), hyphenated compounds, and unspaced scripts (CJK/Thai) untouched. Cumulative snapshots (`chunk.startswith(buffer)`) replace the buffer instead of doubling.
+  - `TranscriptAndAudioTracker.record_assistant_text(text, *, insert_spaces=True)` now emits live `streaming=True` turns as chunks arrive, keeps whitespace-only chunks for joining, and only suppresses identical consecutive chunks arriving within 50 ms (parallel frame-type duplicates) so genuine repeats like `"no no"` survive.
+  - **Cascaded pipeline:** `_WholeTurnTextBufferProcessor` and `_SpeechTextSanitizerProcessor` feed every LLM token chunk into the tracker with `insert_spaces=False` (token streams already carry leading spaces), and `_build_output_observer(..., record_text_frames=False)` ignores TTS `TTSTextFrame` re-emissions so cascaded transcripts are never doubled. The observer is now created after the text processors so the flag reflects whether they exist.
+  - **Streaming on-screen dialog:** `WebBridgeState.append_turn` merges streaming deltas into the last turn and emits the merged entry; `WebDisplayAdapter.show_transcript` does the same (previously appended each delta as a separate row); the standalone kiosk fallback HTML (`_default_kiosk_html`) now renders a rolling 6-turn dialog with speaker labels + streaming cursor instead of a single caption line.
+  - **Hidden scrollbars + auto-scroll:** `TabletScreen.tsx` transcript/assessment/side-panel containers use `.no-scrollbar`; auto-scroll now pins `scrollTop = scrollHeight` on every text change (removed `scrollIntoView`, which could scroll the outer page); turn keys no longer remount on every streaming delta; kiosk fallback keeps its hidden-scrollbar caption and auto-scrolls.
+  - **New conversation = new dialog:** fixed `WebBridgeState.update_status` (captured `previous_state` before overwriting it — the wake-from-`IDLE`/`ENDED` clear never fired), plus clearing on session-id change in `WebBridgeState.append_turn`, `WebDisplayAdapter.show_transcript`, `WebDisplayAdapter.show_status`, and `App.tsx`'s `onTranscript` handler.
+  - Fixed missing `TranscriptTurn` type import in `src/App.tsx` (was a `tsc` error from the partial streaming edit).
+- **Interface / `.env` / SQLite schema changes:**
+  - `TranscriptTurn.metadata["streaming"] = True/False` on live/finalized turns (already typed as optional `streaming?: boolean` on `LiveSnapshot.recent_turns` entries).
+  - `record_assistant_text` gained keyword-only `insert_spaces: bool = True`; `_build_output_observer` gained keyword-only `record_text_frames: bool = True`.
+  - No `.env` or SQLite schema changes.
+- **Errors / blockers / open questions:**
+  - Fixed the 4 failing tests left by the partial edit (`test_transcript_deduplication_and_text_only_warning`, `test_assistant_dedup_survives_response_started`, `test_tracker_deduplicates_assistant_chunks_and_final_hook_and_allows_repeated_user_reply`, `test_web_bridge_clears_recent_turns_on_new_session`) by updating them to the streaming contract and fixing the `update_status` previous-state bug.
+  - `python3 -m unittest discover -s tests` → 126 tests OK; `npm run lint` (tsc --noEmit) and `npm run build` clean; kiosk fallback JS verified with `node --check`.
+  - Live Gemini Live audio + browser/tablet verification still pending on hardware (`pipecat` is not installed in this container).
+- **Recommended next step:**
+  - Pull the branch on Arch Linux and run a short live voice session (`uv run care-assistant --demo --web` or the real pipeline) to confirm spoken/transcribed text now keeps spaces and streams onto the tablet screen, then verify that ending and restarting a session starts a fresh dialog.

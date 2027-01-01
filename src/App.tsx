@@ -36,6 +36,7 @@ import type {
   SessionDetail,
   SessionRecord,
   SessionState,
+  TranscriptTurn,
   ViewId,
 } from './types';
 import { bridgeApi, probeBridge, subscribeLiveEvents } from './lib/api';
@@ -320,7 +321,12 @@ export default function App() {
               setLive((prev) => {
                 const normalize = (s: string) =>
                   s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-                const last = prev.recent_turns[prev.recent_turns.length - 1];
+                // A new conversation always starts a new dialog.
+                const base =
+                  prev.session_id && turn.session_id && prev.session_id !== turn.session_id
+                    ? { ...prev, recent_turns: [] as TranscriptTurn[] }
+                    : prev;
+                const last = base.recent_turns[base.recent_turns.length - 1];
                 const isStreamingUpdate =
                   last !== undefined &&
                   last.session_id === turn.session_id &&
@@ -335,9 +341,9 @@ export default function App() {
                     streaming: Boolean(turn.streaming),
                   };
                   return {
-                    ...prev,
+                    ...base,
                     session_id: turn.session_id,
-                    recent_turns: [...prev.recent_turns.slice(0, -1), updatedLast],
+                    recent_turns: [...base.recent_turns.slice(0, -1), updatedLast],
                     updated_at: turn.timestamp,
                   };
                 }
@@ -348,12 +354,12 @@ export default function App() {
                   last.role === turn.role &&
                   normalize(last.text) === normalize(turn.text);
                 if (isDup) {
-                  return prev;
+                  return base;
                 }
                 return {
-                  ...prev,
+                  ...base,
                   session_id: turn.session_id,
-                  recent_turns: [...prev.recent_turns.slice(-39), turn],
+                  recent_turns: [...base.recent_turns.slice(-39), turn],
                   updated_at: turn.timestamp,
                 };
               }),

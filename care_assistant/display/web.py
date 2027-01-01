@@ -113,6 +113,7 @@ class WebBridgeState:
         session_id: str | None = None,
     ) -> None:
         with self._lock:
+            previous_state = self._state
             self._state = state
             self._message = message
             if state is not SessionState.RESPONDING and self._audio_level != 0.0:
@@ -128,10 +129,11 @@ class WebBridgeState:
                 if self._session_id and session_id != self._session_id:
                     self._recent_turns.clear()
                 self._session_id = session_id
-            if (
-                state in {SessionState.CONNECTING, SessionState.LISTENING}
-                and self._state in {SessionState.IDLE, SessionState.ENDED}
-            ):
+            # A new conversation always starts with a clean dialog.
+            if state in {SessionState.CONNECTING, SessionState.LISTENING} and previous_state in {
+                SessionState.IDLE,
+                SessionState.ENDED,
+            }:
                 self._recent_turns.clear()
             if state in {SessionState.IDLE, SessionState.ENDED} and self._scene != "idle":
                 weather = self._scene_payload.get("weather")
@@ -183,6 +185,9 @@ class WebBridgeState:
             "streaming": is_streaming,
         }
         with self._lock:
+            # A new conversation starts a new dialog: never mix turns across sessions.
+            if self._session_id and turn.session_id != self._session_id:
+                self._recent_turns.clear()
             self._session_id = turn.session_id
             if (
                 self._recent_turns
@@ -193,10 +198,12 @@ class WebBridgeState:
                 self._recent_turns[-1]["text"] = turn.text
                 self._recent_turns[-1]["timestamp"] = turn.timestamp
                 self._recent_turns[-1]["streaming"] = is_streaming
+                merged = dict(self._recent_turns[-1])
             else:
                 self._recent_turns.append(entry)
+                merged = entry
             self._updated_at = utc_now_iso()
-            self._emit_locked("transcript", entry)
+            self._emit_locked("transcript", merged)
 
     def set_notice(self, message: str) -> None:
         with self._lock:
@@ -395,6 +402,14 @@ def _default_kiosk_html(app_name: str) -> str:
       color: #e2e8f0;
     }
     .caption::-webkit-scrollbar { display: none; }
+    .caption .turn { display: flex; flex-direction: column; gap: 0.15rem; margin-top: 0.55rem; text-align: left; }
+    .caption .turn:first-child { margin-top: 0; }
+    .caption .who { font-size: 0.72rem; font-weight: 600; letter-spacing: 0.04em; color: rgba(148, 163, 184, 0.75); }
+    .caption .turn.user .txt { color: #dbeafe; }
+    .caption .turn.assistant .txt { color: #b8f3e3; }
+    .caption .turn.assistant { align-items: flex-end; text-align: right; }
+    .caption .cursor { display: inline-block; width: 0.4rem; height: 0.9rem; margin-left: 0.3rem; border-radius: 9999px; background: currentColor; opacity: 0.75; vertical-align: middle; animation: blink 1s steps(2, start) infinite; }
+    @keyframes blink { to { visibility: hidden; } }
     .choices {
       display: flex;
       flex-wrap: wrap;
@@ -459,7 +474,7 @@ def _default_kiosk_html(app_name: str) -> str:
     <button id="tap-to-talk" class="tap-hint" type="button">Tap to Talk</button>
     <div id="active-body" class="hidden" style="width:100%;display:flex;flex-direction:column;align-items:center;">
       <div id="status" class="status">Listening…</div>
-      <div id="caption" class="caption hidden"></div>
+      <div id="caption" class="caption hidden" aria-live="polite"></div>
       <div id="choices" class="choices hidden"></div>
       <div id="controls" class="controls hidden">
         <button id="pause-btn" class="glass-btn control-btn" type="button">Pause</button>
@@ -1110,9 +1125,27 @@ def _default_kiosk_html(app_name: str) -> str:
       else el('status').textContent = lastMsg || statusLabels[lastState] || 'Ready';
 
       const cap = el('caption');
-      const last = (s.recent_turns && s.recent_turns.length) ? s.recent_turns[s.recent_turns.length - 1] : null;
-      if (last && lastScene !== 'assessment_neutral' && lastState !== 'processing') {
-        cap.textContent = last.text;
+      const turns = (s.recent_turns || []).filter((t) => t.role !== 'system' && (t.text || '').trim()).slice(-6);
+      if (turns.length && lastScene !== 'assessment_neutral' && lastState !== 'processing') {
+        cap.textContent = '';
+        turns.forEach((t) => {
+          const row = document.createElement('div');
+          row.className = 'turn ' + (t.role === 'user' ? 'user' : 'assistant');
+          const who = document.createElement('span');
+          who.className = 'who';
+          who.textContent = t.role === 'user' ? 'You' : 'Companion';
+          const txt = document.createElement('span');
+          txt.className = 'txt';
+          txt.textContent = t.text;
+          if (t.streaming) {
+            const cursor = document.createElement('span');
+            cursor.className = 'cursor';
+            txt.appendChild(cursor);
+          }
+          row.appendChild(who);
+          row.appendChild(txt);
+          cap.appendChild(row);
+        });
         cap.classList.remove('hidden');
         cap.scrollTop = cap.scrollHeight;
       } else cap.classList.add('hidden');
@@ -1187,6 +1220,7 @@ class WebDisplayAdapter:
         self._scene_payload: dict[str, Any] = {}
         self._weather: str = ""
         self._notice: str = ""
+        self._session_id: str | None = None
         self._recent_turns: deque[dict[str, Any]] = deque(maxlen=max(1, max_recent_turns))
 
         self._server: asyncio.Server | None = None
@@ -1239,10 +1273,17 @@ class WebDisplayAdapter:
             await server.wait_closed()
 
     async def show_status(self, state: SessionState, message: str = "") -> None:
+        previous_state = self._state
         self._state = state
         self._status_message = message
         if state is not SessionState.RESPONDING:
             self._audio_level = 0.0
+        # A new conversation starts a new dialog: clear the rolling transcript on wake.
+        if state in {SessionState.CONNECTING, SessionState.LISTENING} and previous_state in {
+            SessionState.IDLE,
+            SessionState.ENDED,
+        }:
+            self._recent_turns.clear()
         if state in {SessionState.IDLE, SessionState.ENDED} and self._scene != "idle":
             self._scene = "idle"
             self._scene_payload = {"weather": self._weather} if self._weather else {}
@@ -1266,13 +1307,30 @@ class WebDisplayAdapter:
         await self._broadcast()
 
     async def show_transcript(self, turn: TranscriptTurn) -> None:
-        self._recent_turns.append(
-            {
-                "role": turn.role,
-                "text": turn.text,
-                "timestamp": turn.timestamp,
-            }
-        )
+        is_streaming = bool(turn.metadata.get("streaming"))
+        # A new conversation starts a new dialog: never mix turns across sessions.
+        if self._session_id is not None and turn.session_id != self._session_id:
+            self._recent_turns.clear()
+        self._session_id = turn.session_id
+        if (
+            self._recent_turns
+            and self._recent_turns[-1].get("role") == turn.role
+            and self._recent_turns[-1].get("session_id") == turn.session_id
+            and (self._recent_turns[-1].get("streaming") or is_streaming)
+        ):
+            self._recent_turns[-1]["text"] = turn.text
+            self._recent_turns[-1]["timestamp"] = turn.timestamp
+            self._recent_turns[-1]["streaming"] = is_streaming
+        else:
+            self._recent_turns.append(
+                {
+                    "session_id": turn.session_id,
+                    "role": turn.role,
+                    "text": turn.text,
+                    "timestamp": turn.timestamp,
+                    "streaming": is_streaming,
+                }
+            )
         if self.bridge_state is not None:
             self.bridge_state.append_turn(turn)
         await self._broadcast()

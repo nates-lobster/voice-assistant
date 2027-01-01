@@ -916,6 +916,7 @@ def _build_output_observer(
     tracker: TranscriptAndAudioTracker,
     audio_gate: HalfDuplexAudioGate,
     is_timed_sequence_active: Callable[[], bool] | None = None,
+    record_text_frames: bool = True,
 ) -> Any:
     """Observe transcripts, status boundaries, output audio chunks, and error frames."""
     frame_processor_cls = mods["FrameProcessor"]
@@ -953,7 +954,7 @@ def _build_output_observer(
             elif text_types and isinstance(frame, text_types):
                 if is_timed_sequence_active is not None and is_timed_sequence_active():
                     pass
-                else:
+                elif record_text_frames:
                     text = getattr(frame, "text", "") or ""
                     await tracker.record_assistant_text(str(text))
             elif bot_speaking_types and isinstance(frame, bot_speaking_types):

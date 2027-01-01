@@ -347,6 +347,7 @@ Why add it as an option:
   - `assessment_neutral`: distraction-free screen during recall phases (never displays target words)
   - Reserved `incoming_call` / `in_call` scenes for Phase 6+
   - **Sync Rule:** Keep `src/components/TabletScreen.tsx` + `src/components/JellyMascot.tsx` + `src/lib/mascotRig.ts` and `care_assistant/display/web.py`'s `_default_kiosk_html` visually and functionally synced (`dist/` is served directly when built).
+  - **Streaming dialog & transcript spacing:** Assistant/user turns stream onto the tablet & kiosk screens as chunks arrive (`TranscriptTurn.metadata["streaming"]`), scrollbars are hidden with auto-scroll pinning, and every new conversation starts a fresh dialog (`WebBridgeState`, `WebDisplayAdapter`, `App.tsx`, `TabletScreen.tsx`, `_default_kiosk_html`). `_join_text_delta` in `voice/observer.py` restores spaces dropped by word-sized Gemini Live output-transcription chunks (`"I’macalm..."` → `"I’m a calm..."`) while keeping token-level LLM streams verbatim (`insert_spaces=False` from the cascaded processors).
 - [x] **Phase 5B — Sync Outbox & Remote Hub (device + hub backend complete; remote dashboard/TLS deploy pending):**
   - [x] Schema v5 in `SQLiteMemoryStore`: `sync_outbox`, `sync_state` (plus `enqueue_sync_event`, `list_pending_sync_events`, `ack_sync_events`, `get_sync_state`, `update_sync_state`, `apply_remote_sync_pull`)
   - [x] `.env` keys: `ENABLE_SYNC=false`, `SYNC_SERVER_URL=""`, `SYNC_DEVICE_ID=""`, `SYNC_DEVICE_TOKEN=""`, `SYNC_INTERVAL_S=60`

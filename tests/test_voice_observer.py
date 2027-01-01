@@ -12,6 +12,7 @@ from care_assistant.core.events import SessionState, TranscriptTurn
 from care_assistant.display.web import WebBridgeState
 from care_assistant.voice.observer import (
     TranscriptAndAudioTracker,
+    _join_text_delta,
     clean_whisper_transcript,
     compute_pcm16_rms,
     pcm16_to_normalized_level,
@@ -158,11 +159,16 @@ class VoiceObserverTests(unittest.TestCase):
 
             await tracker.record_assistant_text("Hello! ")
             await tracker.record_assistant_text("How are you?")
-            await tracker.flush_assistant_turn()
+            # Streaming deltas emit live turns; the final flush emits one finalized turn.
+            streaming_turns = [t for t in turns if t.metadata.get("streaming")]
+            self.assertEqual([t.text for t in streaming_turns], ["Hello!", "Hello! How are you?"])
 
-            self.assertEqual(len(turns), 2)
-            self.assertEqual(turns[1].role, "assistant")
-            self.assertEqual(turns[1].text, "Hello! How are you?")
+            await tracker.flush_assistant_turn()
+            final_turns = [t for t in turns if not t.metadata.get("streaming")]
+            self.assertEqual(len(final_turns), 2)
+            self.assertEqual(final_turns[0].role, "user")
+            self.assertEqual(final_turns[1].role, "assistant")
+            self.assertEqual(final_turns[1].text, "Hello! How are you?")
             self.assertTrue(any("0 audio chunks" in n for n in notices))
 
         asyncio.run(_scenario())
@@ -259,18 +265,22 @@ class VoiceObserverTests(unittest.TestCase):
 
             tracker = TranscriptAndAudioTracker("s-dup", on_transcript=_on_transcript)
             await tracker.record_assistant_text("Hello, it is a sunny afternoon.")
+            # Streaming delta emitted a live turn; flush emits the finalized turn.
+            self.assertEqual(len(turns), 1)
+            self.assertTrue(turns[0].metadata.get("streaming"))
             await tracker.flush_assistant_turn()
             # Simulates BotStartedSpeakingFrame hitting output_observer before assistant_agg fires.
             await tracker.record_response_started()
             await tracker.record_assistant_turn_final("Hello, it is a sunny afternoon.")
 
-            self.assertEqual(len(turns), 1)
-            self.assertEqual(turns[0].text, "Hello, it is a sunny afternoon.")
+            self.assertEqual(len(turns), 2)
+            self.assertEqual(turns[-1].text, "Hello, it is a sunny afternoon.")
+            self.assertFalse(turns[-1].metadata.get("streaming"))
 
             # User transcript also strips trailing Whisper ghost phrase.
             await tracker.record_user_transcript("We had soup for lunch. Thank you.")
-            self.assertEqual(len(turns), 2)
-            self.assertEqual(turns[1].text, "We had soup for lunch.")
+            self.assertEqual(len(turns), 3)
+            self.assertEqual(turns[2].text, "We had soup for lunch.")
 
         asyncio.run(_scenario())
 
@@ -305,6 +315,75 @@ class VoiceObserverTests(unittest.TestCase):
             self.assertEqual(len(turns), 4)
             self.assertEqual(turns[3].text, "I'm a calm voice.")
             self.assertFalse(turns[3].metadata.get("streaming"))
+
+        asyncio.run(_scenario())
+
+    def test_join_text_delta_restores_spaces_dropped_by_word_chunk_streams(self) -> None:
+        # Gemini Live output transcription emits word-sized chunks that may omit the
+        # leading space; joining them verbatim produced "I’macalmcompanion...".
+        chunks = [
+            "I’m", "a", "calm", "companion", "voice", "here", "to", "chat,", "share",
+            "a", "story,", "or", "simply", "listen.", "I’m", "not", "a", "person,",
+            "but", "a", "friendly", "program", "that’s", "designed", "to", "keep",
+            "our", "conversations", "gentle", "and", "comforting.", "How", "can",
+            "I", "make", "this", "evening", "a", "little", "brighter", "for", "you?",
+        ]
+        buffer = ""
+        for chunk in chunks:
+            buffer = _join_text_delta(buffer, chunk)
+        self.assertEqual(
+            buffer,
+            "I’m a calm companion voice here to chat, share a story, or simply listen. "
+            "I’m not a person, but a friendly program that’s designed to keep our "
+            "conversations gentle and comforting. How can I make this evening a little "
+            "brighter for you?",
+        )
+
+    def test_join_text_delta_preserves_existing_boundaries_punctuation_and_scripts(self) -> None:
+        # Chunks that already carry their own leading space are joined verbatim.
+        self.assertEqual(_join_text_delta("I", " am"), "I am")
+        self.assertEqual(_join_text_delta("I am", " a calm"), "I am a calm")
+        # Punctuation binds to the previous word; sentence punctuation opens a new space.
+        self.assertEqual(_join_text_delta("chat,", "share"), "chat, share")
+        self.assertEqual(_join_text_delta("listen.", "I’m"), "listen. I’m")
+        # Contractions and decimals stay glued.
+        self.assertEqual(_join_text_delta("I", "'"), "I'")
+        self.assertEqual(_join_text_delta("I'", "m"), "I'm")
+        self.assertEqual(_join_text_delta("3.", "5"), "3.5")
+        # Hyphenated compounds stay glued.
+        self.assertEqual(_join_text_delta("well-", "known"), "well-known")
+        # CJK/Thai text is written without spaces and stays glued.
+        self.assertEqual(_join_text_delta("今天", "天气"), "今天天气")
+        # Token-level LLM streams opt out of space insertion.
+        self.assertEqual(_join_text_delta("I", "'", insert_spaces=False), "I'")
+        self.assertEqual(_join_text_delta("I'", "m", insert_spaces=False), "I'm")
+        self.assertEqual(_join_text_delta("compan", "ion", insert_spaces=False), "companion")
+
+    def test_record_assistant_text_streams_live_and_keeps_repeated_words(self) -> None:
+        async def _scenario() -> None:
+            turns: list[TranscriptTurn] = []
+
+            async def _on_transcript(turn: TranscriptTurn) -> None:
+                turns.append(turn)
+
+            tracker = TranscriptAndAudioTracker("s-space", on_transcript=_on_transcript)
+            # Word-sized chunks with no leading spaces (Gemini Live output transcription).
+            for chunk in ["No", "no", "worries", "at", "all", "."]:
+                await tracker.record_assistant_text(chunk)
+            self.assertTrue(all(t.metadata.get("streaming") for t in turns))
+            self.assertEqual(turns[-1].text, "No no worries at all.")
+
+            await tracker.flush_assistant_turn()
+            self.assertFalse(turns[-1].metadata.get("streaming"))
+            self.assertEqual(turns[-1].text, "No no worries at all.")
+
+            # Token-level LLM chunks pass insert_spaces=False and keep mid-word splits intact.
+            tracker2 = TranscriptAndAudioTracker("s-token", on_transcript=_on_transcript)
+            await tracker2.record_assistant_text(" I", insert_spaces=False)
+            await tracker2.record_assistant_text(" am", insert_spaces=False)
+            await tracker2.record_assistant_text(" here", insert_spaces=False)
+            await tracker2.flush_assistant_turn()
+            self.assertEqual(turns[-1].text, "I am here")
 
         asyncio.run(_scenario())
 
