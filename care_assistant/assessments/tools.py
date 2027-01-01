@@ -63,6 +63,7 @@ def build_assessment_tools(
     on_delay_scheduled: Callable[[str, str, str], str | None] | None = None,
     on_phase_display: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     speak_timed_sequence: Callable[[list[str], float], Awaitable[None]] | None = None,
+    speak_word_list: Callable[[list[str], float], Awaitable[None]] | None = None,
     set_assessment_hold: Callable[[bool], None] | None = None,
 ) -> tuple[LiveToolSpec, ...]:
     """Build administration-only live tools backed by loaded JSON protocols and SQLite."""
@@ -598,7 +599,12 @@ def build_assessment_tools(
         intro = str(getattr(phase, "instruction_to_speaker", "") or "").strip()
         if intro:
             await speak_timed_sequence([intro], gap_s=0.6)
-        await speak_timed_sequence(words, gap_s)
+        # Prefer the single-synthesis list reader (clear words, no slurring); fall back
+        # to the per-word hardware-timed reader.
+        if speak_word_list is not None:
+            await speak_word_list(words, gap_s)
+        else:
+            await speak_timed_sequence(words, gap_s)
         _toggle_hold(True)
         if on_phase_display is not None and str(getattr(phase, "display_policy", "neutral_only")).strip().lower() != "yes_no_card":
             await on_phase_display(

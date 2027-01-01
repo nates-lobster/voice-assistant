@@ -880,3 +880,29 @@
   - Live device verification still pending (no pipecat/audio/Groq/Brave in this container).
 - **Recommended next step:**
   - On the device: `git pull`, then `npm install && npm run build` (the server also auto-rebuilds now — watch for the `*** FRONTEND BUNDLE IS OUT OF DATE ***` warning if it does not), restart, hard-reload `http://localhost:8765/?view=tablet&kiosk=1` and check the bottom-left `web <build-id>` stamp. Then run a CVLT phase (introduction first, then the list, `Next` unlocks after the list) and ask for a wombat photo with `BRAVE_API_KEY` set — Brave should now record the call.
+
+---
+
+### 2027-01-01T06:05+00:00 — Arena Agent — Live key probe, assessment progress bar, transcript refresh, no turn detection in phases, list-paced word reading
+- **Branch:** `arena/55783518-voice-assistant`
+- **Files touched:**
+  - `care_assistant/core/key_probe.py` (new: `probe_keys`, `format_probe_report`), `care_assistant/core/entrypoint.py` (`--check-live`, `web_lookup_tools_enabled` tip)
+  - `care_assistant/core/config.py` (`assessment_word_pacing` + validation), `care_assistant/voice/pipecat_cascaded.py` (`build_word_list_text`, `speak_word_list`, hold gate drops turn-detection frames)
+  - `care_assistant/assessments/tools.py` (`speak_word_list` preference)
+  - `care_assistant/display/web.py` (progress bar, `clear_turns`, clear-on-new-activity), `src/components/TabletScreen.tsx`, `src/App.tsx` (load cutoff)
+  - `prompts/persona.md` (image-search instruction), `.env.example`, `README.md`
+  - `tests/test_phase5.py`, `tests/test_phase4d_touch_kiosk.py`, `PLAN.md`, `HANDOFF_LOG.md`
+- **What changed:**
+  - **`uv run care-assistant --check-live`** (new): one real request per configured provider with a PASS/FAIL table and a non-zero exit when a configured provider fails. Probes Groq chat completions, Deepgram `/v1/speak` + `/v1/projects`, Brave images (`?q=wombat&count=1`), Gemini models, OpenAI/Anthropic/ElevenLabs/Cartesia models/voices, plus keyless Open-Meteo. Missing keys are reported as `----` (skipped), network/DNS/TLS failures as `FAIL` with the exception type, HTTP errors with status + body.
+  - **Progress bar** replaces the 11 step chips in both the React tablet (`TabletScreen.tsx`) and the Python kiosk (`display/web.py`): one bar, `Step N of M`, no chip row.
+  - **Transcript refreshes on new activity:** `WebBridgeState.clear_turns()` and `set_scene()` clear `_recent_turns` when the scene changes or an assessment `phase_id` changes; `App.tsx` also applies a page-load cutoff so a reload never replays the previous conversation. The model context is untouched.
+  - **No turn detection during a phase:** `_build_assessment_hold_gate` now also drops `UserStartedSpeakingFrame`/`UserStoppedSpeakingFrame` (VAD variants included) while held — the speaker talks as long as they want and only `Done` ends the turn.
+  - **Word lists spoken as one sentence:** `build_word_list_text()` + `PipecatCascadedAdapter.speak_word_list()`; `ASSESSMENT_WORD_PACING=list` (default, comma-separated), `list_pauses` (Deepgram `<#0.7#>`), `timed` (legacy per-word). Fixes the slurring from one TTS request per word.
+  - `persona.md` now explicitly tells the model to call the image-search tool when asked for a picture, instead of describing it or claiming it cannot find one.
+- **Interface / `.env` / SQLite schema changes:** new `ASSESSMENT_WORD_PACING` (list | list_pauses | timed, default `list`), documented `WEB_AUTO_BUILD` in `.env.example`, new `--check-live` CLI flag. No schema changes.
+- **Errors / blockers / open questions:**
+  - Full suite `python3 -m unittest discover -s tests` → 151 tests OK; `compileall`, `npm run lint`, `npm run build` OK; `node --check` on the kiosk script OK.
+  - The live probes cannot be verified from this sandbox (outbound network is restricted to github/npm/pypi — every probe returns `URLError TLS/SSL` here). Mocked-request tests cover the probe logic and the HTTP-error path.
+  - `tests/test_phase1.py::test_persona_prompt_does_not_hardcode_tool_names` forbids backticked tool names in `prompts/persona.md`, so the image instruction points at the generated **Available tools** list instead of naming `search_images`.
+- **Recommended next step:**
+  - Run `uv run care-assistant --check-live` on the device: it will show exactly which provider rejects the key. Then rebuild the frontend (`npm install && npm run build`, or restart and let the auto-build run), reload the tablet, and run one CVLT phase (progress bar, intro first, list read as one sentence, `Next`/`Done`, no turn detection) and one wombat image request.

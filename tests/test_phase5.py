@@ -240,6 +240,113 @@ class Phase5Tests(unittest.TestCase):
         self.assertTrue(web_lookup_tools_enabled(key_only))
         self.assertIn("search_images", [t.name for t in build_web_lookup_tools(brave_api_key="BSA-test-key")])
 
+
+    def test_key_probe_reports_configured_and_missing_providers(self) -> None:
+        from unittest import mock
+
+        from care_assistant.core import key_probe
+        from care_assistant.core.key_probe import format_probe_report, probe_keys
+
+        settings = load_settings(
+            environ={
+                "GROQ_API_KEY": "gsk_test",
+                "DEEPGRAM_API_KEY": "dg_test",
+                "BRAVE_API_KEY": "BSA_test",
+                "GOOGLE_API_KEY": "gm_test",
+                "ENABLE_WEB_SEARCH": "true",
+            }
+        )
+        calls: list[str] = []
+
+        def _fake_request(url: str, **_kwargs):  # type: ignore[no-untyped-def]
+            calls.append(url)
+            if "brave" in url:
+                return 200, b'{"results": [{"title": "wombat"}]}'
+            if "generativelanguage" in url:
+                return 200, b'{"models": []}'
+            if "deepgram" in url and "speak" in url:
+                return 200, b"audio-bytes" * 20
+            if "openai" in url and "chat" in url:
+                return 200, b'{"choices": [{"message": {"content": "OK"}}]}'
+            if "open-meteo" in url:
+                return 200, b'{"current_weather": {}}'
+            return 200, b"{}"
+
+        with mock.patch.object(key_probe, "_request", side_effect=_fake_request):
+            results = probe_keys(settings)
+        by_name = {r.name: r for r in results}
+        self.assertEqual(by_name["brave:images"].status, "ok")
+        self.assertEqual(by_name["gemini"].status, "ok")
+        self.assertEqual(by_name["openai"].status, "missing")
+        self.assertEqual(by_name["anthropic"].status, "missing")
+        # A provider that answers with the wrong shape must be reported as failed.
+        self.assertEqual(len([r for r in results if r.status == "fail"]), 0)
+        report = format_probe_report(results)
+        self.assertIn("PASS", report)
+        self.assertIn("brave:images", report)
+        self.assertIn("Not configured", report)
+        self.assertTrue(any("brave" in c for c in calls))
+
+    def test_key_probe_marks_http_errors_as_failed(self) -> None:
+        import urllib.error
+        from unittest import mock
+
+        from care_assistant.core import key_probe
+
+        settings = load_settings(environ={"BRAVE_API_KEY": "BSA_test"})
+
+        def _boom(url: str, **_kwargs):  # type: ignore[no-untyped-def]
+            raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+
+        with mock.patch.object(key_probe, "_request", side_effect=_boom):
+            results = {r.name: r for r in key_probe.probe_keys(settings)}
+        self.assertEqual(results["brave:images"].status, "fail")
+        self.assertIn("401", results["brave:images"].detail)
+
+    def test_word_list_text_speaks_one_sentence_with_pauses(self) -> None:
+        from care_assistant.voice.pipecat_cascaded import build_word_list_text
+
+        words = ["apple", "banana", "chair"]
+        self.assertEqual(build_word_list_text(words, 1.0), "apple, banana, chair.")
+        self.assertEqual(
+            build_word_list_text(words, 1.0, mode="list_pauses", tts_provider="deepgram"),
+            "apple<#1.00#>banana<#1.00#>chair",
+        )
+        # Unknown providers never get the Deepgram pause syntax.
+        self.assertEqual(
+            build_word_list_text(words, 1.0, mode="list_pauses", tts_provider="piper"),
+            "apple, banana, chair.",
+        )
+        self.assertEqual(build_word_list_text([], 1.0), "")
+
+    def test_assessment_word_pacing_config(self) -> None:
+        settings = load_settings(environ={})
+        self.assertEqual(settings.assessment_word_pacing, "list")
+        self.assertEqual(
+            load_settings(environ={"ASSESSMENT_WORD_PACING": "timed"}).assessment_word_pacing,
+            "timed",
+        )
+        bad = load_settings(environ={"ASSESSMENT_WORD_PACING": "bogus"})
+        with self.assertRaises(ConfigError):
+            bad.validate_for_live_voice()
+
+    def test_new_activity_clears_the_displayed_transcript(self) -> None:
+        from care_assistant.display.web import WebBridgeState
+        from care_assistant.core.events import TranscriptTurn
+
+        bridge = WebBridgeState(app_name="t")
+        bridge.append_turn(
+            TranscriptTurn(session_id="s1", role="user", text="old conversation", metadata={})
+        )
+        self.assertEqual(len(bridge.snapshot()["recent_turns"]), 1)
+        # A new assessment phase refreshes what is displayed (the model context is untouched).
+        bridge.set_scene("assessment_neutral", {"phase_id": "trial_1", "phase_started_at": "2027-01-01T00:00:00+00:00"})
+        self.assertEqual(bridge.snapshot()["recent_turns"], [])
+        bridge.append_turn(
+            TranscriptTurn(session_id="s1", role="user", text="word one", metadata={})
+        )
+        bridge.set_scene("assessment_neutral", {"phase_id": "trial_2", "phase_started_at": "2027-01-01T00:01:00+00:00"})
+        self.assertEqual(bridge.snapshot()["recent_turns"], [])
     def test_web_lookup_tools_declare_expected_schemas(self) -> None:
         tools = {t.name: t for t in build_web_lookup_tools()}
         self.assertEqual(set(tools.keys()), {"get_local_weather", "lookup_web_topic", "search_images"})

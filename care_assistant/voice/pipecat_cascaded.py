@@ -55,7 +55,7 @@ from care_assistant.voice.piper_runtime import (
     get_default_piper_registry,
 )
 from care_assistant.voice.speech_text import normalize_for_speech
-from care_assistant.voice.timed_sequence import run_timed_word_sequence
+from care_assistant.voice.timed_sequence import clean_word_sequence, run_timed_word_sequence
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +82,29 @@ def append_cascaded_response_style(system_prompt: str) -> str:
     if not base:
         return CASCADED_RESPONSE_STYLE_INSTRUCTION
     return f"{base}\n\n---\n\n{CASCADED_RESPONSE_STYLE_INSTRUCTION}"
+
+
+def build_word_list_text(
+    words: Sequence[str],
+    gap_s: float,
+    *,
+    mode: str = "list",
+    tts_provider: str = "",
+) -> str:
+    """Render a word list as ONE piece of text with pauses between the words.
+
+    Per-word synthesis slurs words together; one synthesis with separators keeps every
+    word clear. ``mode``: "list" (commas), "list_pauses" (provider pause tags), and
+    anything else falls back to commas.
+    """
+    cleaned = clean_word_sequence(words)
+    if not cleaned:
+        return ""
+    pause = max(0.2, min(3.0, float(gap_s)))
+    if str(mode).strip().lower() == "list_pauses" and str(tts_provider).strip().lower() == "deepgram":
+        # Deepgram Aura voices understand <#seconds#> pause tags.
+        return f"<#{pause:.2f}#>".join(cleaned)
+    return ", ".join(cleaned) + "."
 
 
 class PipecatCascadedAdapter:
@@ -516,6 +539,71 @@ class PipecatCascadedAdapter:
 
         self._session_id = None
         self._stopping = False
+
+    async def speak_word_list(
+        self,
+        words: Sequence[str],
+        gap_s: float = 1.0,
+    ) -> None:
+        """Speak a whole word list in ONE synthesis, with pauses between the words.
+
+        Per-word synthesis slurs words together (each word is a separate TTS request and
+        the boundary is lost). Speaking the list as a single sentence keeps every word
+        clear and still paces it. ``gap_s`` becomes the pause between words.
+
+        ``ASSESSMENT_WORD_PACING`` selects the style: ``list`` (commas), ``list_pauses``
+        (provider pause tags, e.g. Deepgram ``<#0.7#>``), or ``timed`` (old per-word
+        hardware-timed mode).
+        """
+        cleaned = clean_word_sequence(words)
+        if not cleaned:
+            return
+        mode = str(getattr(self.settings, "assessment_word_pacing", "list") or "list").strip().lower()
+        if mode == "timed":
+            await self.speak_timed_sequence(cleaned, gap_s=gap_s)
+            return
+        pause = max(0.2, min(3.0, float(gap_s)))
+        text = build_word_list_text(
+            cleaned,
+            pause,
+            mode=mode,
+            tts_provider=str(getattr(self.settings, "tts_provider", "")),
+        )
+
+        tts = self._tts
+        tracker = self._tracker
+        session_id = self._session_id
+        mods = self._mods or {}
+        tts_speak_cls = mods.get("TTSSpeakFrame")
+        if tts is None or tracker is None or session_id is None or tts_speak_cls is None:
+            logger.warning("speak_word_list called without an active segmented voice session")
+            return
+
+        self._timed_sequence_active = True
+
+        def _should_abort() -> bool:
+            return (
+                self._stopping
+                or self._session_id != session_id
+                or self._tts is not tts
+                or self._tracker is not tracker
+            )
+
+        self._sequence_baseline = (tracker.output_audio_chunks, tracker.last_turn_ended_at)
+        try:
+            try:
+                frame = tts_speak_cls(text, append_to_context=False)
+            except TypeError:
+                frame = tts_speak_cls(text)
+            await tts.queue_frame(frame)
+            await self._wait_for_sequence_word_end(
+                session_id=session_id,
+                timeout_s=max(10.0, 2.0 + len(cleaned) * (pause + 1.0)),
+                should_abort=_should_abort,
+            )
+        finally:
+            self._timed_sequence_active = False
+            self._sequence_baseline = None
 
     async def speak_timed_sequence(
         self,
@@ -1036,7 +1124,13 @@ def _build_assessment_hold_gate(
     *,
     is_held: Callable[[], bool],
 ) -> Any | None:
-    """Pause automatic LLM triggers while capturing live transcripts during recall."""
+    """Pause automatic LLM triggers while capturing live transcripts during recall.
+
+    While a phase is on screen the speaker must be able to talk for as long as they
+    want: no turn detection, no barge-in, no model reply. The user aggregator still
+    runs upstream (so the live transcript keeps updating), but every frame that could
+    start/stop a turn or run the model is dropped until the speaker presses Done.
+    """
     frame_processor_cls = mods.get("FrameProcessor")
     run_cls = mods.get("LLMRunFrame")
     ctx_types = tuple(mods.get("LLMContextFrameTypes") or ())
@@ -1045,11 +1139,17 @@ def _build_assessment_hold_gate(
     if frame_processor_cls is None or not ctx_types:
         return None
 
+    # Turn-detection frames: dropping these disables turn detection entirely during an
+    # assessment — the speaker talks as long as they like, then presses Done.
+    turn_types: tuple[type[Any], ...] = tuple(mods.get("UserStartedSpeakingFrameTypes") or ())
+    turn_types += tuple(mods.get("UserStoppedSpeakingFrameTypes") or ())
+    blocked_types = ctx_types + turn_types
+
     class _AssessmentHoldGate(frame_processor_cls):  # type: ignore[misc,valid-type]
         async def process_frame(self, frame: Any, direction: Any) -> None:
             await super().process_frame(frame, direction)
-            if is_held() and isinstance(frame, ctx_types):
-                # User turns remain saved via STT + aggregator context/callbacks; wait for Continue button.
+            if is_held() and isinstance(frame, blocked_types):
+                # User turns remain saved via STT + aggregator context/callbacks; wait for Done button.
                 return
             await self.push_frame(frame, direction)
 

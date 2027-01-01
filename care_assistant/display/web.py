@@ -244,11 +244,55 @@ class WebBridgeState:
                 },
             )
 
-    def set_scene(self, scene: str, payload: dict[str, Any] | None = None) -> None:
+    def clear_turns(self) -> None:
+        """Drop the *displayed* dialog (the model's context is untouched).
+
+        Called when a new activity starts: a new scene, a new assessment phase, a new
+        session. The conversation stays in the LLM context but is no longer displayed.
+        """
         with self._lock:
-            self._scene = scene
-            self._scene_payload = dict(payload or {})
+            if not self._recent_turns:
+                return
+            self._recent_turns.clear()
             self._updated_at = utc_now_iso()
+            self._emit_locked(
+                "status",
+                {
+                    "state": self._state.value,
+                    "message": self._message,
+                    "session_id": self._session_id,
+                    "recent_turns": [],
+                    "updated_at": self._updated_at,
+                },
+            )
+
+    def set_scene(self, scene: str, payload: dict[str, Any] | None = None) -> None:
+        new_payload = dict(payload or {})
+        with self._lock:
+            previous_scene = self._scene
+            previous_phase = self._scene_payload.get("phase_id")
+            self._scene = scene
+            self._scene_payload = new_payload
+            self._updated_at = utc_now_iso()
+            # A new activity (new scene, or a new assessment phase) starts with a clean
+            # transcript on screen.
+            new_activity = scene != previous_scene or (
+                scene == "assessment_neutral"
+                and new_payload.get("phase_id") != previous_phase
+            )
+            if new_activity and self._recent_turns:
+                self._recent_turns.clear()
+                self._updated_at = utc_now_iso()
+                self._emit_locked(
+                    "status",
+                    {
+                        "state": self._state.value,
+                        "message": self._message,
+                        "session_id": self._session_id,
+                        "recent_turns": [],
+                        "updated_at": self._updated_at,
+                    },
+                )
             self._emit_locked(
                 "scene",
                 {
@@ -478,18 +522,10 @@ def _default_kiosk_html(app_name: str) -> str:
     .choice-btn:hover { border-color: rgba(110, 231, 183, 0.45); }
     .glass-btn:disabled { opacity: 0.55; cursor: not-allowed; }
     .glass-btn.primary { background: rgba(125, 211, 252, 0.92); color: #0f172a; font-weight: 600; border-color: transparent; }
-    .phase-steps {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.4rem;
-      justify-content: center;
-      margin-top: 0.85rem;
-      width: 100%;
-      max-width: 760px;
-    }
-    .phase-step { font-size: 0.78rem; padding: 0.22rem 0.6rem; border-radius: 999px; border: 1px solid var(--glass-border); color: #94a3b8; }
-    .phase-step.current { border-color: rgba(125, 211, 252, 0.75); color: #e0f2fe; background: rgba(125, 211, 252, 0.16); }
-    .phase-step.done { border-color: rgba(52, 211, 153, 0.45); color: #a7f3d0; }
+    .phase-progress { margin-top: 0.85rem; width: 100%; max-width: 760px; }
+    .phase-progress .row { display: flex; justify-content: space-between; font-size: 0.72rem; letter-spacing: 0.06em; text-transform: uppercase; color: rgba(186, 230, 253, 0.75); margin-bottom: 0.35rem; }
+    .phase-progress .track { height: 0.6rem; border-radius: 999px; background: rgba(51, 65, 85, 0.7); overflow: hidden; }
+    .phase-progress .fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #38bdf8, #6ee7b7); transition: width 0.5s ease; }
     .controls {
       display: flex;
       flex-wrap: wrap;
@@ -521,7 +557,10 @@ def _default_kiosk_html(app_name: str) -> str:
     <div id="active-body" class="hidden" style="width:100%;display:flex;flex-direction:column;align-items:center;">
       <div id="status" class="status">Listening…</div>
       <div id="caption" class="caption hidden" aria-live="polite"></div>
-      <div id="phase-steps" class="phase-steps hidden"></div>
+      <div id="phase-progress" class="phase-progress hidden">
+        <div class="row"><span>Progress</span><span id="phase-progress-label"></span></div>
+        <div class="track"><div id="phase-progress-fill" class="fill" style="width:8%"></div></div>
+      </div>
       <div id="choices" class="choices hidden"></div>
       <div id="assessment-actions" class="choices hidden">
         <button id="assessment-next-btn" class="glass-btn choice-btn primary" type="button">Next</button>
@@ -1229,21 +1268,23 @@ def _default_kiosk_html(app_name: str) -> str:
       el('controls').classList.toggle('hidden', hideControls);
       el('pause-btn').textContent = (lastState === 'paused') ? 'Resume' : 'Pause';
 
-      // Phase stepper visuals for assessments.
-      const stepsEl = el('phase-steps');
-      const steps = (s.scene_payload && s.scene_payload.phase_steps) || [];
+      // Progress bar for assessments (no row of step chips).
+      const progressEl = el('phase-progress');
+      const progressLabel = el('phase-progress-label');
+      const progressFill = el('phase-progress-fill');
       const phaseIdx = (s.scene_payload && typeof s.scene_payload.phase_index === 'number') ? s.scene_payload.phase_index : -1;
-      if (lastScene === 'assessment_neutral' && steps.length && stepsEl) {
-        stepsEl.innerHTML = '';
-        steps.forEach((step, i) => {
-          const chip = document.createElement('span');
-          chip.className = 'phase-step' + (i === phaseIdx ? ' current' : (i < phaseIdx ? ' done' : ''));
-          chip.textContent = (i < phaseIdx ? '✓ ' : '') + (step.label || `Step ${i + 1}`);
-          stepsEl.appendChild(chip);
-        });
-        stepsEl.classList.remove('hidden');
-      } else if (stepsEl) {
-        stepsEl.classList.add('hidden');
+      const phaseTotal = (s.scene_payload && typeof s.scene_payload.phase_total === 'number') ? s.scene_payload.phase_total : 0;
+      if (lastScene === 'assessment_neutral' && progressEl) {
+        if (progressLabel) {
+          progressLabel.textContent = phaseTotal > 0 && phaseIdx >= 0 ? `Step ${phaseIdx + 1} of ${phaseTotal}` : '';
+        }
+        if (progressFill) {
+          const pct = phaseTotal > 0 && phaseIdx >= 0 ? Math.max(6, Math.min(100, Math.round(((phaseIdx + 1) / phaseTotal) * 100))) : 8;
+          progressFill.style.width = `${pct}%`;
+        }
+        progressEl.classList.remove('hidden');
+      } else if (progressEl) {
+        progressEl.classList.add('hidden');
       }
 
       // Hard-coded assessment gate: "Next" unlocks once the instructions finish being
