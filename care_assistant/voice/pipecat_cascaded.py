@@ -256,9 +256,9 @@ class PipecatCascadedAdapter:
             self.settings.tts_provider == "piper"
             and self.settings.piper_synthesis_mode == "turn"
         ):
-            whole_turn_buffer = _build_whole_turn_text_buffer(mods)
+            whole_turn_buffer = _build_whole_turn_text_buffer(mods, tracker=self._tracker)
         if whole_turn_buffer is None:
-            speech_text_sanitizer = _build_speech_text_sanitizer(mods)
+            speech_text_sanitizer = _build_speech_text_sanitizer(mods, tracker=self._tracker)
 
         filler_processor: Any | None = None
         if (
@@ -904,7 +904,11 @@ def _build_user_aggregator_params(
             return params_cls()
 
 
-def _build_whole_turn_text_buffer(mods: dict[str, Any]) -> Any | None:
+def _build_whole_turn_text_buffer(
+    mods: dict[str, Any],
+    *,
+    tracker: TranscriptAndAudioTracker | None = None,
+) -> Any | None:
     """Buffer LLM text deltas until response end so TTS synthesizes one full turn.
 
     Eliminates per-sentence pitch/tone shifts on local Piper when the upstream LLM
@@ -980,6 +984,8 @@ def _build_whole_turn_text_buffer(mods: dict[str, Any]) -> Any | None:
                 chunk_text = getattr(frame, "text", None)
                 if isinstance(chunk_text, str):
                     self._chunks.append(chunk_text)
+                    if tracker is not None:
+                        await tracker.record_assistant_text(chunk_text)
                     return
 
             await self.push_frame(frame, direction)
@@ -1012,7 +1018,11 @@ def _build_assessment_hold_gate(
     return _AssessmentHoldGate()
 
 
-def _build_speech_text_sanitizer(mods: dict[str, Any]) -> Any | None:
+def _build_speech_text_sanitizer(
+    mods: dict[str, Any],
+    *,
+    tracker: TranscriptAndAudioTracker | None = None,
+) -> Any | None:
     """Sanitize streaming LLM text frames for spoken-only TTS output."""
     frame_processor_cls = mods.get("FrameProcessor")
     text_cls = mods.get("TextFrame")
@@ -1030,18 +1040,21 @@ def _build_speech_text_sanitizer(mods: dict[str, Any]) -> Any | None:
             if isinstance(frame, llm_text_types):
                 raw_text = getattr(frame, "text", None)
                 if isinstance(raw_text, str):
-                    cleaned = normalize_for_speech(raw_text)
+                    cleaned = normalize_for_speech(raw_text, preserve_boundaries=True)
                     if cleaned != raw_text:
                         if not cleaned:
                             return
                         try:
                             frame.text = cleaned
-                            await self.push_frame(frame, direction)
-                            return
                         except Exception:
                             if text_cls is not None:
-                                await self.push_frame(text_cls(cleaned), direction)
-                                return
+                                frame = text_cls(cleaned)
+                    if tracker is not None:
+                        text_to_record = getattr(frame, "text", "") or ""
+                        if text_to_record:
+                            await tracker.record_assistant_text(text_to_record)
+                    await self.push_frame(frame, direction)
+                    return
             await self.push_frame(frame, direction)
 
     return _SpeechTextSanitizerProcessor()

@@ -64,10 +64,17 @@ def _plural_unit(num_str: str, singular: str, plural: str) -> str:
     return f"{num_str} {singular if value == 1.0 else plural}"
 
 
-def normalize_for_speech(text: str) -> str:
-    """Return clean, natural, speakable plain text free of emojis and shorthand."""
+def normalize_for_speech(text: str, *, preserve_boundaries: bool = False) -> str:
+    """Return clean, natural, speakable plain text free of emojis and shorthand.
+
+    When `preserve_boundaries=True`, preserves leading and trailing spaces so streaming
+    token chunks (e.g. ``" a"``, ``" calm"``) do not collapse into joined words.
+    """
     if not text:
         return ""
+
+    has_leading = preserve_boundaries and bool(text[:1].isspace())
+    has_trailing = preserve_boundaries and bool(text[-1:].isspace())
 
     out = _EMOJI_RE.sub("", text)
     out = _MARKDOWN_BULLET_RE.sub("", out)
@@ -91,5 +98,13 @@ def normalize_for_speech(text: str) -> str:
 
     # Clean up whitespace & stray punctuation spacing left by removed emojis.
     out = re.sub(r"\s+([.,!?;:])", r"\1", out)
-    out = " ".join(out.split())
-    return out
+    words = out.split()
+    if not words:
+        return " " if (has_leading or has_trailing) else ""
+    cleaned = " ".join(words)
+    if preserve_boundaries:
+        if has_leading and not cleaned.startswith(" "):
+            cleaned = " " + cleaned
+        if has_trailing and not cleaned.endswith(" "):
+            cleaned = cleaned + " "
+    return cleaned

@@ -336,6 +336,8 @@ export function TabletScreen({
   const [lightboxImage, setLightboxImage] = useState<ImageGalleryItem | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const assessmentScrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 15000);
@@ -540,16 +542,20 @@ export function TabletScreen({
     return () => window.clearInterval(id);
   }, [timerPayload, timerPaused]);
 
-  // Smooth auto-scroll on rolling transcript updates
+  // Smooth auto-scroll on rolling transcript updates (including token streaming deltas)
   const visibleTurns: TranscriptTurn[] = useMemo(
     () => live.recent_turns.filter((t) => t.role !== 'system' && t.text.trim()).slice(-18),
     [live.recent_turns]
   );
+  const lastTurnText = visibleTurns[visibleTurns.length - 1]?.text ?? '';
 
   useEffect(() => {
     if (isIdle) return;
     transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [visibleTurns.length, isIdle]);
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
+    }
+  }, [visibleTurns.length, lastTurnText, isIdle]);
 
   const assessmentUserTurns = useMemo(() => {
     const userOnly = live.recent_turns.filter((t) => t.role === 'user' && t.text.trim());
@@ -562,6 +568,13 @@ export function TabletScreen({
     });
     return (filtered.length > 0 ? filtered : userOnly).slice(-8);
   }, [live.recent_turns, payload.phase_started_at]);
+  const lastAssessmentTurnText = assessmentUserTurns[assessmentUserTurns.length - 1]?.text ?? '';
+
+  useEffect(() => {
+    if (assessmentScrollRef.current) {
+      assessmentScrollRef.current.scrollTop = assessmentScrollRef.current.scrollHeight;
+    }
+  }, [assessmentUserTurns.length, lastAssessmentTurnText]);
 
   const activePalette = resolveMascotPalette(state, colorTheme);
   const timeStr = now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
@@ -1358,8 +1371,9 @@ export function TabletScreen({
                   </div>
 
                   <div
+                    ref={assessmentScrollRef}
                     aria-live="polite"
-                    className="min-h-[132px] max-h-[240px] overflow-y-auto rounded-2xl border border-white/12 bg-slate-950/60 p-4"
+                    className="no-scrollbar [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden min-h-[132px] max-h-[240px] overflow-y-auto rounded-2xl border border-white/12 bg-slate-950/60 p-4"
                   >
                     <div className="mb-2 text-[11px] font-medium tracking-[0.06em] text-sky-200/60 uppercase">
                       Live Transcript (What we heard)
@@ -1479,7 +1493,10 @@ export function TabletScreen({
               : 'pointer-events-none max-h-0 translate-y-6 overflow-hidden opacity-0'
           }`}
         >
-          <div className="transcript-fade-mask flex max-h-full flex-col gap-3 overflow-y-auto px-2 pt-8 pb-2 sm:px-4">
+          <div
+            ref={scrollContainerRef}
+            className="transcript-fade-mask no-scrollbar [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden flex max-h-full flex-col gap-3 overflow-y-auto px-2 pt-8 pb-2 sm:px-4"
+          >
             {visibleTurns.map((turn, idx) => {
               const isUser = turn.role === 'user';
               const prevRole = idx > 0 ? visibleTurns[idx - 1].role : null;
@@ -1504,6 +1521,12 @@ export function TabletScreen({
                     }`}
                   >
                     {turn.text}
+                    {turn.streaming && (
+                      <span
+                        aria-hidden="true"
+                        className="ml-1.5 inline-block h-3.5 w-1.5 animate-pulse rounded-full bg-current opacity-75 align-middle"
+                      />
+                    )}
                   </p>
                 </div>
               );

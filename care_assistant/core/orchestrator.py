@@ -169,10 +169,20 @@ class SessionOrchestrator:
 
     async def handle_transcript(self, turn: TranscriptTurn) -> None:
         """Receive a side-channel transcript turn from the voice adapter."""
-        self._turns.append(turn)
-        self._reset_idle_timer()
-        if self.memory is not None and self.settings.features.enable_memory:
+        is_streaming = bool(turn.metadata.get("streaming"))
+        if (
+            self._turns
+            and self._turns[-1].role == turn.role
+            and self._turns[-1].metadata.get("streaming")
+        ):
+            self._turns[-1] = turn
+        else:
+            self._turns.append(turn)
+
+        if not is_streaming and self.memory is not None and self.settings.features.enable_memory:
             self.memory.append_transcript(turn)
+
+        self._reset_idle_timer()
         await self.display.show_transcript(turn)
 
     def schedule_end_session(self, source: str = "voice_goodbye") -> None:

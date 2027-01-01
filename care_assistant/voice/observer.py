@@ -440,6 +440,16 @@ class TranscriptAndAudioTracker:
         self._last_assistant_chunk = text
         self._assistant_buffer = _join_text_delta(self._assistant_buffer, text)
         await self.set_state(SessionState.RESPONDING, "Model responding...")
+        clean_stream = normalize_for_speech(self._assistant_buffer)
+        if clean_stream and self.on_transcript is not None:
+            await self.on_transcript(
+                TranscriptTurn(
+                    session_id=self.session_id,
+                    role="assistant",
+                    text=clean_stream,
+                    metadata={"streaming": True},
+                )
+            )
 
     async def record_assistant_turn_final(self, text: str) -> None:
         """Accept a finalized assistant message (e.g. aggregator hook) without duplicating."""
@@ -457,7 +467,12 @@ class TranscriptAndAudioTracker:
         self._last_user_text = ""
         if self.on_transcript is not None:
             await self.on_transcript(
-                TranscriptTurn(session_id=self.session_id, role="assistant", text=cleaned)
+                TranscriptTurn(
+                    session_id=self.session_id,
+                    role="assistant",
+                    text=cleaned,
+                    metadata={"streaming": False},
+                )
             )
 
     async def flush_assistant_turn(self, *, return_to_listening: bool = True) -> None:
@@ -475,7 +490,12 @@ class TranscriptAndAudioTracker:
                 self._last_user_text = ""
                 if self.on_transcript is not None:
                     await self.on_transcript(
-                        TranscriptTurn(session_id=self.session_id, role="assistant", text=text)
+                        TranscriptTurn(
+                            session_id=self.session_id,
+                            role="assistant",
+                            text=text,
+                            metadata={"streaming": False},
+                        )
                     )
         if text and audio_in_turn == 0:
             await self._emit_notice(

@@ -24,6 +24,8 @@ class TerminalDisplayAdapter:
         self._output(f"[{state.value.upper()}]{suffix}")
 
     async def show_transcript(self, turn: TranscriptTurn) -> None:
+        if turn.metadata.get("streaming"):
+            return
         label = _ROLE_LABELS.get(turn.role.lower(), turn.role.upper())
         self._output(f"  {label}: {turn.text}")
 

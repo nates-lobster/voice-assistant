@@ -274,6 +274,58 @@ class VoiceObserverTests(unittest.TestCase):
 
         asyncio.run(_scenario())
 
+    def test_assistant_streaming_text_emits_live_turns_and_finalizes(self) -> None:
+        async def _scenario() -> None:
+            turns: list[TranscriptTurn] = []
+
+            async def _on_transcript(turn: TranscriptTurn) -> None:
+                turns.append(turn)
+
+            tracker = TranscriptAndAudioTracker("s-stream", on_transcript=_on_transcript)
+
+            # First delta arrives
+            await tracker.record_assistant_text("I'm a")
+            self.assertEqual(len(turns), 1)
+            self.assertEqual(turns[0].text, "I'm a")
+            self.assertTrue(turns[0].metadata.get("streaming"))
+
+            # Next deltas arrive
+            await tracker.record_assistant_text(" calm")
+            self.assertEqual(len(turns), 2)
+            self.assertEqual(turns[1].text, "I'm a calm")
+            self.assertTrue(turns[1].metadata.get("streaming"))
+
+            await tracker.record_assistant_text(" voice.")
+            self.assertEqual(len(turns), 3)
+            self.assertEqual(turns[2].text, "I'm a calm voice.")
+            self.assertTrue(turns[2].metadata.get("streaming"))
+
+            # Flush finalizes turn
+            await tracker.flush_assistant_turn()
+            self.assertEqual(len(turns), 4)
+            self.assertEqual(turns[3].text, "I'm a calm voice.")
+            self.assertFalse(turns[3].metadata.get("streaming"))
+
+        asyncio.run(_scenario())
+
+    def test_web_bridge_clears_recent_turns_on_new_session(self) -> None:
+        bridge = WebBridgeState(app_name="test-app")
+        bridge.append_turn(TranscriptTurn(session_id="sess-1", role="user", text="Hello", timestamp="2026-12-31T20:00:00Z"))
+        self.assertEqual(len(bridge.snapshot()["recent_turns"]), 1)
+
+        # Transitioning to new session ID clears turns
+        bridge.update_status(SessionState.LISTENING, "listening", session_id="sess-2")
+        self.assertEqual(len(bridge.snapshot()["recent_turns"]), 0)
+
+        # In current session, append a turn
+        bridge.append_turn(TranscriptTurn(session_id="sess-2", role="assistant", text="Hi there", timestamp="2026-12-31T20:01:00Z"))
+        self.assertEqual(len(bridge.snapshot()["recent_turns"]), 1)
+
+        # Ending session then waking into non-idle clears turns
+        bridge.update_status(SessionState.ENDED, "done", session_id="sess-2")
+        bridge.update_status(SessionState.CONNECTING, "waking", session_id="sess-2")
+        self.assertEqual(len(bridge.snapshot()["recent_turns"]), 0)
+
     def test_web_bridge_resets_stuck_assessment_neutral_scene(self) -> None:
         bridge = WebBridgeState(app_name="test-app")
         bridge.set_scene("assessment_neutral", {"label": "Take your time", "weather": "62°F Sunny"})

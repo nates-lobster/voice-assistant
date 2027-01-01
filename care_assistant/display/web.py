@@ -125,7 +125,14 @@ class WebBridgeState:
                     },
                 )
             if session_id is not None:
+                if self._session_id and session_id != self._session_id:
+                    self._recent_turns.clear()
                 self._session_id = session_id
+            if (
+                state in {SessionState.CONNECTING, SessionState.LISTENING}
+                and self._state in {SessionState.IDLE, SessionState.ENDED}
+            ):
+                self._recent_turns.clear()
             if state in {SessionState.IDLE, SessionState.ENDED} and self._scene != "idle":
                 weather = self._scene_payload.get("weather")
                 self._scene = "idle"
@@ -167,15 +174,27 @@ class WebBridgeState:
             )
 
     def append_turn(self, turn: TranscriptTurn) -> None:
+        is_streaming = bool(turn.metadata.get("streaming"))
         entry = {
             "session_id": turn.session_id,
             "role": turn.role,
             "text": turn.text,
             "timestamp": turn.timestamp,
+            "streaming": is_streaming,
         }
         with self._lock:
             self._session_id = turn.session_id
-            self._recent_turns.append(entry)
+            if (
+                self._recent_turns
+                and self._recent_turns[-1].get("role") == turn.role
+                and self._recent_turns[-1].get("session_id") == turn.session_id
+                and (self._recent_turns[-1].get("streaming") or is_streaming)
+            ):
+                self._recent_turns[-1]["text"] = turn.text
+                self._recent_turns[-1]["timestamp"] = turn.timestamp
+                self._recent_turns[-1]["streaming"] = is_streaming
+            else:
+                self._recent_turns.append(entry)
             self._updated_at = utc_now_iso()
             self._emit_locked("transcript", entry)
 
@@ -362,6 +381,10 @@ def _default_kiosk_html(app_name: str) -> str:
       margin-top: 1rem;
       max-width: 640px;
       width: 100%;
+      max-height: 28vh;
+      overflow-y: auto;
+      scrollbar-width: none;
+      -ms-overflow-style: none;
       padding: 0.9rem 1.35rem;
       border-radius: 1rem;
       background: rgba(15, 23, 42, 0.6);
@@ -371,6 +394,7 @@ def _default_kiosk_html(app_name: str) -> str:
       line-height: 1.5;
       color: #e2e8f0;
     }
+    .caption::-webkit-scrollbar { display: none; }
     .choices {
       display: flex;
       flex-wrap: wrap;
@@ -1088,7 +1112,9 @@ def _default_kiosk_html(app_name: str) -> str:
       const cap = el('caption');
       const last = (s.recent_turns && s.recent_turns.length) ? s.recent_turns[s.recent_turns.length - 1] : null;
       if (last && lastScene !== 'assessment_neutral' && lastState !== 'processing') {
-        cap.textContent = last.text; cap.classList.remove('hidden');
+        cap.textContent = last.text;
+        cap.classList.remove('hidden');
+        cap.scrollTop = cap.scrollHeight;
       } else cap.classList.add('hidden');
 
       const choicesEl = el('choices');

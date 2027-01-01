@@ -289,20 +289,28 @@ export default function App() {
           unsubscribe = subscribeLiveEvents({
             onSnapshot: (snap) => setLive(snap),
             onStatus: (payload) =>
-              setLive((prev) => ({
-                ...prev,
-                state: payload.state,
-                message: payload.message,
-                session_id: payload.session_id,
-                audio_level: payload.state === 'responding' ? prev.audio_level : 0,
-                scene:
-                  payload.state === 'idle' || payload.state === 'ended'
-                    ? 'idle'
-                    : prev.scene === 'idle' || (payload.state === 'connecting' && prev.scene === 'assessment_neutral')
-                      ? 'active'
-                      : prev.scene,
-                updated_at: payload.updated_at,
-              })),
+              setLive((prev) => {
+                const isNewSession =
+                  (Boolean(payload.session_id) && payload.session_id !== prev.session_id) ||
+                  ((prev.state === 'idle' || prev.state === 'ended') &&
+                    payload.state !== 'idle' &&
+                    payload.state !== 'ended');
+                return {
+                  ...prev,
+                  state: payload.state,
+                  message: payload.message,
+                  session_id: payload.session_id,
+                  audio_level: payload.state === 'responding' ? prev.audio_level : 0,
+                  recent_turns: isNewSession ? [] : prev.recent_turns,
+                  scene:
+                    payload.state === 'idle' || payload.state === 'ended'
+                      ? 'idle'
+                      : prev.scene === 'idle' || (payload.state === 'connecting' && prev.scene === 'assessment_neutral')
+                        ? 'active'
+                        : prev.scene,
+                  updated_at: payload.updated_at,
+                };
+              }),
             onAudioLevel: (payload) =>
               setLive((prev) => ({
                 ...prev,
@@ -313,6 +321,27 @@ export default function App() {
                 const normalize = (s: string) =>
                   s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
                 const last = prev.recent_turns[prev.recent_turns.length - 1];
+                const isStreamingUpdate =
+                  last !== undefined &&
+                  last.session_id === turn.session_id &&
+                  last.role === turn.role &&
+                  (Boolean(last.streaming) || Boolean(turn.streaming));
+
+                if (isStreamingUpdate) {
+                  const updatedLast: TranscriptTurn = {
+                    ...last,
+                    text: turn.text,
+                    timestamp: turn.timestamp,
+                    streaming: Boolean(turn.streaming),
+                  };
+                  return {
+                    ...prev,
+                    session_id: turn.session_id,
+                    recent_turns: [...prev.recent_turns.slice(0, -1), updatedLast],
+                    updated_at: turn.timestamp,
+                  };
+                }
+
                 const isDup =
                   last !== undefined &&
                   last.session_id === turn.session_id &&
@@ -973,6 +1002,10 @@ export default function App() {
     setLive((prev) => {
       const resolvedScene: KioskScene =
         nextScene ?? (nextState === 'idle' || nextState === 'ended' ? 'idle' : 'active');
+      const isWaking =
+        (prev.state === 'idle' || prev.state === 'ended') &&
+        nextState !== 'idle' &&
+        nextState !== 'ended';
       const weather = prev.scene_payload?.weather ?? 'Portland · 61°F · H:67° L:50°';
       const nextPayload = customPayload
         ? { weather, ...customPayload }
@@ -998,6 +1031,7 @@ export default function App() {
         state: nextState,
         message: message ?? '',
         audio_level: undefined,
+        recent_turns: isWaking ? [] : prev.recent_turns,
         scene: resolvedScene,
         scene_payload: nextPayload,
         updated_at: new Date().toISOString(),

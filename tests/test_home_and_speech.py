@@ -102,6 +102,20 @@ class HomeAndSpeechTests(unittest.TestCase):
         self.assertEqual(normalize_for_speech("30%"), "30 percent")
         self.assertEqual(normalize_for_speech("**Hello**"), "Hello")
 
+    def test_normalize_for_speech_preserves_token_boundaries_for_streaming(self) -> None:
+        # Default behavior trims ends
+        self.assertEqual(normalize_for_speech(" a "), "a")
+
+        # preserve_boundaries preserves leading/trailing spaces across streaming token chunks
+        self.assertEqual(normalize_for_speech(" a", preserve_boundaries=True), " a")
+        self.assertEqual(normalize_for_speech(" calm", preserve_boundaries=True), " calm")
+        self.assertEqual(normalize_for_speech(" companion ", preserve_boundaries=True), " companion ")
+        self.assertEqual(normalize_for_speech(" ", preserve_boundaries=True), " ")
+
+        tokens = ["I'm", " a", " calm", " companion", " here", " to", " chat."]
+        reconstructed = "".join(normalize_for_speech(t, preserve_boundaries=True) for t in tokens)
+        self.assertEqual(reconstructed, "I'm a calm companion here to chat.")
+
     def test_home_command_tools_cover_music_videos_jokes_timer_and_go_home(self) -> None:
         async def _scenario() -> None:
             display = _FakeDisplay()

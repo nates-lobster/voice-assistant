@@ -42,6 +42,7 @@ export interface TranscriptTurn {
   role: 'user' | 'assistant' | 'system' | string;
   text: string;
   timestamp: string;
+  streaming?: boolean;
 }
 
 export interface VisualPrompt {
